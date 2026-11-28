@@ -15,21 +15,25 @@ Server configuration:
 | `codex` | Explicit bridge to native `codex/user-input`; still requires the trusted-name opt-in below |
 | `omp` | Explicit bridge to the native OMP extension event |
 | `claude` | Explicit bridge to Claude Code channels (`notifications/claude/channel`) |
+| `drop` | Write best-effort hint files into an explicitly configured private directory; no receiver is provided |
 
 Auto mode, first match wins: a client negotiating `garden-hub/channel-wake`
 version 1 gets `common`; otherwise `clientInfo.name` `Claude Code` gets
 `claude`, `codex-mcp-client` gets `codex`, `omp-coding-agent` gets `omp`.
-Any other client gets no wake and no wake capability.
+Any other client selects `drop` only when `GHUB_MCP_WAKE_DROP_DIR` is set;
+otherwise it gets no wake and no wake capability. Invalid drop configuration
+leaves that connection pull-only.
 
 The `claude` adapter also advertises `experimental["claude/channel"] = {}` and
 emits `{"jsonrpc":"2.0","method":"notifications/claude/channel","params":{"content":"<fixed INBOX_INSTRUCTION>","meta":{"message_id":"<uuid>"}}}`.
 Claude Code delivers it from this non-plugin server only when launched with
 `--dangerously-load-development-channels server:garden-hub`.
 
-Enabled servers advertise the experimental `garden-hub/channel-wake` capability
+On-wire adapters advertise the experimental `garden-hub/channel-wake` capability
 with `{"version":1}`. Auto mode selects native adapters from `clientInfo.name`
 because those clients do not expose a custom initialization capability; an
-explicit adapter value still forces one path.
+explicit adapter value still forces one path. `drop` does not advertise an
+on-wire wake capability or send a notification.
 
 `GHUB_MCP_WAKE_ADAPTER` selects one receiver mode for each stdio MCP process;
 it is not a global limit of one supported runtime. Each process is connected to
@@ -47,6 +51,49 @@ Common/OMP JSON-RPC notification:
 
 Only those three envelope fields are accepted. A UUID is an opaque deduplication
 key, not a path or instruction. Receivers still read `message_inbox`.
+
+## Optional drop hints
+
+Set `GHUB_MCP_WAKE_DROP_DIR` to an existing directory reserved for one store.
+It must be owned by the process user, have mode `0700`, not be a symlink, and
+be outside that store's root. The operator is responsible for dedicating the
+directory to one store; the adapter cannot detect sharing. Neither the drop
+directory nor the store's messages directory is created by this adapter. Set
+`GHUB_MCP_WAKE_ADAPTER=drop` to force it; in auto mode the directory is a
+fallback only after capability and known-client matching.
+
+The final name is `ghub-wake.<storeTag>.<recipient>.<messageId>.json`, where
+`storeTag` is the full SHA-256 of the canonical store-root path. Each file
+contains only the three-field wake envelope. The label is collision-resistant
+namespacing, not proof of store identity: a replaced store at the same path can
+adopt an old hint by convention. Only `codex` and `claude-code` are valid wake
+recipients, regardless of the configured mail peers.
+
+After initialization and successful watcher arming, the adapter scans the
+current inbox. It rescans on a delivered messages-watcher callback and after a
+successful same-connection `message_ack`; there is no timer or extra watcher.
+Watcher callbacks can be coalesced or lost, so a hint and a wake can be missed.
+On invalid binding, a watcher failure, a missing or replaced watched messages
+directory, a changed drop directory, an unsupported hard link, or a filesystem
+error, the connection disables drop until a new
+connection tries again. Existing hints remain. Mail availability depends on the
+store; the drop adapter does not delete mailbox data.
+
+Installation exclusively creates a private temporary file, writes the minimal
+envelope, fsyncs its contents, and hard-links it into place without clobbering
+an existing name. An existing final is adopted only after its file type and
+envelope are checked. Invalid entries are preserved and reported. A temporary
+file is removed only after this attempt created it and its open descriptor
+still matches the path; cleanup failure can leave a temp even without a crash.
+There remains a same-user race between the identity check and unlink. The
+directory entry is not fsynced, so a crash can lose an installed name.
+
+There is no hint pruning or receiver in this slice. Final hints remain after
+acknowledgement, accumulate, and can cause repeated wake attempts. A connection
+stops installing when it counts 1,000 matching hints for its store tag and
+recipient. This threshold is best-effort: concurrent producers can exceed it.
+No automatic cleanup policy or end-to-end wake has been demonstrated; hints
+are only a reason for a future receiver to check `message_inbox`.
 
 Codex emits `{"jsonrpc":"2.0","method":"codex/user-input","params":{"text":"..."}}`
 where text is the fixed local `INBOX_INSTRUCTION`, never third-party message text.
