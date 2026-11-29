@@ -7,7 +7,9 @@ import { mkdirSync, watch } from 'node:fs';
 import { createStore } from './ghub-mcp-store.mjs';
 import {
   CLAUDE_CHANNEL_CAPABILITY,
+  bindDropDirectory,
   CODEX_TRUST_ENV,
+  createDropWakePublisher,
   createWakePublisher,
   isTrustedCodexServer,
   resolveWakeAdapter,
@@ -147,11 +149,14 @@ export function createMcpServer({
   actor = process.env.GHUB_MCP_ACTOR,
   peers = (process.env.GHUB_MCP_PEERS || 'codex,claude-code').split(',').filter(Boolean),
   wakeAdapter = process.env.GHUB_MCP_WAKE_ADAPTER,
+  wakeDropDir = process.env.GHUB_MCP_WAKE_DROP_DIR,
   serverName = process.env.GHUB_MCP_SERVER_NAME || SERVER_NAME,
   trustedCodexServer = process.env[CODEX_TRUST_ENV],
   emitNotification = (frame) => process.stdout.write(`${JSON.stringify(frame)}\n`),
   onWakeError = (error) => process.stderr.write(`garden-hub wake failed: ${error.message}\n`),
   watchDirectory = watch,
+  dropFileOps,
+  dropTempToken,
   github = {
     createPullRequest,
     getPullRequestSnapshot,
@@ -170,14 +175,25 @@ export function createMcpServer({
   let negotiated = false;
   let initialized = false;
   let watcher;
+  let dropBinding;
+  let publishDrop;
+  let dropFailed = false;
   let closed = false;
   const publish = createWakePublisher({ inbox: store.inbox, emit: emitNotification, adapter: () => adapter });
+  function disableDrop(error) {
+    if (dropFailed) return;
+    dropFailed = true;
+    watcher?.close();
+    onWakeError(error);
+  }
   function scan() {
-    if (closed) return;
+    if (closed || (adapter === 'drop' && dropFailed)) return;
     try {
-      publish();
+      if (adapter === 'drop') publishDrop?.();
+      else publish();
     } catch (error) {
-      onWakeError(error);
+      if (adapter === 'drop') disableDrop(error);
+      else onWakeError(error);
     }
   }
   function startWake() {
@@ -185,12 +201,21 @@ export function createMcpServer({
     initialized = true;
     const messagesDir = join(root, 'messages');
     try {
+      if (adapter === 'drop') {
+        dropBinding = bindDropDirectory(root, wakeDropDir);
+        watcher = watchDirectory(dropBinding.messages, scan);
+        watcher.on('error', disableDrop);
+        publishDrop = createDropWakePublisher({ binding: dropBinding, inbox: store.inbox, onError: onWakeError, fileOps: dropFileOps, tempToken: dropTempToken });
+        scan();
+        return;
+      }
       mkdirSync(messagesDir, { recursive: true, mode: 0o700 });
       watcher = watchDirectory(messagesDir, scan);
       watcher.on('error', onWakeError);
       scan();
     } catch (error) {
-      onWakeError(error);
+      if (adapter === 'drop') disableDrop(error);
+      else onWakeError(error);
     }
   }
   function close() {
@@ -214,8 +239,11 @@ export function createMcpServer({
         return store.sendMessage(args);
       case 'message_inbox':
         return store.inbox();
-      case 'message_ack':
-        return store.ackMessage(args);
+      case 'message_ack': {
+        const acknowledged = store.ackMessage(args);
+        if (adapter === 'drop' && initialized && !dropFailed) scan();
+        return acknowledged;
+      }
       case 'message_reply':
         return store.replyMessage(args);
       case 'pr_watch': {
@@ -284,13 +312,13 @@ export function createMcpServer({
       return undefined;
     }
     if (method === 'initialize') {
-      adapter = resolveWakeAdapter(wakeMode, params);
+      adapter = resolveWakeAdapter(wakeMode, params, wakeDropDir);
       // codex/user-input is native ingress: fail closed unless the operator explicitly
       // opted in to this exact advertised server name.
       if (adapter === 'codex' && !isTrustedCodexServer(serverName, trustedCodexServer)) adapter = '';
       negotiated = Boolean(adapter);
       // Forced common advertises the capability even when the client did not negotiate it.
-      const advertised = adapter || (wakeMode === 'common' ? 'common' : '');
+      const advertised = adapter === 'drop' ? '' : (adapter || (wakeMode === 'common' ? 'common' : ''));
       return result(id, {
         protocolVersion: PROTOCOL_VERSION,
         capabilities: {
