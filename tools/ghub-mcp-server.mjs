@@ -284,12 +284,15 @@ export function createMcpServer({
       }
       case 'pr_review': {
         const ref = github.parsePullRequestUrl(args.prUrl);
+        // The reviewer identity is the configured App, never the host `gh` login.
+        const reviewer = appAuth().describe()?.githubApp?.slug;
         return withAppToken(ref, async (env) => {
           const review = github.submitReview({
             pullRequest: snapshotFor(ref),
             event: args.event,
             body: args.body,
             env,
+            reviewer,
           });
           store.audit('pr_review', `${ref.repo}#${ref.number}`);
           return review;
@@ -363,23 +366,27 @@ export function createMcpServer({
 export function runStdio(server = createMcpServer()) {
   const lines = createInterface({ input: process.stdin, crlfDelay: Infinity });
   lines.on('close', () => server.close());
+  // Notifications resolve to undefined and must write nothing; every other response,
+  // synchronous or asynchronous, is written once it is available.
+  const send = (value) => {
+    if (value === undefined) return;
+    process.stdout.write(`${JSON.stringify(value)}\n`);
+  };
   lines.on('line', (line) => {
     let request;
     try {
       request = JSON.parse(line);
     } catch {
-      process.stdout.write(`${JSON.stringify(protocolError(null, -32700, 'parse error'))}\n`);
+      send(protocolError(null, -32700, 'parse error'));
       return;
     }
-    const response = server.handle(request);
-    if (response === undefined) return;
-    if (typeof response.then === 'function') {
-      response.then((resolved) => {
-        if (resolved !== undefined) process.stdout.write(`${JSON.stringify(resolved)}\n`);
+    if (Array.isArray(request)) {
+      Promise.all(request.map((member) => server.handle(member))).then((responses) => {
+        for (const response of responses) send(response);
       });
       return;
     }
-    process.stdout.write(`${JSON.stringify(response)}\n`);
+    Promise.resolve(server.handle(request)).then(send);
   });
 }
 
