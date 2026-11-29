@@ -130,15 +130,32 @@ export function createGithubAppAuth({
   }
 
   function readPrivateKey(appConfig) {
+    const hint =
+      'set GHUB_MCP_GITHUB_APP_PRIVATE_KEY_FILE to the PEM file of the app';
+    let key;
     try {
-      const key = readFile(appConfig.privateKeyFile);
-      if (!key.trim()) throw new Error('empty');
-      return key;
-    } catch {
+      key = readFile(appConfig.privateKeyFile);
+    } catch (error) {
+      if (error?.code === 'ENOENT') {
+        throw new Error(
+          `GitHub App token minting failed: the configured private key file for app ${appConfig.appId} does not exist; ${hint}`,
+        );
+      }
+      if (error?.code === 'EACCES' || error?.code === 'EPERM') {
+        throw new Error(
+          `GitHub App token minting failed: the configured private key file for app ${appConfig.appId} is not readable (permission denied); make it readable, then ${hint}`,
+        );
+      }
       throw new Error(
-        `GitHub App token minting failed: the configured private key file for app ${appConfig.appId} is not readable`,
+        `GitHub App token minting failed: the configured private key file for app ${appConfig.appId} could not be read; ${hint}`,
       );
     }
+    if (!String(key).trim()) {
+      throw new Error(
+        `GitHub App token minting failed: the configured private key file for app ${appConfig.appId} is empty; ${hint}`,
+      );
+    }
+    return key;
   }
 
   async function installationForRepo(repo, jwt) {

@@ -281,6 +281,10 @@ agent pushes should use the App noreply identity that `github_identity` prints
   Writes never fall back to the host `gh` login.
 - A write tool reports a missing permission: grant the named App permission
   (Contents: write, Pull requests: write) and approve the installation update.
+- `pr_review` refuses an approval with no known reviewer identity: set
+  `GHUB_MCP_GITHUB_APP_SLUG` to the App's slug so the App identity can be
+  compared with the PR author. An App may request changes or comment on its
+  own PR, but never approve it.
 
 To disable wake, set `GHUB_MCP_WAKE_ADAPTER=off` in the client registration,
 remove the OMP extension or Claude Code dev-channels launch flag if used, and restart/resume the client.

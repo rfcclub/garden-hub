@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, readdirSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, readdirSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { createPublicKey, createVerify, generateKeyPairSync } from 'node:crypto';
 import { tmpdir } from 'node:os';
@@ -141,11 +141,10 @@ test('PR-001: a new head makes an existing reviewer watch actionable again', () 
   assert.equal(result.watch.approvedBaseSha, undefined);
 });
 
-test('PR-003: a GitHub login matching the author cannot submit a review', () => {
+test('PR-003: a reviewer matching the PR author cannot approve it', () => {
   const calls = [];
   const run = (args) => {
     calls.push(args);
-    if (args.join(' ') === 'api user --jq .login') return { stdout: 'coder\n' };
     throw new Error(`unexpected command: ${args.join(' ')}`);
   };
 
@@ -153,13 +152,48 @@ test('PR-003: a GitHub login matching the author cannot submit a review', () => 
     () =>
       submitReview({
         run,
-        pullRequest: snapshot({ author: 'coder' }),
+        pullRequest: snapshot({ author: 'garden-agent-codex' }),
         event: 'approve',
         body: 'looks good',
+        reviewer: 'garden-agent-codex',
       }),
     /author/i,
   );
+  assert.deepEqual(calls, [], 'a self-approval must not reach GitHub');
+});
+
+test('PR-012: the author identity check never runs the host gh login', () => {
+  const calls = [];
+  const run = (args) => {
+    calls.push(args);
+    return { stdout: '' };
+  };
+
+  const review = submitReview({
+    run,
+    pullRequest: snapshot({ author: 'garden-agent-codex' }),
+    event: 'request_changes',
+    body: 'please fix',
+    reviewer: 'garden-agent-codex',
+  });
+
+  assert.deepEqual(review, { ok: true, event: 'REQUEST_CHANGES', reviewer: 'garden-agent-codex' });
   assert.equal(calls.length, 1);
+  assert.equal(calls[0].join(' ').includes('api user'), false);
+});
+
+test('PR-013: an approval with no known reviewer identity fails closed', () => {
+  const calls = [];
+  const run = (args) => {
+    calls.push(args);
+    return { stdout: '' };
+  };
+
+  assert.throws(
+    () => submitReview({ run, pullRequest: snapshot(), event: 'approve', body: 'ok' }),
+    /GHUB_MCP_GITHUB_APP_SLUG/,
+  );
+  assert.deepEqual(calls, []);
 });
 
 test('PR-004: an approval for an old head is rejected before merge', () => {
@@ -351,6 +385,38 @@ test('MCP-003: separate Codex and Claude Code stdio processes share a durable in
   assert.equal(message.body, 'can you review?');
 });
 
+test('MCP-004: one stdio batch answers every request and notifications stay silent', () => {
+  const root = stateRoot();
+  const replies = runStdioClient('codex', root, [
+    [
+      { jsonrpc: '2.0', id: 1, method: 'tools/list' },
+      {
+        jsonrpc: '2.0',
+        id: 2,
+        method: 'tools/call',
+        params: { name: 'message_send', arguments: { to: 'claude-code', body: 'batch member' } },
+      },
+      { jsonrpc: '2.0', method: 'notifications/initialized' },
+      {
+        jsonrpc: '2.0',
+        id: 3,
+        method: 'tools/call',
+        params: {
+          name: 'pr_create',
+          arguments: { repo: 'example-org/garden-hub', head: 'feature', base: 'main', title: 'Batch' },
+        },
+      },
+    ],
+  ]);
+
+  assert.deepEqual(replies.map((reply) => reply.id), [1, 2, 3]);
+  assert.ok(Array.isArray(replies[0].result.tools));
+  assert.equal(JSON.parse(replies[1].result.content[0].text).to, 'claude-code');
+  // An asynchronous member resolves on its own instead of swallowing its batch mates.
+  assert.equal(replies[2].result.isError, true);
+  assert.match(JSON.parse(replies[2].result.content[0].text).error, /not configured/i);
+});
+
 test('README documents both client registrations and the actor boundary', () => {
   const readme = readFileSync(README, 'utf8');
   assert.match(readme, /codex mcp add garden-hub/);
@@ -518,6 +584,101 @@ test('APP-003: a failed write never surfaces the minted token', async () => {
   assert.doesNotMatch(JSON.stringify(reply), /gh[sru]_[A-Za-z0-9]{8,}/);
 });
 
+test('APP-012: pr_review uses the configured app identity instead of the host login', async () => {
+  const root = stateRoot();
+  const { githubApp, fakeToken } = appConfigured();
+  const calls = [];
+  const server = createMcpServer({
+    root,
+    actor: 'codex',
+    peers: ['codex', 'claude-code'],
+    githubApp,
+    github: {
+      createPullRequest: () => {
+        throw new Error('not used');
+      },
+      // The PR was opened by the same app the server is configured for.
+      getPullRequestSnapshot: () => snapshot({ author: 'garden-agent-codex' }),
+      mergePullRequest: () => ({ ok: true }),
+      parsePullRequestUrl: () => ({
+        repo: 'example-org/garden-hub',
+        number: 7,
+        url: 'https://github.com/example-org/garden-hub/pull/7',
+      }),
+      pollWatch: () => ({ state: 'awaiting_review' }),
+      submitReview: (args) => {
+        calls.push(args);
+        return { ok: true, event: 'REQUEST_CHANGES', reviewer: args.reviewer };
+      },
+    },
+  });
+
+  const reply = await server.handle({
+    jsonrpc: '2.0',
+    id: 1,
+    method: 'tools/call',
+    params: {
+      name: 'pr_review',
+      arguments: {
+        prUrl: 'https://github.com/example-org/garden-hub/pull/7',
+        event: 'request_changes',
+        body: 'needs work',
+      },
+    },
+  });
+
+  assert.equal(reply.result.isError, undefined);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].reviewer, 'garden-agent-codex');
+  assert.deepEqual(calls[0].env, { GH_TOKEN: fakeToken });
+  assert.doesNotMatch(JSON.stringify(reply), new RegExp(fakeToken));
+});
+
+test('APP-013: the app cannot approve its own pull request and no write happens', async () => {
+  const root = stateRoot();
+  const { githubApp } = appConfigured();
+  const calls = [];
+  const server = createMcpServer({
+    root,
+    actor: 'codex',
+    peers: ['codex', 'claude-code'],
+    githubApp,
+    github: {
+      createPullRequest: () => {
+        throw new Error('not used');
+      },
+      getPullRequestSnapshot: () => snapshot({ author: 'garden-agent-codex' }),
+      mergePullRequest: () => ({ ok: true }),
+      parsePullRequestUrl: () => ({
+        repo: 'example-org/garden-hub',
+        number: 7,
+        url: 'https://github.com/example-org/garden-hub/pull/7',
+      }),
+      pollWatch: () => ({ state: 'awaiting_review' }),
+      submitReview,
+    },
+  });
+
+  const reply = await server.handle({
+    jsonrpc: '2.0',
+    id: 1,
+    method: 'tools/call',
+    params: {
+      name: 'pr_review',
+      arguments: {
+        prUrl: 'https://github.com/example-org/garden-hub/pull/7',
+        event: 'approve',
+        body: 'ship it',
+      },
+    },
+  });
+
+  assert.equal(reply.result.isError, true);
+  assert.match(JSON.parse(reply.result.content[0].text).error, /author/i);
+  assert.deepEqual(calls, []);
+  assert.equal(existsSync(join(root, 'audit.jsonl')), false, 'a refused review must not be audited');
+});
+
 test('APP-004: github_identity reports the app actor without a token', () => {
   const root = stateRoot();
   const { githubApp, fakeToken } = appConfigured();
@@ -646,16 +807,58 @@ test('APP-009: unreachable GitHub and unreadable keys fail with an app-specific 
   });
   await assert.rejects(offline.mintToken({ repo: 'example-org/garden-hub' }), /minting failed: the GitHub API is unreachable/);
 
-  const noKey = createGithubAppAuth({
+  const unreadable = (code, pattern) =>
+    createGithubAppAuth({
+      env: { GHUB_MCP_GITHUB_APP_ID: '1234', GHUB_MCP_GITHUB_APP_PRIVATE_KEY_FILE: '/keys/app.pem' },
+      readFile: () => {
+        throw Object.assign(new Error('read failed'), { code });
+      },
+      fetchImpl: () => Promise.reject(new Error('must not be called')),
+    });
+
+  await assert.rejects(
+    unreadable('ENOENT').mintToken({ repo: 'example-org/garden-hub' }),
+    (error) => {
+      assert.match(error.message, /private key file for app 1234 does not exist/);
+      assert.match(error.message, /GHUB_MCP_GITHUB_APP_PRIVATE_KEY_FILE/);
+      assert.doesNotMatch(error.message, /keys\/app\.pem|ENOENT|read failed/);
+      return true;
+    },
+  );
+
+  await assert.rejects(
+    unreadable('EACCES').mintToken({ repo: 'example-org/garden-hub' }),
+    (error) => {
+      assert.match(error.message, /private key file for app 1234 is not readable \(permission denied\)/);
+      assert.match(error.message, /GHUB_MCP_GITHUB_APP_PRIVATE_KEY_FILE/);
+      assert.doesNotMatch(error.message, /keys\/app\.pem|EACCES/);
+      return true;
+    },
+  );
+
+  const brokenRead = createGithubAppAuth({
     env: { GHUB_MCP_GITHUB_APP_ID: '1234', GHUB_MCP_GITHUB_APP_PRIVATE_KEY_FILE: '/keys/app.pem' },
     readFile: () => {
-      throw new Error('ENOENT');
+      throw new Error('input/output error');
     },
     fetchImpl: () => Promise.reject(new Error('must not be called')),
   });
-  await assert.rejects(noKey.mintToken({ repo: 'example-org/garden-hub' }), (error) => {
-    assert.match(error.message, /private key file for app 1234 is not readable/);
-    assert.doesNotMatch(error.message, /keys\/app\.pem|ENOENT/);
+  await assert.rejects(brokenRead.mintToken({ repo: 'example-org/garden-hub' }), (error) => {
+    assert.match(error.message, /private key file for app 1234 could not be read/);
+    assert.match(error.message, /GHUB_MCP_GITHUB_APP_PRIVATE_KEY_FILE/);
+    assert.doesNotMatch(error.message, /keys\/app\.pem|input\/output error/);
+    return true;
+  });
+
+  const emptyKey = createGithubAppAuth({
+    env: { GHUB_MCP_GITHUB_APP_ID: '1234', GHUB_MCP_GITHUB_APP_PRIVATE_KEY_FILE: '/keys/app.pem' },
+    readFile: () => '   \n',
+    fetchImpl: () => Promise.reject(new Error('must not be called')),
+  });
+  await assert.rejects(emptyKey.mintToken({ repo: 'example-org/garden-hub' }), (error) => {
+    assert.match(error.message, /private key file for app 1234 is empty/);
+    assert.match(error.message, /GHUB_MCP_GITHUB_APP_PRIVATE_KEY_FILE/);
+    assert.doesNotMatch(error.message, /keys\/app\.pem/);
     return true;
   });
 });

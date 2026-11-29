@@ -37,7 +37,7 @@ claude mcp add garden-hub \
 
 Restart the affected client sessions after registration. Each client is bound to its own actor by `GHUB_MCP_ACTOR`, so a tool argument cannot claim to be the other peer. A message is kept while the peer is offline. PR watches are polled while an MCP client is running; there is no daemon or webhook.
 
-The configured actor selects the App that writes to GitHub, so an agent cannot write as its peer. Read-only calls still use the host `gh` login, which does not distinguish one client from another, so GitHub-author identity is checked again before review or merge.
+The configured actor selects the App that writes to GitHub, so an agent cannot write as its peer. Read-only calls still use the host `gh` login, which does not distinguish one client from another. Review and merge therefore take the caller identity from the configured App (`GHUB_MCP_GITHUB_APP_SLUG`), not from the host login: an approval from the PR author is refused, and an approval whose App identity cannot be resolved is refused instead of falling back to the host login.
 
 ### GitHub App identity
 

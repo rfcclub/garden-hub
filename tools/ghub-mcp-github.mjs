@@ -76,10 +76,6 @@ export function defaultGhRunner(args, { env } = {}) {
   };
 }
 
-export function getGithubLogin({ run = defaultGhRunner, env } = {}) {
-  return String(outputOf(run(['api', 'user', '--jq', '.login'], { env }))).trim();
-}
-
 export function getPullRequestSnapshot({ pullRequest, run = defaultGhRunner } = {}) {
   const { repo, number, url } = pullRequest;
   const pull = jsonOutput(run, ['api', `repos/${repo}/pulls/${number}`]);
@@ -138,16 +134,42 @@ export function createPullRequest({ repo, head, base, title, body = '', env, run
   return parsePullRequestUrl(output);
 }
 
-export function submitReview({ pullRequest, event, body = '', env, run = defaultGhRunner } = {}) {
+function normalizedActor(value) {
+  return String(value ?? '').trim().toLowerCase().replace(/\[bot\]$/, '');
+}
+
+function sameActor(left, right) {
+  const actor = normalizedActor(left);
+  return actor !== '' && actor === normalizedActor(right);
+}
+
+export function submitReview({
+  pullRequest,
+  event,
+  body = '',
+  env,
+  reviewer,
+  run = defaultGhRunner,
+} = {}) {
   const normalizedEvent = {
     approve: 'APPROVE',
     request_changes: 'REQUEST_CHANGES',
     comment: 'COMMENT',
   }[event];
   if (!normalizedEvent) throw new Error('review event must be approve, request_changes, or comment');
-  const login = getGithubLogin({ run, env });
-  if (login === pullRequest.author) {
-    throw new Error('the PR author cannot submit a review');
+  // Writes run as the calling agent's GitHub App, so the caller identity comes from
+  // that App rather than from the host `gh` login. Approving fails closed when the
+  // identity is unknown: an unchecked approval could otherwise bypass the
+  // author-versus-reviewer rule.
+  if (normalizedEvent === 'APPROVE') {
+    if (normalizedActor(reviewer) === '') {
+      throw new Error(
+        'cannot approve without a known reviewer identity: set GHUB_MCP_GITHUB_APP_SLUG for this server so the app identity can be compared with the PR author',
+      );
+    }
+    if (sameActor(reviewer, pullRequest.author)) {
+      throw new Error('the PR author cannot approve its own pull request');
+    }
   }
   run([
     'api',
@@ -159,7 +181,7 @@ export function submitReview({ pullRequest, event, body = '', env, run = default
     '-f',
     `body=${body}`,
   ], { env });
-  return { ok: true, event: normalizedEvent, reviewer: login };
+  return { ok: true, event: normalizedEvent, ...(reviewer ? { reviewer } : {}) };
 }
 
 export function pollWatch({ store, watch, snapshot }) {
