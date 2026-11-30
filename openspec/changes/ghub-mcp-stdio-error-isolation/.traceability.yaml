@@ -1,0 +1,10 @@
+scenarios:
+  - scenario: isolate-stdio-handler-failures-malformed-initialize-in-a-batch
+    test: tests/ghub-mcp-stdio-error-isolation/orca.test.ts
+    assertion: malformed initialize is isolated from its neighbors
+  - scenario: isolate-stdio-handler-failures-handler-failures-in-a-batch
+    test: tests/ghub-mcp-stdio-error-isolation/orca.test.ts
+    assertion: batch handler failures preserve order and notification silence
+  - scenario: isolate-stdio-handler-failures-handler-failure-in-a-single-request
+    test: tests/ghub-mcp-stdio-error-isolation/orca.test.ts
+    assertion: single handler failures preserve the transport

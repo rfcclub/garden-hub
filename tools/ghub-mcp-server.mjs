@@ -409,6 +409,17 @@ export function runStdio(server = createMcpServer()) {
     if (value === undefined) return;
     process.stdout.write(`${JSON.stringify(value)}\n`);
   };
+  const dispatch = (request) => {
+    const fail = () => request !== null && typeof request === 'object' &&
+      Object.hasOwn(request, 'id')
+      ? protocolError(request.id, -32603, 'Internal error')
+      : undefined;
+    try {
+      return Promise.resolve(server.handle(request)).catch(fail);
+    } catch {
+      return Promise.resolve(fail());
+    }
+  };
   lines.on('line', (line) => {
     let request;
     try {
@@ -418,12 +429,12 @@ export function runStdio(server = createMcpServer()) {
       return;
     }
     if (Array.isArray(request)) {
-      Promise.all(request.map((member) => server.handle(member))).then((responses) => {
+      Promise.all(request.map((member) => dispatch(member))).then((responses) => {
         for (const response of responses) send(response);
       });
       return;
     }
-    Promise.resolve(server.handle(request)).then(send);
+    dispatch(request).then(send);
   });
 }
 
