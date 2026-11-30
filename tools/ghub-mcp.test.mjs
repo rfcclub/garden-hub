@@ -17,6 +17,7 @@ import {
 } from './ghub-mcp-github.mjs';
 import { createGithubAppAuth, createAppJwt } from './ghub-mcp-github-app.mjs';
 import { createMcpServer } from './ghub-mcp-server.mjs';
+import '../tests/ghub-mcp-stdio-error-isolation/stdio-regression.node.mjs';
 
 const SERVER = fileURLToPath(new URL('./ghub-mcp-server.mjs', import.meta.url));
 const README = fileURLToPath(new URL('../README.md', import.meta.url));
