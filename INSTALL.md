@@ -62,16 +62,32 @@ Do not register a second conflicting `garden-hub` entry in another scope.
 | Client | Mail tools | Automatic inbox wake |
 | --- | --- | --- |
 | Claude Code | Yes, actor `claude-code` | Automatic (`claude` channel); launch with the dev-channels flag below |
-| Patched Codex candidate | Yes, actor `codex` | Automatic (`codex`); exact server name required |
-| Stock Codex | MCP tools | Hint is sent; do not assume stock Codex acts on it |
+| Patched Codex candidate | Yes, actor `codex` | Opt-in (`codex`) via `GHUB_MCP_TRUSTED_CODEX_SERVER=garden-hub`; exact registered name required |
+| Stock Codex | MCP tools | None unless the opt-in above is set; stock Codex is assumed not to act on the hint |
 | OMP + bundled extension | Yes, actor `codex` | Automatic (`omp`); extension must be loaded |
-| Other stdio MCP clients | Subject to client MCP support | Automatic only if the client negotiates `common`; otherwise pull |
+| Other stdio MCP clients | Subject to client MCP support | Automatic only if the client negotiates `common`; otherwise pull, with optional drop hints below |
+| Clients that open with a discovery request | Yes, with or without a handshake | After initialization, automatic only when the client negotiates `common` or its `clientInfo.name` matches a known adapter and that adapter's setup conditions are met; otherwise pull, with optional drop hints below |
+
+The server speaks the 2025 initialization lifecycle (`initialize`, then
+`notifications/initialized`). A client that opens with `server/discover` receives
+a generic `-32601 method not found` and must fall back to `initialize`; that
+fallback is load-bearing, and a client that supports only the newer lifecycle and
+will not initialise is unsupported. The split is tools versus wake, not tools
+versus nothing: `tools/list` and `tools/call` are answered without any handshake,
+so mail is readable even from a client that never initialises; only wake needs
+the handshake. Details and the pinned regression test are in
+[docs/channel-wake.md](docs/channel-wake.md#handshake).
 
 Leave `GHUB_MCP_WAKE_ADAPTER` unset: the server picks the wake path from the
 client that connects (`clientInfo.name` `Claude Code`, `codex-mcp-client`,
 `omp-coding-agent`, or a client negotiating `garden-hub/channel-wake` v1).
-Set it to `off` for pull-only, or to `common`/`codex`/`omp`/`claude` to force
-one path.
+Set it to `off` for pull-only, or to `common`/`codex`/`omp`/`claude`/`drop` to
+force one path. Optionally set `GHUB_MCP_WAKE_DROP_DIR` to an already existing,
+owner-controlled mode-0700 directory outside the store, dedicated to that one
+store. In auto mode this is a fallback for clients without a known adapter.
+Drop creates hint files only: this kit supplies no receiver or cleanup, and no
+end-to-end wake has been demonstrated. See [drop hints](docs/channel-wake.md#optional-drop-hints)
+for limits, failure behavior, and the soft accumulation threshold.
 
 Codex and OMP here are **alternative Codex-side receivers**. Do not run both against
 the same `codex` inbox while proving which session woke: both can see the same
@@ -141,6 +157,7 @@ Keep the previous package for rollback. Register using the candidate:
   --env GHUB_MCP_ACTOR=codex \
   --env GHUB_MCP_PEERS=codex,claude-code \
   --env "GHUB_MCP_STATE_DIR=$GHUB_STATE" \
+  --env GHUB_MCP_TRUSTED_CODEX_SERVER=garden-hub \
   -- "$GHUB_NODE" "$GHUB_DIR/tools/ghub-mcp-server.mjs"
 "$GHUB_CODEX/bin/codex" mcp get garden-hub
 ```
@@ -150,6 +167,14 @@ Launch/resume the intended conversation with **that binary**. Merely running
 workstation, wait for explicit activation/restart authority; do not kill
 the current session or use an app-server to inject into a substitute thread.
 The registered name must be exactly `garden-hub`; lookalike names are denied.
+
+`GHUB_MCP_TRUSTED_CODEX_SERVER=garden-hub` is the explicit opt-in for the
+`codex/user-input` bridge. Leave it unset for pull-only mail: nothing is trusted
+by default. The env is not a security boundary by itself (the same operator sets
+it); the enforcement that follows the contract is the client side: patched Codex
+accepts `codex/user-input` only from the server it registered as exactly
+`garden-hub`. Configure the opt-in there and keep other servers off that
+allowlist.
 
 ### OMP: native MCP config plus extension
 
@@ -212,6 +237,7 @@ Offline, from the source or extracted kit:
 cd "$GHUB_DIR"
 node --test tools/ghub-mcp.test.mjs
 node --check extensions/garden-hub-wake.mjs
+node tools/ghub-watch-probe.mjs   # host filesystem-watcher verdict
 ```
 
 These tests use temporary state and mocked GitHub results, not live PR writes.
@@ -267,6 +293,11 @@ agent pushes should use the App noreply identity that `github_identity` prints
 - Missing tools: check the absolute Node/module paths, trusted config scope,
   client restart, and MCP stderr. stdout must contain only JSON-RPC.
 - Empty inbox: compare actor and **resolved state paths** on both clients.
+- Mail exists but no wake on one host: run `npm run test:watch-probe`. If it
+  reports `supported: false`, the host's filesystem watcher never delivers a
+  callback (Garden Hub #6 saw this on macOS arm64). Startup and reconnect
+  scanning still work; live wake does not, and mail must be read with
+  `message_inbox`. There is no polling fallback.
 - Mail exists but no wake: check patched binary identity or OMP extension,
   exact `garden-hub` name, that `GHUB_MCP_WAKE_ADAPTER` is not `off`, and the
   initialized connection. Claude Code also needs the dev-channels launch flag;
