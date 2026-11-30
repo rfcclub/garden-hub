@@ -1,0 +1,40 @@
+scenarios:
+  - scenario: opt-in-and-binding-existing-behavior
+    test: tests/common-mcp-channel-wake/specs/drop-wake.test.ts
+    assertion: drop selection preserves existing auto precedence and requires a configured fallback
+  - scenario: opt-in-and-binding-unknown-client
+    test: tests/common-mcp-channel-wake/specs/drop-wake.test.ts
+    assertion: an unknown auto client selects a configured drop directory without advertising on-wire wake
+  - scenario: opt-in-and-binding-invalid-directory-or-store
+    test: tests/common-mcp-channel-wake/specs/drop-wake.test.ts
+    assertion: missing drop directory degrades once without creating a directory or arming a watcher
+  - scenario: no-clobber-hint-installation-eligible-message
+    test: tests/common-mcp-channel-wake/specs/drop-wake.test.ts
+    assertion: the initial scan installs a private minimal hint for already pending mail
+  - scenario: no-clobber-hint-installation-existing-final-entry
+    test: tests/common-mcp-channel-wake/specs/drop-wake.test.ts
+    assertion: an existing malformed final is preserved and reported instead of adopted
+  - scenario: no-clobber-hint-installation-temporary-name-collision-or-replacement
+    test: tests/common-mcp-channel-wake/specs/drop-wake.test.ts
+    assertion: exclusive temp creation preserves a pre-existing entry on EEXIST
+  - scenario: no-clobber-hint-installation-cleanup-failure
+    test: tests/common-mcp-channel-wake/specs/drop-wake.test.ts
+    assertion: an unlink failure reports once and leaves the attempted temp
+  - scenario: no-clobber-hint-installation-concurrent-producers
+    test: tests/common-mcp-channel-wake/specs/drop-wake.test.ts
+    assertion: two concurrent producers preserve one final and the losing producer validates the winner before adoption
+  - scenario: bounded-connection-lifecycle-delivered-watcher-callback
+    test: tests/common-mcp-channel-wake/specs/drop-wake.test.ts
+    assertion: a healthy binding and delivered watcher callback install one private minimal hint idempotently
+  - scenario: bounded-connection-lifecycle-suppressed-callbacks
+    test: tests/common-mcp-channel-wake/specs/drop-wake.test.ts
+    assertion: no callback and no ack produces no hint until a later delivered callback
+  - scenario: bounded-connection-lifecycle-watcher-failure-or-invalidation
+    test: tests/common-mcp-channel-wake/specs/drop-wake.test.ts
+    assertion: a watcher error leaves earlier hints and disables callbacks and ack until a new connection
+  - scenario: bounded-connection-lifecycle-successful-acknowledgement
+    test: tests/common-mcp-channel-wake/specs/drop-wake.test.ts
+    assertion: a successful same-connection acknowledgement reconciles other pending mail without pruning the earlier hint
+  - scenario: bounded-connection-lifecycle-soft-threshold
+    test: tests/common-mcp-channel-wake/specs/drop-wake.test.ts
+    assertion: the per-store and recipient threshold stops further installs without deleting existing hints
