@@ -66,17 +66,14 @@ export function parsePullRequestUrl(value) {
   };
 }
 
-export function defaultGhRunner(args) {
+export function defaultGhRunner(args, { env } = {}) {
   return {
     stdout: execFileSync('gh', args, {
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'pipe'],
+      env: { ...process.env, ...env },
     }),
   };
-}
-
-export function getGithubLogin({ run = defaultGhRunner } = {}) {
-  return String(outputOf(run(['api', 'user', '--jq', '.login']))).trim();
 }
 
 export function getPullRequestSnapshot({ pullRequest, run = defaultGhRunner } = {}) {
@@ -112,7 +109,7 @@ export function getPullRequestSnapshot({ pullRequest, run = defaultGhRunner } = 
   };
 }
 
-export function createPullRequest({ repo, head, base, title, body = '', run = defaultGhRunner } = {}) {
+export function createPullRequest({ repo, head, base, title, body = '', env, run = defaultGhRunner } = {}) {
   for (const [name, value] of Object.entries({ repo, head, base, title })) {
     if (typeof value !== 'string' || value.trim() === '') throw new Error(`${name} is required`);
   }
@@ -131,22 +128,48 @@ export function createPullRequest({ repo, head, base, title, body = '', run = de
         title,
         '--body',
         body,
-      ]),
+      ], { env }),
     ),
   ).trim();
   return parsePullRequestUrl(output);
 }
 
-export function submitReview({ pullRequest, event, body = '', run = defaultGhRunner } = {}) {
+function normalizedActor(value) {
+  return String(value ?? '').trim().toLowerCase().replace(/\[bot\]$/, '');
+}
+
+function sameActor(left, right) {
+  const actor = normalizedActor(left);
+  return actor !== '' && actor === normalizedActor(right);
+}
+
+export function submitReview({
+  pullRequest,
+  event,
+  body = '',
+  env,
+  reviewer,
+  run = defaultGhRunner,
+} = {}) {
   const normalizedEvent = {
     approve: 'APPROVE',
     request_changes: 'REQUEST_CHANGES',
     comment: 'COMMENT',
   }[event];
   if (!normalizedEvent) throw new Error('review event must be approve, request_changes, or comment');
-  const login = getGithubLogin({ run });
-  if (login === pullRequest.author) {
-    throw new Error('the PR author cannot submit a review');
+  // Writes run as the calling agent's GitHub App, so the caller identity comes from
+  // that App rather than from the host `gh` login. Approving fails closed when the
+  // identity is unknown: an unchecked approval could otherwise bypass the
+  // author-versus-reviewer rule.
+  if (normalizedEvent === 'APPROVE') {
+    if (normalizedActor(reviewer) === '') {
+      throw new Error(
+        'cannot approve without a known reviewer identity: set GHUB_MCP_GITHUB_APP_SLUG for this server so the app identity can be compared with the PR author',
+      );
+    }
+    if (sameActor(reviewer, pullRequest.author)) {
+      throw new Error('the PR author cannot approve its own pull request');
+    }
   }
   run([
     'api',
@@ -157,8 +180,8 @@ export function submitReview({ pullRequest, event, body = '', run = defaultGhRun
     `event=${normalizedEvent}`,
     '-f',
     `body=${body}`,
-  ]);
-  return { ok: true, event: normalizedEvent, reviewer: login };
+  ], { env });
+  return { ok: true, event: normalizedEvent, ...(reviewer ? { reviewer } : {}) };
 }
 
 export function pollWatch({ store, watch, snapshot }) {
@@ -209,7 +232,7 @@ export function evaluateMergeEligibility({ watch, snapshot } = {}) {
   return { ok: true };
 }
 
-export function mergePullRequest({ watch, snapshot, run = defaultGhRunner } = {}) {
+export function mergePullRequest({ watch, snapshot, env, run = defaultGhRunner } = {}) {
   const eligibility = evaluateMergeEligibility({ watch, snapshot });
   if (!eligibility.ok) return eligibility;
   run([
@@ -221,6 +244,6 @@ export function mergePullRequest({ watch, snapshot, run = defaultGhRunner } = {}
     '--merge',
     '--match-head-commit',
     snapshot.head,
-  ]);
+  ], { env });
   return { ok: true, head: snapshot.head };
 }
