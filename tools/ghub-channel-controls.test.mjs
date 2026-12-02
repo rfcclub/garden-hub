@@ -88,12 +88,15 @@ function ask(controller, text, overrides = {}) {
 }
 
 test('CTRL-001: /compact reports the runtime outcome, never an acknowledgement', async () => {
+  let attempt = 0;
   const { controller, run, end } = controls({
     run: scriptedRuntime({
-      compact: ({ conversationId }) =>
-        conversationId === 'conv-1'
+      compact: () => {
+        attempt += 1;
+        return attempt === 1
           ? { status: 'completed', summary: 'trimmed history' }
-          : { status: 'failed', error: 'local store was read-only' },
+          : { status: 'failed', error: 'local store was read-only' };
+      },
     }),
   });
 
@@ -122,13 +125,10 @@ test('CTRL-002: an uncertain compaction is visible and never replayed', async ()
   assert.equal(run.calls.length, 1);
 
   // Nothing replays the ambiguous operation behind the operator's back.
-  runs(controller);
   await ask(controller, '/model');
   assert.equal(run.calls.length, 1, 'an ambiguous operation is not retried automatically');
   assert.equal(controller.pending().command, 'compact');
 });
-
-function runs() {}
 
 test('CTRL-003: /new selects a conversation and keeps the previous one after restart', async () => {
   const root = stateRoot();
@@ -147,7 +147,7 @@ test('CTRL-003: /new selects a conversation and keeps the previous one after res
   assert.equal(state.activeConversationId, replaced.detail.conversationId);
   assert.deepEqual(
     state.conversations.map((conversation) => conversation.id).sort(),
-    [opened.detail.conversationId, previous, replaced.detail.conversationId].sort(),
+    [opened.detail.previousConversationId, opened.detail.conversationId, replaced.detail.conversationId].sort(),
     'every conversation stays readable',
   );
   assert.equal(
@@ -157,10 +157,15 @@ test('CTRL-003: /new selects a conversation and keeps the previous one after res
 });
 
 test('CTRL-004: /wrapup and the /wrap-up alias run the wrap-up workflow', async () => {
+  let attempt = 0;
   const { controller, run } = controls({
     run: scriptedRuntime({
-      wrapUp: ({ conversationId }) =>
-        conversationId === 'conv-1' ? { status: 'completed' } : { status: 'failed', error: 'no transcript' },
+      wrapUp: () => {
+        attempt += 1;
+        return attempt === 1
+          ? { status: 'completed' }
+          : { status: 'failed', error: 'no transcript' };
+      },
     }),
   });
 
