@@ -1,0 +1,65 @@
+scenarios:
+  - scenario: compaction-reports-its-own-outcome
+    test: tools/ghub-channel-controls.test.mjs
+    assertion: CTRL-001 reports the runtime outcome and never treats an acknowledgement as success
+    status: passing
+  - scenario: uncertainty-is-visible-and-not-replayed
+    test: tools/ghub-channel-controls.test.mjs
+    assertion: CTRL-002 keeps an ambiguous compaction visible as pending and never replays it
+    status: passing
+  - scenario: new-conversation-preserves-the-old-one
+    test: tools/ghub-channel-controls.test.mjs
+    assertion: CTRL-003 archives the previous conversation and keeps the new one selected after restart
+    status: passing
+  - scenario: wrap-up-workflow-and-its-alias
+    test: tools/ghub-channel-controls.test.mjs
+    assertion: CTRL-004 runs the same wrap-up workflow for /wrapup and /wrap-up and reports its outcome
+    status: passing
+  - scenario: summary-wraps-up-before-compacting
+    test: tools/ghub-channel-controls.test.mjs
+    assertion: CTRL-005 compacts only after a verified wrap-up of the same conversation
+    status: passing
+  - scenario: summary-wraps-up-before-compacting
+    test: tools/ghub-channel-controls.test.mjs
+    assertion: CTRL-006 reports partial completion when compaction fails after wrap-up
+    status: passing
+  - scenario: summary-wraps-up-before-compacting
+    test: tools/ghub-channel-controls.test.mjs
+    assertion: CTRL-007 never compacts after a failed wrap-up
+    status: passing
+  - scenario: model-listing-and-selection
+    test: tools/ghub-channel-controls.test.mjs
+    assertion: CTRL-008 lists advertised choices as not verified and rejects unsupported ids
+    status: passing
+  - scenario: model-listing-and-selection
+    test: tools/ghub-channel-controls.test.mjs
+    assertion: CTRL-009 persists only a confirmed model and reports an uncertain update without retry
+    status: passing
+  - scenario: model-change-pause
+    test: tools/ghub-channel-controls.test.mjs
+    assertion: CTRL-009 reports paused and leaves the persisted model unchanged
+    status: passing
+  - scenario: reasoning-effort
+    test: tools/ghub-channel-controls.test.mjs
+    assertion: CTRL-010 lists efforts for the selected model and rejects unadvertised values
+    status: passing
+  - scenario: authorization-scope
+    test: tools/ghub-channel-controls.test.mjs
+    assertion: CTRL-011 ignores other users and chats and passes normal text through
+    status: passing
+  - scenario: overlapping-operations
+    test: tools/ghub-channel-controls.test.mjs
+    assertion: CTRL-012 reports busy without queueing and still delivers normal messages
+    status: passing
+  - scenario: finite-deadlines
+    test: tools/ghub-channel-controls.test.mjs
+    assertion: CTRL-013 settles an overdue operation as uncertain with deadline-exceeded and never retries
+    status: passing
+  - scenario: restart-recoverability
+    test: tools/ghub-channel-controls.test.mjs
+    assertion: CTRL-014 surfaces an interrupted operation as uncertain with interrupted-restart and never resumes it
+    status: passing
+  - scenario: state-is-private-and-minimal
+    test: tools/ghub-channel-controls.test.mjs
+    assertion: CTRL-016 keeps one private atomic state file with inflight null when idle
+    status: passing
