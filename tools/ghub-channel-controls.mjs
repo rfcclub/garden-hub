@@ -56,7 +56,12 @@ export function createChannelControls({
   modelPause = () => false,
 }) {
   if (!stateRoot) throw new Error('stateRoot is required');
+  if (typeof operatorId !== 'string' || !operatorId.trim()) throw new Error('operatorId is required');
+  if (typeof chatId !== 'string' || !chatId.trim()) throw new Error('chatId is required');
   if (!catalog || !Array.isArray(catalog.models)) throw new Error('catalog with models is required');
+  if (!catalog.models.some((model) => model && model.id === catalog.defaultModel)) {
+    throw new Error('catalog.defaultModel must be one of catalog.models');
+  }
 
   const statePath = join(stateRoot, STATE_FILE);
 
@@ -103,8 +108,8 @@ export function createChannelControls({
     return entry && Array.isArray(entry.efforts) ? [...entry.efforts] : [];
   }
 
-  function busy() {
-    return { kind: 'control', status: 'busy', detail: { inflight: inflight.command } };
+  function busy(command) {
+    return { kind: 'control', command, status: 'busy', detail: { inflight: inflight.command } };
   }
 
   // One in-process operation slot. An overlapping control is reported busy and
@@ -125,6 +130,21 @@ export function createChannelControls({
     inflight = null;
     persist();
     operation.settle(response);
+  }
+
+  // A runtime that answers after its deadline is not evidence of success, even
+  // when nothing else has run yet to expire the operation.
+  function lateOutcome(operation) {
+    if (now().getTime() - operation.startTime <= deadlineMs) return null;
+    const pending = { command: operation.command, status: 'uncertain', reason: 'deadline-exceeded' };
+    current.pending = pending;
+    return {
+      kind: 'control',
+      command: operation.command,
+      status: 'uncertain',
+      detail: { reason: 'deadline-exceeded', conversationId: operation.conversationId },
+      pending: { ...pending },
+    };
   }
 
   // Maps a runtime outcome onto what the operator is actually told.
@@ -169,8 +189,11 @@ export function createChannelControls({
       started = Promise.reject(error);
     }
     started
-      .then((result) => finish(operation, report(operation, result)))
-      .catch((error) => finish(operation, report(operation, { status: 'failed', error: errorText(error) })));
+      .then((result) => finish(operation, lateOutcome(operation) || report(operation, result)))
+      .catch((error) => finish(
+        operation,
+        lateOutcome(operation) || report(operation, { status: 'failed', error: errorText(error) }),
+      ));
     return operation.promise;
   }
 
@@ -215,6 +238,8 @@ export function createChannelControls({
       return { kind: 'control', command: 'model', status: 'rejected', detail: { current: current.model } };
     }
 
+    if (inflight) return busy('model');
+
     const unresolved = current.pending && current.pending.command === 'model';
     if (current.model === choice && !unresolved) {
       return {
@@ -225,10 +250,13 @@ export function createChannelControls({
       };
     }
 
-    if (inflight) return busy();
-
     const operation = begin('model', current.activeConversationId);
     const settle = (result) => {
+      const late = lateOutcome(operation);
+      if (late) {
+        finish(operation, late);
+        return;
+      }
       if (result && result.status === 'completed') {
         // Only a confirmed update is persisted; an uncertain one is never assumed.
         current.model = choice;
@@ -276,7 +304,7 @@ export function createChannelControls({
   }
 
   function startNewConversation() {
-    if (inflight) return busy();
+    if (inflight) return busy('new');
     const previousConversationId = current.activeConversationId;
     const newConversationId = nextConversationId(current.conversations);
 
@@ -342,6 +370,12 @@ export function createChannelControls({
           compacted = { status: 'failed', error: errorText(error) };
         }
 
+        const late = lateOutcome(operation);
+        if (late) {
+          finish(operation, late);
+          return;
+        }
+
         const completed = ['wrapup'];
         if (compacted && compacted.status === 'completed') {
           finish(operation, {
@@ -389,16 +423,18 @@ export function createChannelControls({
 
   async function handleIncoming({ userId, chatId: incomingChatId, text } = {}) {
     const body = typeof text === 'string' ? text : '';
+    // Padding around a command is noise, not part of the command word.
+    const trimmed = body.trim();
 
     if (userId !== operatorId || incomingChatId !== chatId) {
-      return body.startsWith('/') ? { kind: 'ignored' } : { kind: 'message', text: body };
+      return trimmed.startsWith('/') ? { kind: 'ignored' } : { kind: 'message', text: body };
     }
 
-    if (!body.startsWith('/')) {
+    if (!trimmed.startsWith('/')) {
       return { kind: 'message', text: body };
     }
 
-    const [head, ...rest] = body.split(' ');
+    const [head, ...rest] = trimmed.split(' ');
     const command = head.slice(1);
     const argument = rest.join(' ').trim();
 
@@ -423,7 +459,7 @@ export function createChannelControls({
         return startNewConversation();
 
       case 'compact': {
-        if (inflight) return busy();
+        if (inflight) return busy('compact');
         const operation = begin('compact', current.activeConversationId);
         return runOperation(operation, () => {
           if (typeof runtime.compact !== 'function') {
@@ -435,7 +471,7 @@ export function createChannelControls({
 
       case 'wrapup':
       case 'wrap-up': {
-        if (inflight) return busy();
+        if (inflight) return busy('wrapup');
         const operation = begin('wrapup', current.activeConversationId);
         return runOperation(operation, () => {
           if (typeof runtime.wrapUp !== 'function') {
@@ -446,7 +482,7 @@ export function createChannelControls({
       }
 
       case 'summary': {
-        if (inflight) return busy();
+        if (inflight) return busy('summary');
         return startSummary();
       }
 
