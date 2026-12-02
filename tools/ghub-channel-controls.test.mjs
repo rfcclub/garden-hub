@@ -395,3 +395,128 @@ test('CTRL-016: control state is private, minimal and written atomically', async
   assert.equal(persisted.inflight, null);
   assert.ok(!existsSync(join(root, 'messages')));
 });
+
+test('CTRL-017: a runtime settling after the deadline never reports success', async () => {
+  const time = clock();
+  let releaseCompact;
+  const marking = controls({
+    run: scriptedRuntime({
+      compact: ({ conversationId }) => new Promise((resolve) => {
+        releaseCompact = () => resolve({ status: 'completed', conversationId });
+      }),
+    }),
+    time,
+    deadlineMs: 30_000,
+  });
+  const pendingCompaction = ask(marking.controller, '/compact');
+  time.advance(30_001);
+  releaseCompact();
+  const compacted = await pendingCompaction;
+  assert.equal(compacted.status, 'uncertain', 'a late completion is not success');
+  assert.equal(compacted.detail.reason, 'deadline-exceeded');
+  assert.deepEqual(marking.controller.pending(), {
+    command: 'compact',
+    status: 'uncertain',
+    reason: 'deadline-exceeded',
+  });
+
+  const summaryTime = clock();
+  let releaseSummaryCompact;
+  const summarizing = controls({
+    run: scriptedRuntime({
+      compact: ({ conversationId }) => new Promise((resolve) => {
+        releaseSummaryCompact = () => resolve({ status: 'completed', conversationId });
+      }),
+    }),
+    time: summaryTime,
+    deadlineMs: 30_000,
+  });
+  const pendingSummary = ask(summarizing.controller, '/summary');
+  await new Promise((resolve) => setImmediate(resolve));
+  summaryTime.advance(30_001);
+  releaseSummaryCompact();
+  const summarized = await pendingSummary;
+  assert.equal(summarized.status, 'uncertain', 'a late compaction is not reported as completed');
+  assert.equal(summarized.pending.reason, 'deadline-exceeded');
+  assert.deepEqual(summarizing.run.calls.map((call) => call[0]), ['wrapup', 'compact']);
+
+  const modelTime = clock();
+  let releaseModel;
+  const root = stateRoot();
+  const modeling = controls({
+    root,
+    run: scriptedRuntime({
+      applyModel: () => new Promise((resolve) => {
+        releaseModel = () => resolve({ status: 'completed' });
+      }),
+    }),
+    time: modelTime,
+    deadlineMs: 30_000,
+  });
+  const pendingModel = ask(modeling.controller, '/model garden-pro');
+  modelTime.advance(30_001);
+  releaseModel();
+  const modeled = await pendingModel;
+  assert.equal(modeled.status, 'uncertain', 'a late model update is not verified');
+  assert.equal(modeled.command, 'model');
+  assert.equal(controls({ root, run: scriptedRuntime(), time: modelTime }).controller.state().model, 'garden-mini');
+});
+
+test('CTRL-018: a busy response names the command and blocks a same-model selection', async () => {
+  let release;
+  const { controller } = controls({
+    run: scriptedRuntime({
+      compact: ({ conversationId }) => new Promise((resolve) => {
+        release = () => resolve({ status: 'completed', conversationId });
+      }),
+    }),
+  });
+
+  const first = ask(controller, '/compact');
+  const duplicate = await ask(controller, '/compact');
+  assert.equal(duplicate.status, 'busy');
+  assert.equal(duplicate.command, 'compact');
+
+  const sameModel = await ask(controller, '/model garden-mini');
+  assert.equal(sameModel.status, 'busy', 'the current model is not reported as selected while busy');
+  assert.equal(sameModel.command, 'model');
+  assert.equal(sameModel.detail.inflight, 'compact');
+
+  const newConversation = await ask(controller, '/new');
+  assert.equal(newConversation.status, 'busy');
+  assert.equal(newConversation.command, 'new');
+
+  release();
+  assert.equal((await first).status, 'completed');
+});
+
+test('CTRL-019: leading whitespace still recognises a command', async () => {
+  const { controller } = controls();
+
+  const listed = await ask(controller, '  /model');
+  assert.equal(listed.kind, 'control');
+  assert.equal(listed.command, 'model');
+  assert.equal(listed.status, 'listed');
+
+  const selected = await ask(controller, ' /think low  ');
+  assert.equal(selected.status, 'selected');
+  assert.equal(selected.command, 'think');
+});
+
+test('CTRL-020: unusable configuration is rejected when the controller is built', () => {
+  const base = {
+    stateRoot: stateRoot(),
+    operatorId: OPERATOR,
+    chatId: CHAT,
+    catalog: catalog(),
+    runtime: scriptedRuntime(),
+  };
+
+  assert.throws(() => createChannelControls({ ...base, operatorId: '' }), /operatorId/);
+  assert.throws(() => createChannelControls({ ...base, operatorId: undefined }), /operatorId/);
+  assert.throws(() => createChannelControls({ ...base, chatId: '   ' }), /chatId/);
+  assert.throws(
+    () => createChannelControls({ ...base, catalog: { ...catalog(), defaultModel: 'garden-ghost' } }),
+    /defaultModel/,
+  );
+});
