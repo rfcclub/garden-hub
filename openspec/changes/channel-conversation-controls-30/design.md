@@ -41,7 +41,8 @@ conversation the operator can no longer reason about.
 ## Deadlines and uncertainty
 
 `deadlineMs` bounds how long an admitted operation may stay open. The deadline is
-checked when a control arrives and when a runtime outcome settles. An operation that
+checked when a control arrives, when a runtime outcome settles, and at every
+`/summary` step boundary, so compaction never starts once wrap-up is overdue. An operation that
 exceeds it is closed out as `uncertain` with `reason: 'deadline-exceeded'`; a late
 runtime reply for the same operation can no longer claim success, because the pending
 record for that command is already `uncertain`. Nothing retries automatically.
@@ -71,7 +72,10 @@ restart.
 The catalog is the only source of truth. `/model` lists `catalog.models` ids as
 advertised choices with an explicit note that account availability is not verified.
 A model id absent from the catalog is `rejected` and changes nothing. A confirmed
-runtime update is what makes `selected` — and only a confirmed value is persisted.
+runtime update is what makes `selected` — and only a confirmed value is persisted. A
+runtime without the requested workflow is `failed` with `model-unavailable` (as
+`compact`/`wrapUp` report `compact-unavailable`/`wrapup-unavailable`); a missing
+workflow never stands in for a confirmed change.
 
 `/think` lists the efforts the catalog advertises for the *selected* model and rejects
 values outside that list, which is why switching to a narrower model can remove

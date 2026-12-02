@@ -52,13 +52,13 @@ function scriptedRuntime(script = {}) {
       calls.push(['wrapup', conversationId]);
       return script.wrapUp ? script.wrapUp({ conversationId }) : { status: 'completed' };
     },
-  };
-  if (script.applyModel) {
-    runtime.applyModel = async ({ model }) => {
+    // The fake runtime implements the whole interface; tests drop a method
+    // explicitly when they exercise its unavailable path.
+    applyModel: async ({ model }) => {
       calls.push(['applyModel', model]);
-      return script.applyModel({ model });
-    };
-  }
+      return script.applyModel ? script.applyModel({ model }) : { status: 'completed' };
+    },
+  };
   return runtime;
 }
 
@@ -519,4 +519,50 @@ test('CTRL-020: unusable configuration is rejected when the controller is built'
     () => createChannelControls({ ...base, catalog: { ...catalog(), defaultModel: 'garden-ghost' } }),
     /defaultModel/,
   );
+});
+
+test('CTRL-021: a missing model runtime reports unavailable instead of a verified change', async () => {
+  const root = stateRoot();
+  const run = scriptedRuntime();
+  delete run.applyModel;
+  const { controller } = controls({ root, run });
+
+  const result = await ask(controller, '/model garden-pro');
+  assert.equal(result.status, 'failed', 'a missing runtime never counts as a completed change');
+  assert.equal(result.detail.error, 'model-unavailable');
+  assert.equal(controller.state().model, 'garden-mini', 'nothing is persisted without confirmation');
+
+  const restarted = controls({ root }).controller;
+  assert.equal(restarted.state().model, 'garden-mini');
+  assert.equal(restarted.pending(), null);
+});
+
+test('CTRL-022: /summary settles as uncertain at the wrap-up boundary when wrap-up is overdue', async () => {
+  const time = clock();
+  let releaseWrapUp;
+  const { controller, run } = controls({
+    run: scriptedRuntime({
+      wrapUp: ({ conversationId }) => new Promise((resolve) => {
+        releaseWrapUp = () => resolve({ status: 'completed', conversationId });
+      }),
+    }),
+    time,
+    deadlineMs: 30_000,
+  });
+
+  const summarized = ask(controller, '/summary');
+  await new Promise((resolve) => setImmediate(resolve));
+  time.advance(30_001);
+  releaseWrapUp();
+
+  const result = await summarized;
+  assert.equal(result.status, 'uncertain', 'an overdue wrap-up is not a verified step');
+  assert.equal(result.detail.reason, 'deadline-exceeded');
+  assert.equal(result.pending.reason, 'deadline-exceeded');
+  assert.deepEqual(run.calls.map((call) => call[0]), ['wrapup'], 'compaction never starts after an overdue wrap-up');
+  assert.deepEqual(controller.pending(), {
+    command: 'summary',
+    status: 'uncertain',
+    reason: 'deadline-exceeded',
+  });
 });

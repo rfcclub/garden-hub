@@ -276,13 +276,18 @@ export function createChannelControls({
     try {
       started = typeof runtime.applyModel === 'function'
         ? Promise.resolve(runtime.applyModel({ model: choice }))
-        : Promise.resolve({ status: 'completed' });
+        : Promise.resolve({ status: 'failed', error: 'model-unavailable' });
     } catch (error) {
       started = Promise.reject(error);
     }
     started
       .then(settle)
       .catch((error) => {
+        const late = lateOutcome(operation);
+        if (late) {
+          finish(operation, late);
+          return;
+        }
         finish(operation, report(operation, { status: 'failed', error: errorText(error) }, { detail: { model: choice } }));
       });
     return operation.promise;
@@ -337,6 +342,14 @@ export function createChannelControls({
         return runtime.wrapUp({ conversationId });
       })
       .then(async (wrapped) => {
+        // The wrap-up step must be verified within the deadline. An overdue
+        // step is uncertain, and compaction never starts on top of it.
+        const lateWrapUp = lateOutcome(operation);
+        if (lateWrapUp) {
+          finish(operation, lateWrapUp);
+          return;
+        }
+
         if (!wrapped || wrapped.status !== 'completed') {
           const step = { step: 'wrapup', error: (wrapped && wrapped.error) || 'wrapup-not-confirmed' };
           if (wrapped && wrapped.status === 'uncertain') {
@@ -409,6 +422,13 @@ export function createChannelControls({
         finish(operation, { kind: 'control', command: 'summary', status: 'partial', detail, pending: null });
       })
       .catch((error) => {
+        // A rejection that arrives after the deadline is uncertain, exactly
+        // like a late completion: the runtime may already have done the work.
+        const late = lateOutcome(operation);
+        if (late) {
+          finish(operation, late);
+          return;
+        }
         finish(operation, {
           kind: 'control',
           command: 'summary',

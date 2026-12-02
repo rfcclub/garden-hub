@@ -134,7 +134,7 @@ Controls are accepted only from the configured operator in the configured chat; 
 | `/new` | Selects a new conversation; the previous one is archived, stays readable and survives restart together with the new selection. |
 | `/wrapup`, `/wrap-up` | Runs the wrap-up workflow and reports its own outcome. |
 | `/summary` | Runs wrap-up first and compacts that same conversation only after a verified `completed` wrap-up; a later compaction failure reports `partial`. |
-| `/model [id]` | Lists the current model and the catalog-advertised ids (availability not verified), or selects one; unsupported ids are rejected, a model-change pause reports `paused`, and only a confirmed update is persisted. |
+| `/model [id]` | Lists the current model and the catalog-advertised ids (availability not verified), or selects one; unsupported ids are rejected, a model-change pause reports `paused`, a runtime without `applyModel` fails with `model-unavailable`, and only a confirmed update is persisted. |
 | `/think [effort]` | Lists or selects a reasoning effort the selected model advertises; unadvertised values are rejected. |
 
 One operation runs at a time: a second compact/wrapup/summary reports `busy` without queueing, while normal messages keep flowing. An operation that outlives `deadlineMs` settles as `uncertain` with `deadline-exceeded`, and one interrupted by a restart surfaces as `uncertain` with `interrupted-restart`; neither is retried automatically.
