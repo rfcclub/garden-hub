@@ -115,11 +115,35 @@ The dashboard only reads, and only from `works`:
 
 Rows are selected with `WHERE state = 'blocked'`, ordered newest first by the instant of `updated_at` (`julianday(updated_at)`, so timestamps with mixed offsets compare as times rather than as text), then issue number, then the row's `rowid`. Rows whose `updated_at` is missing or unparseable sort last and are still reachable. The page cursor is an opaque keyset over that whole ordering of the last row shown and carries no repository name. Each page reads the current database, so changes between requests can affect which rows a walk returns; start a fresh walk for an updated view. Any other table in that database is ignored.
 
+## Channel conversation controls
+
+`tools/ghub-channel-controls.mjs` is the control plane for a messaging channel: it parses operator text into conversation and model commands, runs each one through an injected runtime, and reports the outcome it actually observed. It does not send into the channel, install a command menu or verify account availability; a channel adapter owns those, and live activation is a separate decision.
+
+```js
+import { createChannelControls } from './tools/ghub-channel-controls.mjs';
+
+const controls = createChannelControls({ stateRoot, operatorId, chatId, catalog, runtime, deadlineMs });
+await controls.handleIncoming({ userId, chatId, text }); // { kind: 'message' | 'ignored' | 'control', ... }
+```
+
+Controls are accepted only from the configured operator in the configured chat; ordinary text from anyone in that chat is passed through unchanged. State lives in one private file, `<stateRoot>/channel-controls.json`, written through an exclusive temp file and a rename.
+
+| Command | Behaviour |
+| --- | --- |
+| `/compact` | Compacts the current conversation and reports `completed`, `failed` or `uncertain` from the runtime outcome. |
+| `/new` | Selects a new conversation; the previous one is archived, stays readable and survives restart together with the new selection. |
+| `/wrapup`, `/wrap-up` | Runs the wrap-up workflow and reports its own outcome. |
+| `/summary` | Runs wrap-up first and compacts that same conversation only after a verified `completed` wrap-up; a later compaction failure reports `partial`. |
+| `/model [id]` | Lists the current model and the catalog-advertised ids (availability not verified), or selects one; unsupported ids are rejected, a model-change pause reports `paused`, and only a confirmed update is persisted. |
+| `/think [effort]` | Lists or selects a reasoning effort the selected model advertises; unadvertised values are rejected. |
+
+One operation runs at a time: a second compact/wrapup/summary reports `busy` without queueing, while normal messages keep flowing. An operation that outlives `deadlineMs` settles as `uncertain` with `deadline-exceeded`, and one interrupted by a restart surfaces as `uncertain` with `interrupted-restart`; neither is retried automatically.
+
 ## Tests
 
 ```sh
 npm install
-npm test            # event log, MCP and dashboard unit tests (node --test)
+npm test            # event log, MCP, dashboard and channel-control unit tests (node --test)
 npm run test:orca   # collaboration MCP spec tests
 npm run test:wake   # wake contract tests (offline)
 npm run test:watch-probe  # does this host's fs.watch deliver callbacks?
