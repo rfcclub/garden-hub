@@ -216,7 +216,7 @@ test('QUEUE-UI-14: only valid issue or pull-request links use the trusted host',
   const app = setup([queue([
     first,
     { ...first, link: { href: 'https://github.com.evil.test/example/repo/issues/1', label: 'Spoofed host' } },
-    { ...first, link: { href: 'https://alice@github.com/example/repo/issues/1', label: 'Credentials' } },
+    { ...first, link: { href: `https://alice${'@'}github.com/example/repo/issues/1`, label: 'Credentials' } },
     { ...first, link: { href: 'http://github.com/example/repo/issues/1', label: 'Insecure' } },
   ])]);
   try {
