@@ -270,9 +270,25 @@ cmd_install() {
 
 cmd_uninstall() {
   require_home
-  local agent
+  local agent uid target print_status print_output absent_output
   agent="$(agent_path)"
-  launchctl bootout "gui/$(id -u)/${LABEL}" >/dev/null 2>&1 || true
+  command -v launchctl >/dev/null 2>&1 ||
+    die "launchctl is unavailable; plist not removed; verify job state before manual removal"
+  uid="$(id -u)" || die "cannot determine user id; plist not removed"
+  target="gui/${uid}/${LABEL}"
+  print_status=0
+  print_output="$(LC_ALL=C launchctl print "${target}" 2>&1)" || print_status=$?
+  if [ "${print_status}" -eq 0 ]; then
+    launchctl bootout "${target}" >/dev/null 2>&1 ||
+      die "launchctl bootout failed; plist not removed; verify job state before manual removal"
+  else
+    # This narrow absence signature was observed on macOS. launchctl output
+    # is not a stable API; any different output or status must fail closed.
+    absent_output="$(printf 'Bad request.\nCould not find service "%s" in domain for user gui: %s' "${LABEL}" "${uid}")"
+    if [ "${print_status}" -ne 113 ] || [ "${print_output}" != "${absent_output}" ]; then
+      die "launchctl could not establish job state; plist not removed; verify before manual removal"
+    fi
+  fi
   if [ -f "${agent}" ]; then
     rm -f "${agent}"
     echo "removed ${agent}"

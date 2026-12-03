@@ -14,6 +14,170 @@ const REPO = dirname(__dirname);
 const LABEL = 'com.anima.garden-hub-dashboard';
 const DEFAULT_PORT = '47820';
 
+// The uninstall fixture has its own HOME and launchctl. It cannot control a
+// real launchd job; the marker models whether the fake job remains loaded.
+function makeUninstallFixture({ bootoutStatus = 0, loaded = true, missingLaunchctl = false, printStatus = '', printError = '' } = {}) {
+  const root = mkdtempSync(join(tmpdir(), 'ghub-uninstall-test-'));
+  const home = join(root, 'home');
+  const agentDir = join(home, 'Library', 'LaunchAgents');
+  const agent = join(agentDir, `${LABEL}.plist`);
+  const bin = join(root, 'bin');
+  const marker = join(root, 'job-loaded');
+  const log = join(root, 'launchctl.log');
+  mkdirSync(agentDir, { recursive: true });
+  mkdirSync(bin, { recursive: true });
+  writeFileSync(agent, 'operator plist\n');
+  if (loaded) writeFileSync(marker, 'loaded\n');
+  if (!missingLaunchctl) {
+    const fake = join(bin, 'launchctl');
+    writeFileSync(fake, [
+      '#!/bin/bash',
+      'printf "%s\\n" "$*" >> "$GHUB_TEST_LAUNCHCTL_LOG"',
+      'case "$1" in',
+      '  bootout)',
+      '    if [ "$GHUB_TEST_BOOTOUT_STATUS" -eq 0 ]; then /bin/rm -f "$GHUB_TEST_JOB_MARKER"; fi',
+      '    exit "$GHUB_TEST_BOOTOUT_STATUS" ;;',
+      '  print)',
+      '    if [ -n "$GHUB_TEST_PRINT_STATUS" ]; then printf "%s\\n" "$GHUB_TEST_PRINT_ERROR" >&2; exit "$GHUB_TEST_PRINT_STATUS"; fi',
+      '    [ -f "$GHUB_TEST_JOB_MARKER" ] && exit 0',
+      '    printf "Bad request.\\nCould not find service \\\"%s\\\" in domain for user gui: %s\\n" "${2##*/}" "$GHUB_TEST_UID" >&2',
+      '    exit 113 ;;',
+      '  *) exit 64 ;;',
+      'esac',
+      '',
+    ].join('\n'));
+    chmodSync(fake, 0o755);
+  } else {
+    // An isolated PATH containing id and rm, but no launchctl (including system ones).
+    symlinkSync('/usr/bin/id', join(bin, 'id'));
+    symlinkSync('/bin/rm', join(bin, 'rm'));
+  }
+  const env = {
+    ...process.env,
+    HOME: home,
+    PATH: missingLaunchctl ? bin : `${bin}${delimiter}${process.env.PATH || ''}`,
+    GHUB_TEST_LAUNCHCTL_LOG: log,
+    GHUB_TEST_JOB_MARKER: marker,
+    GHUB_TEST_BOOTOUT_STATUS: String(bootoutStatus),
+    GHUB_TEST_PRINT_STATUS: String(printStatus),
+    GHUB_TEST_PRINT_ERROR: printError,
+    GHUB_TEST_UID: String(process.getuid()),
+  };
+  return {
+    root, agent, marker, log,
+    uninstall: () => spawnSync('/bin/bash', [SCRIPT, 'uninstall'], { env, encoding: 'utf8' }),
+    print: () => spawnSync(join(bin, 'launchctl'), ['print', `gui/test/${LABEL}`], { env, encoding: 'utf8' }),
+    cleanup: () => rmSync(root, { recursive: true, force: true }),
+  };
+}
+
+test('SVC-UNINSTALL-1: failed bootout with a loaded job keeps the plist and fails', () => {
+  const f = makeUninstallFixture({ bootoutStatus: 3 });
+  try {
+    assert.equal(f.print().status, 0, 'fake launchctl reports the job loaded before uninstall');
+    const result = f.uninstall();
+    assert.equal(f.print().status, 0, 'fake launchctl reports the job loaded after uninstall');
+    assert.ok(existsSync(f.marker), 'the fake job remains loaded');
+    assert.notEqual(result.status, 0, 'uninstall must report the failed bootout');
+    assert.equal(readFileSync(f.agent, 'utf8'), 'operator plist\n');
+    const calls = readFileSync(f.log, 'utf8').trim().split('\n');
+    const target = `gui/${process.getuid()}/${LABEL}`;
+    assert.ok(calls.includes(`print ${target}`), 'uninstall must query the correct job');
+    assert.ok(calls.includes(`bootout ${target}`), 'uninstall must unload the correct job');
+    assert.doesNotMatch(result.stdout, /removed/);
+    assert.match(result.stderr, /bootout/i);
+  } finally { f.cleanup(); }
+});
+
+test('SVC-UNINSTALL-2: successful bootout removes the plist', () => {
+  const f = makeUninstallFixture();
+  try {
+    const result = f.uninstall();
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(existsSync(f.marker), false);
+    assert.equal(existsSync(f.agent), false);
+    assert.match(result.stdout, /removed/);
+    const target = `gui/${process.getuid()}/${LABEL}`;
+    assert.deepEqual(readFileSync(f.log, 'utf8').trim().split('\n'), [`print ${target}`, `bootout ${target}`]);
+  } finally { f.cleanup(); }
+});
+
+test('SVC-UNINSTALL-3: unknown bootout failure keeps the plist and fails', () => {
+  const f = makeUninstallFixture({ bootoutStatus: 71 });
+  try {
+    const result = f.uninstall();
+    assert.notEqual(result.status, 0);
+    assert.equal(readFileSync(f.agent, 'utf8'), 'operator plist\n');
+    assert.doesNotMatch(result.stdout, /removed/);
+    assert.match(result.stderr, /bootout/i);
+  } finally { f.cleanup(); }
+});
+
+test('SVC-UNINSTALL-4: a confirmed absent job removes the plist without bootout', () => {
+  const f = makeUninstallFixture({ bootoutStatus: 113, loaded: false });
+  try {
+    const result = f.uninstall();
+    assert.equal(existsSync(f.marker), false);
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(existsSync(f.agent), false);
+    assert.match(result.stdout, /removed/);
+    assert.deepEqual(readFileSync(f.log, 'utf8').trim().split('\n'), [`print gui/${process.getuid()}/${LABEL}`]);
+  } finally { f.cleanup(); }
+});
+
+test('SVC-UNINSTALL-5: missing launchctl keeps the plist and fails', () => {
+  const f = makeUninstallFixture({ missingLaunchctl: true });
+  try {
+    const result = f.uninstall();
+    assert.notEqual(result.status, 0);
+    assert.equal(readFileSync(f.agent, 'utf8'), 'operator plist\n');
+    assert.doesNotMatch(result.stdout, /removed/);
+    assert.match(result.stderr, /launchctl/i);
+  } finally { f.cleanup(); }
+});
+
+test('SVC-UNINSTALL-6: successful bootout with no plist reports not installed', () => {
+  const f = makeUninstallFixture();
+  try {
+    rmSync(f.agent);
+    const result = f.uninstall();
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(existsSync(f.agent), false);
+    assert.match(result.stdout, /not installed/);
+  } finally { f.cleanup(); }
+});
+
+test('SVC-UNINSTALL-7: failed bootout does not claim a missing plist exists', () => {
+  const f = makeUninstallFixture({ bootoutStatus: 3 });
+  try {
+    rmSync(f.agent);
+    const result = f.uninstall();
+    assert.notEqual(result.status, 0);
+    assert.equal(existsSync(f.agent), false);
+    assert.match(result.stderr, /plist not removed/);
+    assert.doesNotMatch(result.stdout, /not installed|removed/);
+  } finally { f.cleanup(); }
+});
+
+for (const [name, printStatus, printError] of [
+  ['ambiguous 113', 113, 'Bad request.'],
+  ['missing domain', 112, 'Could not find domain'],
+  ['wrong label', 113, `Bad request.\nCould not find service "other" in domain for user gui: ${process.getuid()}`],
+  ['wrong uid', 113, `Bad request.\nCould not find service "${LABEL}" in domain for user gui: 999999999`],
+]) {
+  test(`SVC-UNINSTALL-8: ${name} does not establish job absence`, () => {
+    const f = makeUninstallFixture({ printStatus, printError });
+    try {
+      const result = f.uninstall();
+      assert.notEqual(result.status, 0);
+      assert.equal(readFileSync(f.agent, 'utf8'), 'operator plist\n');
+      assert.doesNotMatch(result.stdout, /removed/);
+      assert.match(result.stderr, /launchctl/i);
+      assert.doesNotMatch(readFileSync(f.log, 'utf8'), /^bootout /m);
+    } finally { f.cleanup(); }
+  });
+}
+
 function runPrint({ env = {}, command = 'print' } = {}) {
   const childEnv = { ...process.env };
   delete childEnv.GHUB_DASHBOARD_PORT;

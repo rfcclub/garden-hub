@@ -144,6 +144,14 @@ unless the database is configured elsewhere), listens only on `127.0.0.1` at
 `~/Library/Logs/anima/garden-hub-dashboard.log`. It holds no secret. A missing
 node or repository path is an error; nothing is guessed.
 
+`uninstall` unloads a loaded job before removing its plist. It also removes a
+leftover plist if `launchctl` reports that this exact job is absent using a
+specific response observed on macOS. `launchctl` output is not a stable API:
+other errors or responses leave any existing plist in place and report an
+error. An operator who has independently verified that the job is absent may
+remove a leftover plist manually. Concurrent changes to the job between the
+status check and removal are not coordinated by this command.
+
 ## Channel conversation controls
 
 `tools/ghub-channel-controls.mjs` is the control plane for a messaging channel: it parses operator text into conversation and model commands, runs each one through an injected runtime, and reports the outcome it actually observed. It does not send into the channel, install a command menu or verify account availability; a channel adapter owns those, and live activation is a separate decision.
