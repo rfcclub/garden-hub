@@ -78,7 +78,10 @@ The configuration file is JSON with optional lists. Every name in it is an allow
   "projects": ["project-1"],
   "repositories": ["example-org/example-repo"],
   "eventTypes": ["TASK_CLAIMED", "BLOCKER_REPORTED"],
-  "blockedReasons": [{ "pattern": "^needs-owner", "label": "Needs an owner" }]
+  "blockedReasons": [{ "pattern": "^needs-owner", "label": "Needs an owner" }],
+  "ownerActionable": ["^needs-owner"],
+  "queueStaleAfterSeconds": 3600,
+  "queueRefreshSeconds": 60
 }
 ```
 
@@ -89,6 +92,9 @@ The configuration file is JSON with optional lists. Every name in it is an allow
 | `repositories` | `owner/name` repositories shown on blocked work, and the only repositories whose pull-request URLs are returned | `Other repository` |
 | `eventTypes` | Event types shown verbatim | `Other event` |
 | `blockedReasons` | Regular expressions matched against `blocked_reason`; a matching entry is shown as its `label` (or the pattern itself, for a bare string) | `Other reason` |
+| `ownerActionable` | Explicit regular expressions that select blocked work for the owner queue | No configured rule; queue is incomplete |
+| `queueStaleAfterSeconds` | Positive whole seconds used to flag old local source updates | `3600` |
+| `queueRefreshSeconds` | Whole seconds between refreshes, from 1 through 2,147,483 | `60` |
 
 The file is validated when the server starts: wrong types, an invalid regular expression, or a repository that is not `owner/name` stops the server with a configuration error rather than silently widening what is shown.
 
@@ -96,7 +102,14 @@ The file is validated when the server starts: wrong types, an invalid regular ex
 
 - `GET /api/events?limit=60&cursor=...` - bounded pages of the event log, newest first. Only `ts`, `type`, `agent` and `project` cross the boundary; event payloads are never returned.
 - `GET /api/works?limit=60&cursor=...` - bounded pages of blocked work, newest first. The cursor tracks a position in the ordering, not a snapshot: rows inserted or moved ahead of the cursor can be missed in that walk, and previously returned rows moved behind it can be repeated.
+- `GET /api/queue` - a read-only owner queue. It matches blocked reasons against `ownerActionable` and repositories against the allowlist, ignoring repository case. Unknown or future update times sort first, then the oldest updates, with rowid as a tie-breaker. The first 100 matches are returned; `truncated` marks further matches. The page refreshes every 60 seconds by default.
 - `GET /`, `/app.js`, `/styles.css` - the static page and its assets.
+
+`rule-missing`, `unavailable`, `stale` and `unknown` mean the queue is not complete. The works database has no upstream synchronization checkpoint: even recent file or row activity cannot prove the source is current, so the queue reports `unknown` unless local evidence is old enough to report `stale`. Item age is the time since the source update, not the time a decision has been waiting. Row-based queue identifiers may change after VACUUM, a rebuild, or deletion and reinsertion.
+
+A queue request times out after 10 seconds. Existing items remain visible with an out-of-date warning, and the client retries at the last advertised interval or the 60-second default.
+
+Opening a WAL-mode database for reading can create SQLite sidecar files; their new modification times may make local freshness `unknown` even when the rows are old. The connection does not issue SQL writes.
 
 Safety properties: the server binds IPv4 loopback only; `Host` and `Origin` must be loopback; only `GET` is accepted; responses carry a restrictive `Content-Security-Policy`, `X-Content-Type-Options: nosniff` and `Referrer-Policy: no-referrer`; pagination is bounded; and unknown paths return a plain 404 without reading files outside `dashboard/`.
 

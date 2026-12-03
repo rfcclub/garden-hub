@@ -1,0 +1,43 @@
+scenarios:
+  - scenario: explicit-classification-missing-classification-rule
+    test: tests/ghub-needs-owner-queue-2/orca.test.ts
+    assertion: missing classification rule
+  - scenario: explicit-classification-allowlist-casing
+    test: tests/ghub-needs-owner-queue-2/orca.test.ts
+    assertion: allowlist casing
+  - scenario: honest-source-status-unavailable-database
+    test: tests/ghub-needs-owner-queue-2/orca.test.ts
+    assertion: unavailable database
+  - scenario: honest-source-status-old-source
+    test: tests/ghub-needs-owner-queue-2/orca.test.ts
+    assertion: old source
+  - scenario: honest-source-status-no-synchronization-proof
+    test: tests/ghub-needs-owner-queue-2/orca.test.ts
+    assertion: no synchronization proof
+  - scenario: truncate-after-matching-and-ordering-matching-row-after-unrelated-rows
+    test: tests/ghub-needs-owner-queue-2/orca.test.ts
+    assertion: matching row after unrelated rows
+  - scenario: truncate-after-matching-and-ordering-more-matching-rows-than-the-cap
+    test: tests/ghub-needs-owner-queue-2/orca.test.ts
+    assertion: more matching rows than the cap
+  - scenario: truncate-after-matching-and-ordering-distinct-rows-sharing-an-issue
+    test: tests/ghub-needs-owner-queue-2/orca.test.ts
+    assertion: distinct rows sharing an issue
+  - scenario: stable-works-pages-insert-between-pages
+    test: tests/ghub-needs-owner-queue-2/orca.test.ts
+    assertion: insert between pages
+  - scenario: stable-works-pages-more-than-one-hundred-rows
+    test: tests/ghub-needs-owner-queue-2/orca.test.ts
+    assertion: more than one hundred rows
+  - scenario: refresh-without-falsely-resolving-changed-source
+    test: tests/ghub-needs-owner-queue-2/orca.test.ts
+    assertion: changed source
+  - scenario: refresh-without-falsely-resolving-unmount
+    test: tests/ghub-needs-owner-queue-2/orca.test.ts
+    assertion: unmount
+  - scenario: refresh-without-falsely-resolving-nonresponsive-source
+    test: tests/ghub-needs-owner-queue-2/orca.test.ts
+    assertion: nonresponsive source
+  - scenario: safe-output-unsafe-stored-content
+    test: tests/ghub-needs-owner-queue-2/orca.test.ts
+    assertion: unsafe stored content
