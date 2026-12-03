@@ -26,3 +26,11 @@ colony-info tools/ghub-dashboard.test.mjs # current text is neutral; only older 
 colony-info tools/ghub-log.test.mjs # current text is neutral; only older revisions of this file mention the name
 colony-info tools/ghub-watch-probe.mjs # current text is neutral; only older revisions of this file mention the name
 colony-info .publish-guard-allow # lists the file paths above, some of which contain the project name
+colony-info dashboard/index.html # accessibility attributes (aria-*) are standard HTML, not a name
+colony-info openspec/changes/garden-hub-dashboard-service/design.md # project name in the service label and file names; aria-* accessibility attributes
+colony-info openspec/changes/garden-hub-dashboard-service/port-mutation-probe.mjs # the service label and template file name the probe must reference exactly
+colony-info openspec/changes/garden-hub-dashboard-service/proposal.md # project name in the service description
+colony-info openspec/changes/garden-hub-dashboard-service/tasks.md # project name and service label in task text; aria-* accessibility attributes
+colony-info tools/ghub-service.test.mjs # asserts the exact service label and project name the script installs
+colony-info tools/service/com.anima.garden-hub-dashboard.plist.template # the launchd label is the file name and the job identifier; it must match exactly
+colony-info tools/service/ghub-service.sh # the service label and project name the script installs and removes
