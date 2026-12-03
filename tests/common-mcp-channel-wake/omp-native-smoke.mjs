@@ -15,7 +15,8 @@ test('installed OMP wakes its live session, reads, replies and acknowledges', {
   const root = mkdtempSync(join(tmpdir(), 'ghub-omp-native-'));
   const ready = join(root, 'ready'), receipt = join(root, 'receipt.json');
   const state = join(root, 'state');
-  const command = process.env.GHUB_TEST_OMP || '/opt/homebrew/bin/omp';
+  const command = process.env.GHUB_TEST_OMP;
+  assert.ok(command, 'GHUB_TEST_LIVE_OMP=1 needs GHUB_TEST_OMP set to the path of the OMP executable; no default path is guessed');
   writeFileSync(join(root, '.mcp.json'), JSON.stringify({ mcpServers: { 'garden-hub': {
     command: process.execPath, args: [resolve('tools/ghub-mcp-server.mjs')],
     env: { GHUB_MCP_ACTOR: 'codex', GHUB_MCP_STATE_DIR: state, GHUB_MCP_WAKE_ADAPTER: 'omp' },
