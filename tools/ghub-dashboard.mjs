@@ -18,7 +18,7 @@
 // https://github.com/<owner>/<name>/pull/<number> for a configured repository.
 
 import { createServer } from 'node:http';
-import { readFileSync, realpathSync } from 'node:fs';
+import { readFileSync, realpathSync, statSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
@@ -57,6 +57,10 @@ const ORIGIN_PATTERN = new RegExp(`^http://${LOOPBACK_NAME}(?::[0-9]{1,5})?$`);
 const PAGE_LIMIT_PATTERN = /^(?:[1-9]|[1-9][0-9]|100)$/;
 const CURSOR_PATTERN = /^[A-Za-z0-9_-]+$/;
 const REPOSITORY_PATTERN = /^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/;
+const DEFAULT_QUEUE_STALE_SECONDS = 3600;
+// Keep seconds * 1000 within the browser timer's signed 32-bit limit.
+const DEFAULT_QUEUE_REFRESH_SECONDS = 60;
+const MAX_QUEUE_REFRESH_SECONDS = 2147483;
 
 // --- configuration --------------------------------------------------------
 
@@ -100,10 +104,39 @@ function blockedReasonList(value) {
   });
 }
 
+function ownerActionableList(value) {
+  return stringList(value, 'ownerActionable').map((pattern) => {
+    try {
+      new RegExp(pattern); // eslint-disable-line no-new
+    } catch {
+      fail(`ownerActionable pattern is not a valid regular expression: ${pattern}`);
+    }
+    return pattern;
+  });
+}
+
+function queueStaleAfterSeconds(value) {
+  if (value === undefined) return DEFAULT_QUEUE_STALE_SECONDS;
+  if (!Number.isSafeInteger(value) || value <= 0) fail('queueStaleAfterSeconds must be a positive whole number of seconds');
+  return value;
+}
+
+function queueRefreshSeconds(value) {
+  if (value === undefined) return DEFAULT_QUEUE_REFRESH_SECONDS;
+  if (!Number.isSafeInteger(value) || value < 1 || value > MAX_QUEUE_REFRESH_SECONDS) {
+    fail(`queueRefreshSeconds must be a whole number from 1 to ${MAX_QUEUE_REFRESH_SECONDS}`);
+  }
+  return value;
+}
+
 // Returns a plain, validated configuration object.
 export function normalizeConfig(raw) {
   if (raw === undefined || raw === null) {
-    return { agents: [], projects: [], repositories: [], eventTypes: [], blockedReasons: [] };
+    return {
+      agents: [], projects: [], repositories: [], eventTypes: [], blockedReasons: [],
+      ownerActionable: [], queueStaleAfterSeconds: DEFAULT_QUEUE_STALE_SECONDS,
+      queueRefreshSeconds: DEFAULT_QUEUE_REFRESH_SECONDS,
+    };
   }
   if (typeof raw !== 'object' || Array.isArray(raw)) fail('configuration must be an object');
   return {
@@ -112,6 +145,9 @@ export function normalizeConfig(raw) {
     repositories: stringList(raw.repositories, 'repositories'),
     eventTypes: stringList(raw.eventTypes, 'eventTypes'),
     blockedReasons: blockedReasonList(raw.blockedReasons),
+    ownerActionable: ownerActionableList(raw.ownerActionable),
+    queueStaleAfterSeconds: queueStaleAfterSeconds(raw.queueStaleAfterSeconds),
+    queueRefreshSeconds: queueRefreshSeconds(raw.queueRefreshSeconds),
   };
 }
 
@@ -152,6 +188,9 @@ function compileConfig(raw) {
     repositoryLabels: lower(config.repositories),
     eventTypes: new Set(config.eventTypes),
     blockedReasons: config.blockedReasons.map(({ pattern, label }) => ({ regex: new RegExp(pattern), label })),
+    ownerActionable: config.ownerActionable.map((pattern) => new RegExp(pattern)),
+    queueStaleAfterSeconds: config.queueStaleAfterSeconds,
+    queueRefreshSeconds: config.queueRefreshSeconds,
     // Every accepted pull-request URL is built from the repository allowlist.
     pullRequestPatterns: config.repositories.map(
       (repository) => new RegExp(`^https://github\\.com/${repository.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}/pull/[0-9]+$`, 'i'),
@@ -263,6 +302,137 @@ function readWorks(dbPath, config, { limit, after }) {
     };
   } finally {
     db.close();
+  }
+}
+
+// --- needs-the-owner queue ------------------------------------------------
+
+const QUEUE_LIMIT = 100;
+const DEFERRED_CATEGORIES = [
+  { id: 'pending-approvals', label: 'Pending intent approvals' },
+  { id: 'pending-confirmations', label: 'Pending confirmations' },
+  { id: 'pending-escalations', label: 'Pending escalations' },
+  { id: 'provider-quota', label: 'Provider quota near a ceiling' },
+  { id: 'unreachable-machines', label: 'Unreachable machines' },
+];
+
+// A local mtime is only a signal of activity, never proof of source sync. If a
+// WAL exists, it may have changed while the main database file remained old.
+function localFilesAreOld(dbPath, thresholdMs) {
+  try {
+    if (statSync(dbPath).mtimeMs >= thresholdMs) return false;
+    try {
+      if (statSync(`${dbPath}-wal`).mtimeMs >= thresholdMs) return false;
+    } catch (error) {
+      if (error?.code !== 'ENOENT') return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function queueLink(row, repository, config) {
+  // Config is trusted as an allowlist, but a dot segment would be normalized
+  // by a browser and would no longer name the configured repository.
+  if (repository.split('/').some((segment) => segment === '.' || segment === '..')) return null;
+  const prUrl = safePrUrl(row.pr_url, config);
+  const prefix = `https://github.com/${repository}/pull/`;
+  if (prUrl && prUrl.toLowerCase().startsWith(prefix.toLowerCase()) && /^[1-9][0-9]*$/.test(prUrl.slice(prefix.length))) {
+    return { href: prUrl, label: 'Pull request', kind: 'pull-request' };
+  }
+  return { href: `https://github.com/${repository}/issues/${row.safe_issue}`, label: 'Issue', kind: 'issue' };
+}
+
+function queueItem(row, repository, config, nowMs) {
+  // Use SQLite's interpretation for both ordering and display. Date.parse on
+  // an offsetless string uses the host timezone and can invert the order.
+  const candidateMs = row.updated_jd === null ? NaN : Math.round((row.updated_jd - 2440587.5) * 86400000);
+  const observedMs = Number.isFinite(candidateMs) && candidateMs <= nowMs ? candidateMs : null;
+  const ageSeconds = observedMs === null ? null : Math.floor((nowMs - observedMs) / 1000);
+  return {
+    // Rowid distinguishes rows even when repository/issue are duplicated.
+    // It can change after VACUUM, rebuilding, or delete and reinsertion.
+    id: `works:${row.row_key}`,
+    source: 'works',
+    category: 'blocked-work',
+    repository,
+    issue: row.safe_issue,
+    description: safeReason(row.blocked_reason, config).slice(0, 160),
+    observed_at: observedMs === null ? null : new Date(observedMs).toISOString(),
+    age_seconds: ageSeconds,
+    age_meaning: 'source-updated',
+    first_seen: null,
+    provenance: 'ownerActionable rule on works.blocked_reason',
+    link: queueLink(row, repository, config),
+    stale: ageSeconds === null || ageSeconds > config.queueStaleAfterSeconds,
+  };
+}
+
+function readQueueCategory(dbPath, config, nowMs) {
+  const base = {
+    id: 'blocked-work',
+    label: 'Blocked work',
+    source: 'works',
+    resolved_when: 'source state, rule or repository selection changes',
+    limit: QUEUE_LIMIT,
+  };
+  const empty = (status, configured) => ({
+    ...base, status, rule_configured: configured, complete: false, truncated: false, stale_items: 0, items: [],
+  });
+  if (config.ownerActionable.length === 0) return empty('rule-missing', false);
+  if (!dbPath) return empty('unavailable', true);
+
+  let db;
+  try {
+    db = new DatabaseSync(dbPath, { readOnly: true });
+    // Both the freshness signal and matching rows come from one snapshot.
+    db.exec('BEGIN');
+    const nowJd = nowMs / 86400000 + 2440587.5;
+    const timing = db.prepare(
+      'SELECT COUNT(*) AS total, MAX(julianday(updated_at)) AS latest,' +
+      ' SUM(CASE WHEN julianday(updated_at) IS NULL OR julianday(updated_at) > ? THEN 1 ELSE 0 END) AS unknown' +
+      ' FROM works',
+    ).get(nowJd);
+    const statement = db.prepare(
+      'SELECT CAST(rowid AS TEXT) AS row_key, repo, blocked_reason, pr_url, julianday(updated_at) AS updated_jd,' +
+      " CASE WHEN typeof(issue) = 'integer' AND issue BETWEEN 1 AND 9007199254740991 THEN issue ELSE NULL END AS safe_issue" +
+      " FROM works WHERE state = 'blocked'" +
+      ' ORDER BY CASE WHEN julianday(updated_at) IS NULL OR julianday(updated_at) > ? THEN 0 ELSE 1 END,' +
+      ' julianday(updated_at), rowid',
+    );
+    const items = [];
+    let truncated = false;
+    for (const row of statement.iterate(nowJd)) {
+      const repository = typeof row.repo === 'string' ? config.repositoryLabels.get(row.repo.toLowerCase()) : undefined;
+      if (repository === undefined || row.safe_issue === null || typeof row.blocked_reason !== 'string') continue;
+      if (!config.ownerActionable.some((regex) => regex.test(row.blocked_reason))) continue;
+      if (items.length === QUEUE_LIMIT) {
+        truncated = true;
+        break;
+      }
+      items.push(queueItem(row, repository, config, nowMs));
+    }
+    db.exec('COMMIT');
+    const thresholdMs = nowMs - config.queueStaleAfterSeconds * 1000;
+    const latestMs = timing.latest === null ? NaN : Math.round((timing.latest - 2440587.5) * 86400000);
+    const stale = timing.total > 0 && timing.unknown === 0 && Number.isFinite(latestMs) &&
+      latestMs < thresholdMs && localFilesAreOld(dbPath, thresholdMs);
+    // There is no upstream freshness checkpoint. Even recent local activity is
+    // insufficient to claim the list is complete or the source is current.
+    return {
+      ...base,
+      status: stale ? 'stale' : 'unknown',
+      rule_configured: true,
+      complete: false,
+      truncated,
+      stale_items: items.filter((item) => item.stale).length,
+      items,
+    };
+  } catch {
+    return empty('unavailable', true);
+  } finally {
+    db?.close();
   }
 }
 
@@ -379,6 +549,18 @@ export function createDashboardServer(options = {}) {
         source: 'available',
         works: result.works,
         next: result.next ? encodeWorksCursor(result.next) : null,
+      });
+    }
+
+    if (url.pathname === '/api/queue') {
+      const nowMs = Date.now();
+      const category = readQueueCategory(dbPath, config, nowMs);
+      return json(res, 200, {
+        source: category.status === 'rule-missing' ? 'unknown' : category.status === 'unavailable' ? 'unavailable' : 'available',
+        generated_at: new Date(nowMs).toISOString(),
+        refresh_seconds: config.queueRefreshSeconds,
+        categories: [category],
+        deferred: DEFERRED_CATEGORIES.map((entry) => ({ ...entry, status: 'deferred' })),
       });
     }
 

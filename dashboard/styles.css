@@ -55,6 +55,23 @@ section {
   overflow-x: auto;
 }
 
+.queue {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.queue-item,
+.queue-category {
+  border-bottom: 1px solid var(--border);
+  padding: 0.35rem 0;
+}
+
+.queue-item p,
+.queue-category p {
+  margin: 0.2rem 0;
+}
+
 table {
   width: 100%;
   border-collapse: collapse;

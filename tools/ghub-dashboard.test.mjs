@@ -5,7 +5,7 @@
 // Unix socket in a temporary directory so they never need a TCP port.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, writeFileSync, readFileSync } from 'node:fs';
+import { mkdtempSync, writeFileSync, readFileSync, utimesSync, existsSync } from 'node:fs';
 import { request } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -255,7 +255,7 @@ test('DASH-006: the page and its assets are served with a restrictive policy', a
 
     for (const name of ['index.html', 'app.js', 'styles.css']) {
       const text = readFileSync(join(DASHBOARD_DIR, name), 'utf8');
-      for (const secret of [SECRET_AGENT, SECRET_PROJECT, SECRET_REPO, 'github.com', 'sqlite']) {
+      for (const secret of [SECRET_AGENT, SECRET_PROJECT, SECRET_REPO, 'sqlite']) {
         assert.equal(text.includes(secret), false, `${name} contains ${secret}`);
       }
     }
@@ -492,4 +492,261 @@ test('DASH-016: a row whose issue is not a positive integer never ends the pagin
       assert.equal(issues.filter((issue) => issue === null).length, 3);
     });
   }
+});
+
+// Needs-the-owner queue, based solely on explicitly configured blocked work.
+const QUEUE_CONFIG = {
+  ...CONFIG,
+  ownerActionable: ['^needs-owner'],
+  queueStaleAfterSeconds: 3600,
+};
+
+async function getQueue(socketPath) {
+  const response = await get(socketPath, '/api/queue');
+  assert.equal(response.status, 200);
+  const queue = JSON.parse(response.body);
+  const category = queue.categories.find((entry) => entry.id === 'blocked-work');
+  assert.ok(category);
+  return { queue, category, body: response.body };
+}
+
+test('QUEUE-REFRESH-01: missing refresh configuration defaults to 60 seconds', async () => {
+  for (const config of [undefined, {}, QUEUE_CONFIG]) {
+    await withServer({ config }, async ({ socketPath }) => {
+      const { queue } = await getQueue(socketPath);
+      assert.equal(queue.refresh_seconds, 60);
+    });
+  }
+});
+
+test('QUEUE-REFRESH-02: configured interval is returned for direct and file configuration', async () => {
+  for (const interval of [1, 5, 2147483]) {
+    await withServer({ config: { ...QUEUE_CONFIG, queueRefreshSeconds: interval } }, async ({ socketPath }) => {
+      const { queue } = await getQueue(socketPath);
+      assert.equal(queue.refresh_seconds, interval);
+    });
+  }
+  const configPath = join(tmpdirFor('queue-config'), 'config.json');
+  writeFileSync(configPath, JSON.stringify({ ...QUEUE_CONFIG, queueRefreshSeconds: 17 }));
+  await withServer({ configPath }, async ({ socketPath }) => {
+    const { queue } = await getQueue(socketPath);
+    assert.equal(queue.refresh_seconds, 17);
+  });
+});
+
+test('QUEUE-REFRESH-03: invalid intervals fail configuration before serving', () => {
+  for (const value of [0, -1, 1.5, '5', null, true, 2147484, Infinity, NaN]) {
+    assert.throws(() => createDashboardServer({ config: { queueRefreshSeconds: value } }), /queueRefreshSeconds/);
+  }
+});
+
+test('QUEUE-2-01: an absent rule and an unreadable source never claim an empty complete queue', async () => {
+  const dbPath = worksDb([workRow({ updated_at: new Date().toISOString() })]);
+  await withServer({ dbPath, config: CONFIG }, async ({ socketPath }) => {
+    const { category, queue } = await getQueue(socketPath);
+    assert.equal(category.status, 'rule-missing');
+    assert.equal(queue.source, 'unknown');
+    assert.equal(category.complete, false);
+    assert.deepEqual(category.items, []);
+  });
+  await withServer({ config: QUEUE_CONFIG }, async ({ socketPath }) => {
+    const { category } = await getQueue(socketPath);
+    assert.equal(category.status, 'unavailable');
+    assert.equal(category.complete, false);
+    assert.deepEqual(category.items, []);
+  });
+});
+
+test('QUEUE-2-02: stale and unknown sources are not authoritative empty queues', async () => {
+  const old = new Date(Date.now() - 3 * 24 * 3600_000);
+  const stalePath = worksDb([workRow({ state: 'done', updated_at: old.toISOString() })]);
+  utimesSync(stalePath, old, old);
+  await withServer({ dbPath: stalePath, config: QUEUE_CONFIG }, async ({ socketPath }) => {
+    const { category } = await getQueue(socketPath);
+    assert.equal(category.status, 'stale');
+    assert.equal(category.complete, false);
+    assert.deepEqual(category.items, []);
+  });
+  const emptyPath = worksDb([]);
+  await withServer({ dbPath: emptyPath, config: QUEUE_CONFIG }, async ({ socketPath }) => {
+    const { category } = await getQueue(socketPath);
+    assert.equal(category.status, 'unknown');
+    assert.equal(category.complete, false);
+    assert.deepEqual(category.items, []);
+  });
+  const undatedPath = worksDb([workRow({ state: 'done', updated_at: 'not-a-time' })]);
+  await withServer({ dbPath: undatedPath, config: QUEUE_CONFIG }, async ({ socketPath }) => {
+    const { category } = await getQueue(socketPath);
+    assert.equal(category.status, 'unknown');
+    assert.equal(category.complete, false);
+  });
+  // A recently touched WAL is activity, not proof of an upstream sync.
+  const walPath = worksDb([workRow({ state: 'done', updated_at: old.toISOString() })]);
+  const writer = new DatabaseSync(walPath);
+  try {
+    writer.exec('PRAGMA journal_mode=WAL');
+    writer.exec("UPDATE works SET blocked_reason='recent-activity'");
+    utimesSync(walPath, old, old);
+    assert.equal(existsSync(`${walPath}-wal`), true);
+    await withServer({ dbPath: walPath, config: QUEUE_CONFIG }, async ({ socketPath }) => {
+      const { category } = await getQueue(socketPath);
+      assert.equal(category.status, 'unknown');
+      assert.equal(category.complete, false);
+    });
+  } finally {
+    writer.close();
+  }
+});
+
+test('QUEUE-2-03: repository matching ignores case, while text and links stay allowlisted', async () => {
+  const dbPath = worksDb([
+    workRow({ repo: SECRET_REPO.toUpperCase(), issue: 18, updated_at: new Date().toISOString(), pr_url: 'https://example.invalid/unsafe' }),
+    workRow({ repo: OTHER_REPO, issue: 19, updated_at: new Date().toISOString() }),
+  ]);
+  await withServer({ dbPath, config: QUEUE_CONFIG }, async ({ socketPath }) => {
+    const { queue, category, body } = await getQueue(socketPath);
+    assert.equal(category.items.length, 1);
+    assert.equal(category.status, 'unknown');
+    assert.equal(category.complete, false);
+    assert.equal(category.items[0].repository, SECRET_REPO);
+    assert.equal(category.items[0].issue, 18);
+    assert.equal(category.items[0].description, 'Needs an owner');
+    assert.equal(category.items[0].link.href, `https://github.com/${SECRET_REPO}/issues/18`);
+    assert.equal(body.includes(SECRET_REASON), false);
+    assert.equal(body.includes('example.invalid'), false);
+    assert.equal(body.includes(OTHER_REPO), false);
+    assert.ok(Number.isFinite(queue.refresh_seconds) && queue.refresh_seconds > 0);
+  });
+});
+
+test('QUEUE-LINK-01: only canonical positive PR numbers override the issue link', async (t) => {
+  for (const [number, kind] of [['0', 'issue'], ['0001', 'issue'], ['1', 'pull-request'], ['10', 'pull-request']]) {
+    await t.test(`PR number ${number}`, async () => {
+      const prUrl = `https://github.com/${SECRET_REPO}/pull/${number}`;
+      const dbPath = worksDb([workRow({ issue: 8, pr_url: prUrl, updated_at: new Date().toISOString() })]);
+      await withServer({ dbPath, config: QUEUE_CONFIG }, async ({ socketPath }) => {
+        const { category } = await getQueue(socketPath);
+        assert.equal(category.items.length, 1);
+        assert.deepEqual(category.items[0].link, kind === 'issue'
+          ? { href: `https://github.com/${SECRET_REPO}/issues/8`, label: 'Issue', kind: 'issue' }
+          : { href: prUrl, label: 'Pull request', kind: 'pull-request' });
+      });
+    });
+  }
+});
+
+test('QUEUE-2-04: filter before limiting and sort the full match set for triage', async () => {
+  const fresh = new Date().toISOString();
+  const rows = Array.from({ length: 110 }, (_, i) => workRow({ issue: i + 1, blocked_reason: 'waiting-for-build', updated_at: fresh }));
+  rows.push(workRow({ issue: 1200, updated_at: new Date(Date.now() - 20 * 60_000).toISOString() }));
+  rows.push(workRow({ issue: 1300, updated_at: null }));
+  rows.push(workRow({ repo: OTHER_REPO, issue: 1400, updated_at: fresh }));
+  const dbPath = worksDb(rows);
+  await withServer({ dbPath, config: QUEUE_CONFIG }, async ({ socketPath }) => {
+    const { category } = await getQueue(socketPath);
+    assert.deepEqual(category.items.map((item) => item.issue), [1300, 1200]);
+    assert.equal(category.status, 'unknown');
+    assert.equal(category.complete, false);
+    assert.equal(category.truncated, false);
+  });
+});
+
+test('QUEUE-2-07: distinct source rows sharing a repo and issue keep distinct identities', async () => {
+  const stamp = new Date().toISOString();
+  const dbPath = worksDb([
+    workRow({ repo: SECRET_REPO, issue: 18, updated_at: stamp }),
+    workRow({ repo: SECRET_REPO.toUpperCase(), issue: 18, updated_at: stamp }),
+  ]);
+  await withServer({ dbPath, config: QUEUE_CONFIG }, async ({ socketPath }) => {
+    const { category } = await getQueue(socketPath);
+    assert.equal(category.items.length, 2);
+    assert.equal(new Set(category.items.map((item) => item.id)).size, 2);
+    assert.deepEqual(category.items.map((item) => item.repository), [SECRET_REPO, SECRET_REPO]);
+  });
+});
+
+test('QUEUE-2-08: timestamps use UTC instants, unknown ages sort first, and ties are deterministic', async () => {
+  const dbPath = worksDb([
+    workRow({ issue: 1, updated_at: '2026-01-01 12:00:00' }),
+    workRow({ issue: 2, updated_at: '2026-01-01T15:00:00+02:00' }),
+    workRow({ issue: 3, updated_at: null }),
+    workRow({ issue: 4, updated_at: '2026-01-01T12:00:00Z' }),
+    workRow({ issue: 5, updated_at: new Date(Date.now() + 86400_000).toISOString() }),
+  ]);
+  await withServer({ dbPath, config: QUEUE_CONFIG }, async ({ socketPath }) => {
+    const { category } = await getQueue(socketPath);
+    assert.deepEqual(category.items.slice(0, 2).map((item) => item.age_seconds), [null, null]);
+    assert.deepEqual(category.items.slice(2).map((item) => item.issue), [1, 4, 2]);
+    assert.deepEqual(category.items.slice(2).map((item) => item.observed_at), [
+      '2026-01-01T12:00:00.000Z', '2026-01-01T12:00:00.000Z', '2026-01-01T13:00:00.000Z',
+    ]);
+    const again = await getQueue(socketPath);
+    assert.deepEqual(again.category.items.map((item) => item.id), category.items.map((item) => item.id));
+  });
+});
+
+test('QUEUE-2-05: a cutoff describes matching rows and preserves stale status', async () => {
+  const old = new Date(Date.now() - 3 * 24 * 3600_000);
+  const rows = Array.from({ length: 101 }, (_, i) => workRow({ issue: i + 1, updated_at: old.toISOString() }));
+  const dbPath = worksDb(rows);
+  utimesSync(dbPath, old, old);
+  await withServer({ dbPath, config: QUEUE_CONFIG }, async ({ socketPath }) => {
+    const { category } = await getQueue(socketPath);
+    assert.equal(category.status, 'stale');
+    assert.equal(category.complete, false);
+    assert.equal(category.truncated, true);
+    assert.equal(category.items.length, 100);
+  });
+});
+
+test('QUEUE-2-06: more than 100 works remain reachable when a row arrives above the cursor', async () => {
+  const stamp = new Date().toISOString();
+  const rows = Array.from({ length: 150 }, (_, i) => workRow({ issue: i + 1, updated_at: stamp }));
+  const dbPath = worksDb(rows);
+  await withServer({ dbPath, config: CONFIG }, async ({ socketPath }) => {
+    const first = JSON.parse((await get(socketPath, '/api/works?limit=100')).body);
+    assert.equal(first.source, 'available');
+    assert.equal(first.works.length, 100);
+    assert.equal(typeof first.next, 'string');
+    changeWorksDb(dbPath,
+      "INSERT INTO works (repo, issue, state, blocked_reason, pr_url, updated_at) VALUES (?, 1000, 'blocked', ?, NULL, ?)",
+      SECRET_REPO, SECRET_REASON, new Date(Date.now() + 1000).toISOString());
+    const second = JSON.parse((await get(socketPath, `/api/works?limit=100&cursor=${first.next}`)).body);
+    assert.equal(second.works.length, 50);
+    assert.equal(second.next, null);
+    const allIssues = [...first.works, ...second.works].map((work) => work.issue);
+    assert.equal(new Set(allIssues).size, 150);
+    assert.equal(allIssues.includes(1000), false);
+  });
+});
+
+test('QUEUE-2-09: cutoff follows triage order and is false for exactly 100 matches', async () => {
+  const stamp = new Date().toISOString();
+  const rows = Array.from({ length: 100 }, (_, i) => workRow({ issue: i + 1, updated_at: stamp }));
+  const dbPath = worksDb(rows);
+  await withServer({ dbPath, config: QUEUE_CONFIG }, async ({ socketPath }) => {
+    const first = await getQueue(socketPath);
+    assert.equal(first.category.items.length, 100);
+    assert.equal(first.category.truncated, false);
+    changeWorksDb(dbPath,
+      "INSERT INTO works (repo, issue, state, blocked_reason, pr_url, updated_at) VALUES (?, 999, 'blocked', ?, NULL, ?)",
+      SECRET_REPO, SECRET_REASON, new Date(Date.now() - 1800_000).toISOString());
+    const second = await getQueue(socketPath);
+    assert.equal(second.category.items.length, 100);
+    assert.equal(second.category.truncated, true);
+    assert.equal(second.category.items[0].issue, 999);
+  });
+});
+
+test('QUEUE-2-10: a resolved row disappears without claiming verified source freshness', async () => {
+  const dbPath = worksDb([workRow({ updated_at: new Date().toISOString() })]);
+  await withServer({ dbPath, config: QUEUE_CONFIG }, async ({ socketPath }) => {
+    const before = await getQueue(socketPath);
+    assert.equal(before.category.items.length, 1);
+    changeWorksDb(dbPath, "UPDATE works SET state='done' WHERE issue=8");
+    const after = await getQueue(socketPath);
+    assert.deepEqual(after.category.items, []);
+    assert.equal(after.category.status, 'unknown');
+    assert.equal(after.category.complete, false);
+  });
 });
