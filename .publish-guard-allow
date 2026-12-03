@@ -1,0 +1,28 @@
+# Publish guard exceptions. Format: <rule> <path> # <reason>. The project's own name is the registered MCP
+# server name, a wire-level identifier and a package name, so it cannot be neutralised where it is functional.
+colony-info .github/workflows/intent-approval.yml # the approval comment marker is a fixed string that the workflow and its test both match
+colony-info .gitignore # ignores the default state directory name used by the MCP server
+colony-info INSTALL.md # registered MCP server name, capability name and file paths that users must type exactly
+colony-info README.md # registered MCP server name and file paths in install commands, checked by a test
+colony-info docs/channel-wake.md # wire-level capability, method and server names that clients must match exactly
+colony-info extensions/garden-hub-wake.mjs # file name and the server name the extension filters on
+colony-info package.json # package name and the path of a test file
+colony-info package-lock.json # lock file entry for the package name
+colony-info tools/ghub-mcp-server.mjs # default state directory name and server name in start-up messages
+colony-info tools/ghub-mcp-wake.mjs # wire-level capability, method and server name constants
+colony-info tools/ghub-mcp.test.mjs # fixtures assert the advertised server name and the install commands
+colony-info tests/client-auto-wake/specs/auto.test.ts # fixtures use the wire-level capability, method and server name
+colony-info tests/common-mcp-channel-wake/omp-native-smoke.mjs # registers the server under its exact name and loads the extension by file name
+colony-info tests/common-mcp-channel-wake/specs/codex-allowlist.test.ts # tests the exact trusted server name and its lookalikes
+colony-info tests/common-mcp-channel-wake/specs/discovery-fallback.test.ts # fixtures assert the advertised server name
+colony-info tests/common-mcp-channel-wake/specs/omp.test.ts # imports the extension by file name and tests the exact server name
+colony-info tests/common-mcp-channel-wake/specs/wake.test.ts # fixtures use the wire-level capability, method and server name
+colony-info tests/common-mcp-channel-wake/specs/watch-boundary.test.ts # fixtures use the wire-level capability and method names
+colony-info tests/garden-hub-collaboration-mcp/specs/garden-hub-collaboration-mcp.test.ts # test directory and temporary directory prefix use the project name
+colony-info tests/github-issue-approval-action/github-issue-approval-action/intent-issues-shall-expose-a-native-approval-control-eligible-maintainer-requests-approval.test.ts # asserts the fixed approval comment marker of the workflow
+colony-info openspec/changes/legacy-discovery-fallback-24/tasks.md # current text is neutral; only older revisions of this file mention the name
+colony-info tools/ghub-channel-controls.test.mjs # current text is neutral; only older revisions of this file mention the name
+colony-info tools/ghub-dashboard.test.mjs # current text is neutral; only older revisions of this file mention the name
+colony-info tools/ghub-log.test.mjs # current text is neutral; only older revisions of this file mention the name
+colony-info tools/ghub-watch-probe.mjs # current text is neutral; only older revisions of this file mention the name
+colony-info .publish-guard-allow # lists the file paths above, some of which contain the project name
