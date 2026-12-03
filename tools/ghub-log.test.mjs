@@ -1,4 +1,4 @@
-// ghub-log tests — TDD acceptance theo spec garden-hub-event-log
+// ghub-log tests — TDD acceptance tests for the event log spec
 // Run: node --test tools/
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
