@@ -3,7 +3,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { chmodSync, cpSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, cpSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -390,7 +390,7 @@ test('SVC-010: status probes the port recorded in the installed plist', () => {
 
 // These tests use a copied script, a fake HOME and a fake launchctl. The
 // dashboard stub only satisfies the entry-point check; it is never executed.
-function makeInstallFixture({ race = false, raceLink = 'symbolic', extraEnv = {} } = {}) {
+function makeInstallFixture({ race = false, raceLink = 'symbolic', bootstrapStatus = 0, bootstrapSwap = '', extraEnv = {} } = {}) {
   const root = mkdtempSync(join(tmpdir(), 'ghub-service-test-'));
   const home = join(root, 'home');
   const repoTools = join(root, 'repo', 'tools');
@@ -400,13 +400,34 @@ function makeInstallFixture({ race = false, raceLink = 'symbolic', extraEnv = {}
   const log = join(root, 'launchctl.log');
   const marker = join(root, 'race-marker');
   const victim = join(root, 'victim');
+  const aside = join(root, 'aside');
+  const temp = join(root, 'temp');
   mkdirSync(repoTools, { recursive: true });
   mkdirSync(agentDir, { recursive: true });
   mkdirSync(bin, { recursive: true });
+  mkdirSync(temp, { recursive: true });
   cpSync(join(__dirname, 'service'), join(repoTools, 'service'), { recursive: true });
   writeFileSync(join(repoTools, 'ghub-dashboard.mjs'), '// test stub\n');
   const launchctl = join(bin, 'launchctl');
-  writeFileSync(launchctl, '#!/bin/bash\nprintf "%s\\n" "$*" >> "$GHUB_TEST_LAUNCHCTL_LOG"\n');
+  writeFileSync(launchctl, [
+    '#!/bin/bash',
+    'printf "%s\\n" "$*" >> "$GHUB_TEST_LAUNCHCTL_LOG"',
+    'if [ "$1" = bootstrap ]; then',
+    '  if [ -n "$GHUB_TEST_BOOTSTRAP_SWAP" ]; then',
+    '    case "$GHUB_TEST_BOOTSTRAP_SWAP" in inplace|mode) ;; *) /bin/mv "$GHUB_TEST_AGENT" "$GHUB_TEST_ASIDE" ;; esac',
+    '    case "$GHUB_TEST_BOOTSTRAP_SWAP" in',
+    '      symbolic) /bin/ln -s "$GHUB_TEST_VICTIM" "$GHUB_TEST_AGENT" ;;',
+    '      hard) /bin/ln "$GHUB_TEST_VICTIM" "$GHUB_TEST_AGENT" ;;',
+    '      regular) printf "unrelated replacement\\n" > "$GHUB_TEST_AGENT" ;;',
+    '      inplace) printf "unrelated in-place edit\\n" > "$GHUB_TEST_AGENT" ;;',
+    '      mode) /bin/chmod 600 "$GHUB_TEST_AGENT" ;;',
+    '    esac',
+    '  fi',
+    '  exit "$GHUB_TEST_BOOTSTRAP_STATUS"',
+    'fi',
+    'exit 0',
+    '',
+  ].join('\n'));
   chmodSync(launchctl, 0o755);
   if (race) {
     const node = join(bin, 'node');
@@ -433,14 +454,143 @@ function makeInstallFixture({ race = false, raceLink = 'symbolic', extraEnv = {}
     GHUB_TEST_VICTIM: victim,
     GHUB_TEST_RACE_MARKER: marker,
     GHUB_TEST_REAL_NODE: process.execPath,
+    GHUB_TEST_BOOTSTRAP_STATUS: String(bootstrapStatus),
+    GHUB_TEST_BOOTSTRAP_SWAP: bootstrapSwap,
+    GHUB_TEST_ASIDE: aside,
+    TMPDIR: temp,
     ...extraEnv,
   };
   return {
-    root, agent, log, marker, victim,
+    root, agent, log, marker, victim, aside, temp, env,
     install: (...args) => spawnSync('/bin/bash', [join(repoTools, 'service', 'ghub-service.sh'), 'install', ...args], { env, encoding: 'utf8' }),
     cleanup: () => rmSync(root, { recursive: true, force: true }),
   };
 }
+
+test('SVC-BOOTSTRAP-1: a failed first bootstrap removes the new plist', () => {
+  const f = makeInstallFixture({ bootstrapStatus: 7 });
+  try {
+    const result = f.install();
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /launchctl bootstrap failed for/);
+    assert.match(readFileSync(f.log, 'utf8'), /^bootstrap /m);
+    assert.equal(existsSync(f.agent), false, 'a newly created plist must be removed');
+    assert.equal(readdirSync(f.temp).length, 0, 'successful rollback needs no backup');
+  } finally { f.cleanup(); }
+});
+
+test('SVC-BOOTSTRAP-2: failed forced bootstrap restores previous bytes and mode', () => {
+  const f = makeInstallFixture({ bootstrapStatus: 7 });
+  try {
+    const original = Buffer.from([0, 255, 10, 65, 66]);
+    writeFileSync(f.agent, original);
+    chmodSync(f.agent, 0o600);
+    const result = f.install('--force');
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /launchctl bootstrap failed for/);
+    assert.deepEqual(readFileSync(f.agent), original);
+    assert.equal(statSync(f.agent).mode & 0o777, 0o600);
+    assert.equal(readdirSync(f.temp).length, 0, 'successful rollback needs no backup');
+  } finally { f.cleanup(); }
+});
+
+for (const kind of ['symbolic', 'hard', 'regular', 'inplace', 'mode']) {
+  test(`SVC-BOOTSTRAP-3: a ${kind} path replacement is left untouched and backup retained`, () => {
+    const f = makeInstallFixture({ bootstrapStatus: 7, bootstrapSwap: kind });
+    try {
+      const original = Buffer.from('old operator plist\n');
+      writeFileSync(f.agent, original);
+      writeFileSync(f.victim, 'unrelated victim\n');
+      const result = f.install('--force');
+      assert.notEqual(result.status, 0);
+      assert.match(result.stderr, /launchctl bootstrap failed for/);
+      assert.match(result.stderr, /rollback failed/i);
+      assert.equal(readFileSync(f.victim, 'utf8'), 'unrelated victim\n');
+      if (kind === 'symbolic') assert.ok(lstatSync(f.agent).isSymbolicLink());
+      else if (kind === 'hard') assert.equal(statSync(f.agent).ino, statSync(f.victim).ino);
+      else if (kind === 'regular') assert.equal(readFileSync(f.agent, 'utf8'), 'unrelated replacement\n');
+      else if (kind === 'inplace') assert.equal(readFileSync(f.agent, 'utf8'), 'unrelated in-place edit\n');
+      else {
+        assert.match(readFileSync(f.agent, 'utf8'), /^<\?xml/);
+        assert.equal(statSync(f.agent).mode & 0o777, 0o600);
+      }
+      const backups = readdirSync(f.temp).filter((name) => name.startsWith('ghub-service-rollback.'));
+      assert.equal(backups.length, 1, 'retain the private backup when rollback fails');
+      const backup = join(f.temp, backups[0]);
+      assert.equal(statSync(backup).mode & 0o777, 0o700);
+      assert.deepEqual(readFileSync(join(backup, 'previous')), original);
+      assert.equal(statSync(join(backup, 'previous')).mode & 0o777, 0o600);
+      assert.ok(result.stderr.includes(backup), 'report where the backup was retained');
+    } finally { f.cleanup(); }
+  });
+}
+
+test('SVC-BOOTSTRAP-4: fresh install does not remove a replacement file', () => {
+  const f = makeInstallFixture({ bootstrapStatus: 7, bootstrapSwap: 'regular' });
+  try {
+    const result = f.install();
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /launchctl bootstrap failed for/);
+    assert.match(result.stderr, /rollback failed/i);
+    assert.equal(readFileSync(f.agent, 'utf8'), 'unrelated replacement\n');
+    assert.equal(readdirSync(f.temp).filter((name) => name.startsWith('ghub-service-rollback.')).length, 1);
+  } finally { f.cleanup(); }
+});
+
+test('SVC-BOOTSTRAP-4b: fresh install preserves an in-place edit', () => {
+  const f = makeInstallFixture({ bootstrapStatus: 7, bootstrapSwap: 'inplace' });
+  try {
+    const result = f.install();
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /launchctl bootstrap failed for/);
+    assert.match(result.stderr, /rollback failed/i);
+    assert.equal(readFileSync(f.agent, 'utf8'), 'unrelated in-place edit\n');
+    assert.equal(readdirSync(f.temp).filter((name) => name.startsWith('ghub-service-rollback.')).length, 1);
+  } finally { f.cleanup(); }
+});
+
+for (const failure of ['before', 'partial']) test(`SVC-BOOTSTRAP-5: ${failure} backup failure leaves original bytes and mode untouched`, () => {
+  const f = makeInstallFixture({ bootstrapStatus: 7 });
+  try {
+    const original = Buffer.from([0, 255, 10, 65, 66]);
+    writeFileSync(f.agent, original);
+    chmodSync(f.agent, 0o600);
+    const hook = join(f.root, 'fail-backup.cjs');
+    writeFileSync(hook, `const fs = require('node:fs');\nconst write = fs.writeFileSync;\nfs.writeFileSync = function(path, ...args) { if (typeof path === 'string' && /ghub-service-rollback\\.[^/]+\\/previous$/.test(path)) { if (process.env.GHUB_TEST_PARTIAL_BACKUP === '1') write.call(this, path, Buffer.from('partial'), ...args.slice(1)); throw new Error('injected backup failure'); } return write.call(this, path, ...args); };\n`);
+    f.env.NODE_OPTIONS = `--require=${hook}`;
+    f.env.GHUB_TEST_PARTIAL_BACKUP = failure === 'partial' ? '1' : '0';
+    const result = f.install('--force');
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /cannot safely write/);
+    assert.deepEqual(readFileSync(f.agent), original);
+    assert.equal(statSync(f.agent).mode & 0o777, 0o600);
+    assert.equal(existsSync(f.log), false, 'launchctl must not run if the backup fails');
+    assert.equal(readdirSync(f.temp).length, 0, 'partial backup is removed');
+  } finally { f.cleanup(); }
+});
+
+test('SVC-BOOTSTRAP-6: partial write failure preserves the private preimage for recovery', () => {
+  const f = makeInstallFixture({ bootstrapStatus: 7 });
+  try {
+    const original = Buffer.from([0, 255, 10, 65, 66]);
+    writeFileSync(f.agent, original);
+    chmodSync(f.agent, 0o600);
+    const hook = join(f.root, 'partial-write.cjs');
+    writeFileSync(hook, `const fs = require('node:fs');\nconst write = fs.writeSync;\nfs.writeSync = function(fd, data, ...args) { if (Buffer.isBuffer(data) && data.subarray(0, 5).toString() === '<?xml') { write.call(this, fd, data, 0, 10, 0); throw new Error('injected partial write'); } return write.call(this, fd, data, ...args); };\n`);
+    f.env.NODE_OPTIONS = `--require=${hook}`;
+    const result = f.install('--force');
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /cannot safely write/);
+    assert.match(result.stderr, /rollback failed/i);
+    assert.equal(existsSync(f.log), false, 'launchctl must not run after a partial write');
+    const backups = readdirSync(f.temp).filter((name) => name.startsWith('ghub-service-rollback.'));
+    assert.equal(backups.length, 1);
+    const backup = join(f.temp, backups[0]);
+    assert.deepEqual(readFileSync(join(backup, 'previous')), original);
+    assert.equal(statSync(join(backup, 'previous')).mode & 0o777, 0o600);
+    assert.ok(result.stderr.includes(backup));
+  } finally { f.cleanup(); }
+});
 
 for (const kind of ['file', 'directory', 'dangling']) {
   for (const force of [false, true]) {

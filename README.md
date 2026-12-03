@@ -144,6 +144,13 @@ unless the database is configured elsewhere), listens only on `127.0.0.1` at
 `~/Library/Logs/anima/garden-hub-dashboard.log`. It holds no secret. A missing
 node or repository path is an error; nothing is guessed.
 
+If bootstrap fails, `install` restores the previous plist bytes and mode, or
+removes a newly created plist. If it cannot safely restore the path, it reports
+the retained private backup for manual recovery; after a partial write, the
+destination may still be incomplete. Restoring the plist does not restart a
+previously stopped job. Rollback is not atomic against crashes or concurrent
+writers.
+
 `uninstall` unloads a loaded job before removing its plist. It also removes a
 leftover plist if `launchctl` reports that this exact job is absent using a
 specific response observed on macOS. `launchctl` output is not a stable API:

@@ -221,7 +221,7 @@ cmd_install() {
 
   check_dashboard
 
-  local plist agent node
+  local plist agent node rollback_dir
   # `render` already returns non-zero on a bad port or a missing node; say so
   # here rather than relying on `set -e` to notice a bare assignment.
   plist="$(render)" || die "cannot render plist; nothing written"
@@ -238,31 +238,101 @@ cmd_install() {
 
   mkdir -p "$(agent_dir)" "$(log_dir)"
   node="$(resolve_node)"
-  # The pre-check alone cannot prevent a link from being swapped in later.
-  # Open without following the final path component and without truncating,
-  # then check the descriptor: a hard link shares its inode with another file,
-  # which O_NOFOLLOW does not stop, so refuse anything but a regular file with a
-  # single link before truncating, writing and chmodding that descriptor.
-  printf '%s\n' "${plist}" | "${node}" -e '
-    const fs = require("node:fs");
+  rollback_dir="$(mktemp -d "${TMPDIR:-/tmp}/ghub-service-rollback.XXXXXXXX")" ||
+    die "cannot create private plist backup"
+  chmod 700 "${rollback_dir}" || die "cannot secure plist backup: ${rollback_dir}"
+
+  # A private snapshot is written before truncation; the open descriptor is
+  # checked for links. File writes and path replacement are not atomic with
+  # concurrent writers, so a failed identity check retains the backup.
+  cleanup_plist_backup() {
+    rm -f "${rollback_dir}/previous" "${rollback_dir}/state.json" &&
+      rmdir "${rollback_dir}"
+  }
+  rollback_plist() {
+    "${node}" -e '
+      const fs = require("node:fs"), crypto = require("node:crypto"), flags = fs.constants;
+      const path = process.argv[1], dir = process.argv[2];
+      const state = JSON.parse(fs.readFileSync(dir + "/state.json", "utf8"));
+      const same = st => st.isFile() && st.nlink === 1n && String(st.dev) === state.dev && String(st.ino) === state.ino;
+      const fd = fs.openSync(path, flags.O_RDWR | flags.O_NOFOLLOW);
+      try {
+        const current = fs.fstatSync(fd, { bigint: true });
+        if (!same(current) || !same(fs.lstatSync(path, { bigint: true }))) throw new Error("plist identity changed");
+        if ((current.mode & 0o7777n) !== 0o644n) throw new Error("plist mode changed");
+        if (crypto.createHash("sha256").update(fs.readFileSync(fd)).digest("hex") !== state.writtenSha256) throw new Error("plist contents changed");
+        if (state.existed) {
+          const old = fs.readFileSync(dir + "/previous");
+          fs.ftruncateSync(fd, 0);
+          let offset = 0;
+          while (offset < old.length) offset += fs.writeSync(fd, old, offset, old.length - offset, offset);
+          fs.fchmodSync(fd, state.mode);
+          if (!same(fs.lstatSync(path, { bigint: true }))) throw new Error("plist path changed during restore");
+        } else {
+          // No portable unlink-if-inode primitive; a concurrent replacement
+          // between this check and unlink remains an operator-visible risk.
+          fs.unlinkSync(path);
+        }
+      } finally { fs.closeSync(fd); }
+    ' "${agent}" "${rollback_dir}"
+  }
+  if ! printf '%s\n' "${plist}" | "${node}" -e '
+    const fs = require("node:fs"), crypto = require("node:crypto");
     const flags = fs.constants;
     if (typeof flags.O_NOFOLLOW !== "number") throw new Error("O_NOFOLLOW is unavailable");
     const data = fs.readFileSync(0);
-    const fd = fs.openSync(process.argv[1], flags.O_WRONLY | flags.O_CREAT | flags.O_NOFOLLOW, 0o644);
+    const path = process.argv[1], dir = process.argv[2];
+    let fd, existed = false, snapshot = false;
     try {
-      const st = fs.fstatSync(fd);
+      fd = fs.openSync(path, flags.O_RDWR | flags.O_CREAT | flags.O_EXCL | flags.O_NOFOLLOW, 0o644);
+    } catch (err) {
+      if (err.code !== "EEXIST") throw err;
+      existed = true;
+      fd = fs.openSync(path, flags.O_RDWR | flags.O_NOFOLLOW);
+    }
+    try {
+      const st = fs.fstatSync(fd, { bigint: true });
       if (!st.isFile()) throw new Error("destination is not a regular file");
-      if (st.nlink !== 1) throw new Error("destination has " + st.nlink + " hard links; refusing to write through them");
+      if (st.nlink !== 1n) throw new Error("destination has " + st.nlink + " hard links; refusing to write through them");
+      if (existed) fs.writeFileSync(dir + "/previous", fs.readFileSync(fd), { flag: "wx", mode: 0o600 });
+      const state = { existed, dev: String(st.dev), ino: String(st.ino), mode: Number(st.mode & 0o7777n), writtenSha256: crypto.createHash("sha256").update(data).digest("hex") };
+      fs.writeFileSync(dir + "/state.json", JSON.stringify(state), { flag: "wx", mode: 0o600 });
+      snapshot = true;
+      const current = fs.lstatSync(path, { bigint: true });
+      if (!current.isFile() || current.nlink !== 1n || current.dev !== st.dev || current.ino !== st.ino) throw new Error("plist identity changed before writing");
       fs.ftruncateSync(fd, 0);
-      fs.writeFileSync(fd, data);
+      let offset = 0;
+      while (offset < data.length) offset += fs.writeSync(fd, data, offset, data.length - offset, offset);
       fs.fchmodSync(fd, 0o644);
+    } catch (err) {
+      if (!existed && !snapshot) {
+        try {
+          const opened = fs.fstatSync(fd, { bigint: true }), current = fs.lstatSync(path, { bigint: true });
+          if (current.isFile() && current.nlink === 1n && current.dev === opened.dev && current.ino === opened.ino) fs.unlinkSync(path);
+        } catch (_) { /* Preserve an uncertain path for the operator. */ }
+      }
+      throw err;
     } finally { fs.closeSync(fd); }
-  ' "${agent}" || die "cannot safely write ${agent}"
+  ' "${agent}" "${rollback_dir}"; then
+    if [ -f "${rollback_dir}/state.json" ] && ! rollback_plist; then
+      echo "ghub-service: automatic plist rollback failed; backup retained at ${rollback_dir}" >&2
+    else
+      cleanup_plist_backup || echo "ghub-service: plist backup retained at ${rollback_dir}" >&2
+    fi
+    die "cannot safely write ${agent}"
+  fi
 
   # Replace a previously loaded copy so the new one takes effect.
   launchctl bootout "gui/$(id -u)/${LABEL}" >/dev/null 2>&1 || true
-  launchctl bootstrap "gui/$(id -u)" "${agent}" ||
+  if ! launchctl bootstrap "gui/$(id -u)" "${agent}"; then
+    if rollback_plist; then
+      cleanup_plist_backup || echo "ghub-service: plist backup retained at ${rollback_dir}" >&2
+    else
+      echo "ghub-service: automatic plist rollback failed; backup retained at ${rollback_dir}" >&2
+    fi
     die "launchctl bootstrap failed for ${agent}"
+  fi
+  cleanup_plist_backup || echo "ghub-service: plist backup retained at ${rollback_dir}" >&2
 
   echo "installed ${agent}"
   echo "log: $(log_dir)/garden-hub-dashboard.log"
