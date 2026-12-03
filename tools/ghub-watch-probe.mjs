@@ -82,7 +82,7 @@ async function main() {
   const result = await probeDirectoryWatch({ timeoutMs: 3000 });
   process.stdout.write(`${JSON.stringify({ node: process.version, ...result })}\n`);
   if (!result.supported) {
-    process.stderr.write(`garden-hub: ${HOST_WATCH_BOUNDARY}\n`);
+    process.stderr.write(`ghub-watch-probe: ${HOST_WATCH_BOUNDARY}\n`);
     process.exitCode = 1;
   }
 }

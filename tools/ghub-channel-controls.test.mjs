@@ -10,7 +10,7 @@ const OPERATOR = 'operator-1';
 const CHAT = 'private-chat-1';
 
 function stateRoot() {
-  return mkdtempSync(join(tmpdir(), 'garden-hub-controls-'));
+  return mkdtempSync(join(tmpdir(), 'ghub-controls-'));
 }
 
 function clock(start = '2026-05-01T12:00:00.000Z') {
