@@ -26,6 +26,8 @@ function makeUninstallFixture({ bootoutStatus = 0, loaded = true, missingLaunchc
   const log = join(root, 'launchctl.log');
   mkdirSync(agentDir, { recursive: true });
   mkdirSync(bin, { recursive: true });
+  writeFileSync(join(bin, 'curl'), '#!/bin/bash\nexit 7\n');
+  chmodSync(join(bin, 'curl'), 0o755);
   writeFileSync(agent, 'operator plist\n');
   if (loaded) writeFileSync(marker, 'loaded\n');
   if (!missingLaunchctl) {
@@ -66,9 +68,29 @@ function makeUninstallFixture({ bootoutStatus = 0, loaded = true, missingLaunchc
   return {
     root, agent, marker, log,
     uninstall: () => spawnSync('/bin/bash', [SCRIPT, 'uninstall'], { env, encoding: 'utf8' }),
+    status: () => spawnSync('/bin/bash', [SCRIPT, 'status'], { env, encoding: 'utf8' }),
     print: () => spawnSync(join(bin, 'launchctl'), ['print', `gui/test/${LABEL}`], { env, encoding: 'utf8' }),
     cleanup: () => rmSync(root, { recursive: true, force: true }),
   };
+}
+
+for (const [name, options, expected] of [
+  ['loaded', { loaded: true }, 'loaded'],
+  ['confirmed absent', { loaded: false }, 'not loaded'],
+  ['permission denied', { printStatus: 13, printError: 'Permission denied' }, 'unknown'],
+  ['ambiguous 113', { printStatus: 113, printError: 'Bad request.' }, 'unknown'],
+  ['missing domain', { printStatus: 112, printError: 'Could not find domain' }, 'unknown'],
+  ['missing launchctl', { missingLaunchctl: true }, 'unknown'],
+]) {
+  test(`SVC-STATUS-11: ${name} is reported as ${expected}`, () => {
+    const f = makeUninstallFixture(options);
+    try {
+      const result = f.status();
+      assert.equal(result.status, 0, result.stderr);
+      assert.ok(result.stdout.includes(`job: ${expected} (${LABEL})`), result.stdout);
+      if (expected === 'unknown') assert.doesNotMatch(result.stdout, /job: not loaded/);
+    } finally { f.cleanup(); }
+  });
 }
 
 test('SVC-UNINSTALL-1: failed bootout with a loaded job keeps the plist and fails', () => {
@@ -436,7 +458,9 @@ function makeInstallFixture({ race = false, raceLink = 'symbolic', bootstrapStat
       'if [ "${1:-}" = "-e" ]; then',
       raceLink === 'hard'
         ? '  ln "$GHUB_TEST_VICTIM" "$GHUB_TEST_AGENT"'
-        : '  ln -s "$GHUB_TEST_VICTIM" "$GHUB_TEST_AGENT"',
+        : raceLink === 'regular'
+          ? '  printf "injected regular plist\\n" > "$GHUB_TEST_AGENT"; chmod 600 "$GHUB_TEST_AGENT"'
+          : '  ln -s "$GHUB_TEST_VICTIM" "$GHUB_TEST_AGENT"',
       '  printf "injected\\n" > "$GHUB_TEST_RACE_MARKER"',
       'fi',
       'exec "$GHUB_TEST_REAL_NODE" "$@"',
@@ -640,6 +664,33 @@ test('SVC-SYMLINK-2: refuse a link inserted between the check and open', () => {
   } finally {
     f.cleanup();
   }
+});
+
+test('SVC-FORCE-1: a different regular plist inserted before open needs --force', () => {
+  const f = makeInstallFixture({ race: true, raceLink: 'regular' });
+  try {
+    const result = f.install();
+    assert.ok(existsSync(f.marker), 'the fake Node wrapper must inject the race');
+    assert.notEqual(result.status, 0);
+    assert.equal(readFileSync(f.agent, 'utf8'), 'injected regular plist\n');
+    assert.equal(statSync(f.agent).mode & 0o777, 0o600);
+    assert.equal(existsSync(f.log), false, 'launchctl must not run');
+    assert.equal(readdirSync(f.temp).length, 0, 'the unused private backup must be cleaned');
+  } finally { f.cleanup(); }
+});
+
+test('SVC-FORCE-2: reinstalling identical bytes requires no --force', () => {
+  const f = makeInstallFixture();
+  try {
+    const first = f.install();
+    assert.equal(first.status, 0, first.stderr);
+    const previous = readFileSync(f.agent);
+    const second = f.install();
+    assert.equal(second.status, 0, second.stderr);
+    assert.deepEqual(readFileSync(f.agent), previous);
+    assert.equal(readFileSync(f.log, 'utf8').split('\n').filter(line => line.startsWith('bootstrap ')).length, 2);
+    assert.equal(readdirSync(f.temp).length, 0);
+  } finally { f.cleanup(); }
 });
 
 test('SVC-SYMLINK-3: normal and forced regular installs retain their behavior', () => {

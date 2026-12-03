@@ -294,7 +294,11 @@ cmd_install() {
       const st = fs.fstatSync(fd, { bigint: true });
       if (!st.isFile()) throw new Error("destination is not a regular file");
       if (st.nlink !== 1n) throw new Error("destination has " + st.nlink + " hard links; refusing to write through them");
-      if (existed) fs.writeFileSync(dir + "/previous", fs.readFileSync(fd), { flag: "wx", mode: 0o600 });
+      if (existed) {
+        const previous = fs.readFileSync(fd);
+        if (process.argv[3] !== "1" && !previous.equals(data)) throw new Error("destination has different contents; re-run with --force");
+        fs.writeFileSync(dir + "/previous", previous, { flag: "wx", mode: 0o600 });
+      }
       const state = { existed, dev: String(st.dev), ino: String(st.ino), mode: Number(st.mode & 0o7777n), writtenSha256: crypto.createHash("sha256").update(data).digest("hex") };
       fs.writeFileSync(dir + "/state.json", JSON.stringify(state), { flag: "wx", mode: 0o600 });
       snapshot = true;
@@ -313,7 +317,7 @@ cmd_install() {
       }
       throw err;
     } finally { fs.closeSync(fd); }
-  ' "${agent}" "${rollback_dir}"; then
+  ' "${agent}" "${rollback_dir}" "${force}"; then
     if [ -f "${rollback_dir}/state.json" ] && ! rollback_plist; then
       echo "ghub-service: automatic plist rollback failed; backup retained at ${rollback_dir}" >&2
     else
@@ -369,10 +373,18 @@ cmd_uninstall() {
 
 cmd_status() {
   require_home
-  if launchctl print "gui/$(id -u)/${LABEL}" >/dev/null 2>&1; then
+  local uid target print_status print_output absent_output
+  uid="$(id -u)" || die "cannot determine user id"
+  target="gui/${uid}/${LABEL}"
+  print_status=0
+  print_output="$(LC_ALL=C launchctl print "${target}" 2>&1)" || print_status=$?
+  absent_output="$(printf 'Bad request.\nCould not find service "%s" in domain for user gui: %s' "${LABEL}" "${uid}")"
+  if [ "${print_status}" -eq 0 ]; then
     echo "job: loaded (${LABEL})"
-  else
+  elif [ "${print_status}" -eq 113 ] && [ "${print_output}" = "${absent_output}" ]; then
     echo "job: not loaded (${LABEL})"
+  else
+    echo "job: unknown (${LABEL})"
   fi
 
   local agent

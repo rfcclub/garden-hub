@@ -149,7 +149,8 @@ removes a newly created plist. If it cannot safely restore the path, it reports
 the retained private backup for manual recovery; after a partial write, the
 destination may still be incomplete. Restoring the plist does not restart a
 previously stopped job. Rollback is not atomic against crashes or concurrent
-writers.
+writers. The no-`--force` content check is repeated on the opened plist, but a
+writer can still change it after the check.
 
 `uninstall` unloads a loaded job before removing its plist. It also removes a
 leftover plist if `launchctl` reports that this exact job is absent using a
@@ -158,6 +159,8 @@ other errors or responses leave any existing plist in place and report an
 error. An operator who has independently verified that the job is absent may
 remove a leftover plist manually. Concurrent changes to the job between the
 status check and removal are not coordinated by this command.
+`status` reports `job: unknown` if launchctl cannot establish whether the job
+is loaded.
 
 ## Channel conversation controls
 
