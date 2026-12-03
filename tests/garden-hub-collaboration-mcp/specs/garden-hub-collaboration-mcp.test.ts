@@ -137,7 +137,7 @@ describe('Garden Hub collaboration MCP', () => {
     expect(result.watch.approvedBaseSha).toBeUndefined();
   });
 
-  test('[a-pr-watch-shall-retain-responsibility-across-polls-pr-002-pr-creation-starts-an-author-watch] PR creation starts an author watch', () => {
+  test('[a-pr-watch-shall-retain-responsibility-across-polls-pr-002-pr-creation-starts-an-author-watch] PR creation starts an author watch', async () => {
     const root = stateRoot();
     const ref = {
       repo: 'example-org/garden-hub',
@@ -155,9 +155,13 @@ describe('Garden Hub collaboration MCP', () => {
       },
       submitReview: () => ({ ok: true }),
     };
-    const server = createMcpServer({ root, actor: 'codex', peers: ['codex', 'claude-code'], github });
+    const githubApp = {
+      describe: () => ({ githubApp: { configured: true } }),
+      mintToken: async () => 'ghs_installationtokenvalue0000',
+    };
+    const server = createMcpServer({ root, actor: 'codex', peers: ['codex', 'claude-code'], githubApp, github });
 
-    const response = server.handle({
+    const response = await server.handle({
       jsonrpc: '2.0',
       id: 1,
       method: 'tools/call',
@@ -183,14 +187,45 @@ describe('Garden Hub collaboration MCP', () => {
     expect(() => submitReview({
       run: (args: string[]) => {
         calls.push(args);
-        if (args.join(' ') === 'api user --jq .login') return { stdout: 'coder\n' };
         throw new Error(`unexpected command: ${args.join(' ')}`);
       },
-      pullRequest: snapshot({ author: 'coder' }),
+      pullRequest: snapshot({ author: 'garden-agent-codex' }),
       event: 'approve',
       body: 'looks good',
+      reviewer: 'garden-agent-codex',
     })).toThrow(/author/i);
+    // The caller identity comes from the configured app, so no host login is consulted.
+    expect(calls).toHaveLength(0);
+  });
+
+  test('[pr-review-shall-never-be-submitted-as-the-pr-author-pr-012-app-author-can-request-changes] app author can request changes', () => {
+    const calls: string[][] = [];
+    const review = submitReview({
+      run: (args: string[]) => {
+        calls.push(args);
+        return { stdout: '' };
+      },
+      pullRequest: snapshot({ author: 'garden-agent-codex' }),
+      event: 'request_changes',
+      body: 'please fix',
+      reviewer: 'garden-agent-codex',
+    });
+    expect(review).toEqual({ ok: true, event: 'REQUEST_CHANGES', reviewer: 'garden-agent-codex' });
     expect(calls).toHaveLength(1);
+  });
+
+  test('[pr-review-shall-never-be-submitted-as-the-pr-author-pr-013-unknown-reviewer-fails-closed] unknown reviewer fails closed', () => {
+    const calls: string[][] = [];
+    expect(() => submitReview({
+      run: (args: string[]) => {
+        calls.push(args);
+        return { stdout: '' };
+      },
+      pullRequest: snapshot(),
+      event: 'approve',
+      body: 'ok',
+    })).toThrow(/GHUB_MCP_GITHUB_APP_SLUG/);
+    expect(calls).toHaveLength(0);
   });
 
   test('[pr-merge-shall-fail-closed-on-stale-or-incomplete-review-evidence-pr-004-stale-head-approval-cannot-merge] stale head approval cannot merge', () => {

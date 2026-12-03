@@ -20,7 +20,7 @@ Events are validated (`event_id`, `ts`, `type`, `agent_id`, `payload` are requir
 
 ## Collaboration MCP
 
-The server uses Node built-ins and the local, already-authenticated `gh` CLI. It does not store GitHub credentials or keys.
+The server uses Node built-ins and the local, already-authenticated `gh` CLI for read-only GitHub calls. Write calls (`pr_create`, `pr_review`, `pr_merge`) run as the calling agent's own GitHub App: the installation token is minted inside the tool, used for that one call, and never returned, logged or passed through the model session. The server stores no credentials; it reads the App id and private key file named by the client registration. Read-only calls (`pr_watch`, `pr_poll`, `github_identity`) never mint a token.
 
 ```sh
 codex mcp add garden-hub \
@@ -38,7 +38,19 @@ claude mcp add garden-hub \
 
 Restart the affected client sessions after registration. Each client is bound to its own actor by `GHUB_MCP_ACTOR`, so a tool argument cannot claim to be the other peer. A message is kept while the peer is offline. PR watches are polled while an MCP client is running; there is no daemon or webhook.
 
-The configured actor does not cryptographically distinguish one client from another at GitHub when both use the same local `gh` login, so GitHub-author identity is checked again before review or merge.
+The configured actor selects the App that writes to GitHub, so an agent cannot write as its peer. Read-only calls still use the host `gh` login, which does not distinguish one client from another. Review and merge therefore take the caller identity from the configured App (`GHUB_MCP_GITHUB_APP_SLUG`), not from the host login: an approval from the PR author is refused, and an approval whose App identity cannot be resolved is refused instead of falling back to the host login.
+
+### GitHub App identity
+
+Each agent's MCP registration names its own GitHub App:
+
+```sh
+--env GHUB_MCP_GITHUB_APP_ID=1234 \
+--env GHUB_MCP_GITHUB_APP_PRIVATE_KEY_FILE=/absolute/path/to/app-private-key.pem \
+--env GHUB_MCP_GITHUB_APP_SLUG=my-agent-app
+```
+
+Optional: `GHUB_MCP_GITHUB_APP_INSTALLATION_ID` skips the per-repository installation lookup. The App installation needs **Contents: write** and **Pull requests: write**. `github_identity` reports which App a write call will use, plus the required permissions, and never returns a token. When the App is not configured or minting fails, write calls fail with an error naming what to configure or which permission is missing; they never fall back to the host `gh` login. Commits pushed by the agent should use the App noreply identity printed by `github_identity` (`<app-id>+<slug>@users.noreply.github.com`) so the PR and its commits share one author.
 
 ### PR safety
 
@@ -132,11 +144,35 @@ unless the database is configured elsewhere), listens only on `127.0.0.1` at
 `~/Library/Logs/anima/garden-hub-dashboard.log`. It holds no secret. A missing
 node or repository path is an error; nothing is guessed.
 
+## Channel conversation controls
+
+`tools/ghub-channel-controls.mjs` is the control plane for a messaging channel: it parses operator text into conversation and model commands, runs each one through an injected runtime, and reports the outcome it actually observed. It does not send into the channel, install a command menu or verify account availability; a channel adapter owns those, and live activation is a separate decision.
+
+```js
+import { createChannelControls } from './tools/ghub-channel-controls.mjs';
+
+const controls = createChannelControls({ stateRoot, operatorId, chatId, catalog, runtime, deadlineMs });
+await controls.handleIncoming({ userId, chatId, text }); // { kind: 'message' | 'ignored' | 'control', ... }
+```
+
+Controls are accepted only from the configured operator in the configured chat; ordinary text from anyone in that chat is passed through unchanged. State lives in one private file, `<stateRoot>/channel-controls.json`, written through an exclusive temp file and a rename.
+
+| Command | Behaviour |
+| --- | --- |
+| `/compact` | Compacts the current conversation and reports `completed`, `failed` or `uncertain` from the runtime outcome. |
+| `/new` | Selects a new conversation; the previous one is archived, stays readable and survives restart together with the new selection. |
+| `/wrapup`, `/wrap-up` | Runs the wrap-up workflow and reports its own outcome. |
+| `/summary` | Runs wrap-up first and compacts that same conversation only after a verified `completed` wrap-up; a later compaction failure reports `partial`. |
+| `/model [id]` | Lists the current model and the catalog-advertised ids (availability not verified), or selects one; unsupported ids are rejected, a model-change pause reports `paused`, a runtime without `applyModel` fails with `model-unavailable`, and only a confirmed update is persisted. |
+| `/think [effort]` | Lists or selects a reasoning effort the selected model advertises; unadvertised values are rejected. |
+
+One operation runs at a time: a second compact/wrapup/summary reports `busy` without queueing, while normal messages keep flowing. An operation that outlives `deadlineMs` settles as `uncertain` with `deadline-exceeded`, and one interrupted by a restart surfaces as `uncertain` with `interrupted-restart`; neither is retried automatically.
+
 ## Tests
 
 ```sh
 npm install
-npm test            # event log, MCP and dashboard unit tests (node --test)
+npm test            # event log, MCP, dashboard and channel-control unit tests (node --test)
 npm run test:orca   # collaboration MCP spec tests
 npm run test:wake   # wake contract tests (offline)
 npm run test:watch-probe  # does this host's fs.watch deliver callbacks?

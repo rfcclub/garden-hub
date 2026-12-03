@@ -267,7 +267,8 @@ test('DASH-006: the page and its assets are served with a restrictive policy', a
 
     const missing = await get(socketPath, '/../package.json');
     assert.equal(missing.status, 404);
-    assert.equal(missing.body.includes('garden-hub'), false);
+    const packageName = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).name;
+    assert.equal(missing.body.includes(packageName), false);
   });
 });
 
