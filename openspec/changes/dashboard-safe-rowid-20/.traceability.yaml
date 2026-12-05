@@ -1,0 +1,22 @@
+scenarios:
+  - scenario: exclude-unsafe-rowids-before-page-selection-a-readable-mixed-source-stays-available
+    test: tests/dashboard-safe-rowid-20/specs/rowid-scenarios.test.mjs
+    assertion: exclude-unsafe-rowids-before-page-selection-a-readable-mixed-source-stays-available
+  - scenario: exclude-unsafe-rowids-before-page-selection-a-readable-source-contains-no-eligible-rows
+    test: tests/dashboard-safe-rowid-20/specs/rowid-scenarios.test.mjs
+    assertion: exclude-unsafe-rowids-before-page-selection-a-readable-source-contains-no-eligible-rows
+  - scenario: preserve-safe-keyset-paging-boundary-rows-and-equal-keys-remain-reachable
+    test: tests/dashboard-safe-rowid-20/specs/rowid-scenarios.test.mjs
+    assertion: preserve-safe-keyset-paging-boundary-rows-and-equal-keys-remain-reachable
+  - scenario: preserve-safe-keyset-paging-null-timestamp-rows-remain-reachable
+    test: tests/dashboard-safe-rowid-20/specs/rowid-scenarios.test.mjs
+    assertion: preserve-safe-keyset-paging-null-timestamp-rows-remain-reachable
+  - scenario: preserve-safe-keyset-paging-an-existing-safe-numeric-cursor-still-works
+    test: tests/dashboard-safe-rowid-20/specs/rowid-scenarios.test.mjs
+    assertion: preserve-safe-keyset-paging-an-existing-safe-numeric-cursor-still-works
+  - scenario: preserve-failure-reporting-for-unreadable-sources-the-database-is-unreadable
+    test: tests/dashboard-safe-rowid-20/specs/rowid-scenarios.test.mjs
+    assertion: preserve-failure-reporting-for-unreadable-sources-the-database-is-unreadable
+  - scenario: state-the-exclusion-a-reader-checks-the-works-endpoint-documentation
+    test: tests/dashboard-safe-rowid-20/specs/rowid-scenarios.test.mjs
+    assertion: state-the-exclusion-a-reader-checks-the-works-endpoint-documentation
