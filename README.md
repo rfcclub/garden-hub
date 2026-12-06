@@ -98,11 +98,70 @@ The configuration file is JSON with optional lists. Every name in it is an allow
 
 The file is validated when the server starts: wrong types, an invalid regular expression, or a repository that is not `owner/name` stops the server with a configuration error rather than silently widening what is shown.
 
+### Operational overview
+
+The Floor shows recorded work by state, repositories with recorded work, work
+in review, and milestones for the selected repository. Work entries are bounded
+observations from the configured read-only database, not proof of a worker's
+current presence. Missing sources are unavailable; a truncated result is
+incomplete. Milestones use GitHub's open and closed item counts; a milestone
+without items has no completion percentage.
+
+Milestones refresh at most once per ten minutes automatically, or once per
+minute manually. A request already in flight can finish after leaving the Floor;
+its result is restored on return. Different repository selections may have
+requests in flight together; all share the server's four-projection limit and
+rate-limit cooldown.
+
+### Project and Review data
+
+Project and Review read only repositories listed in `repositories`; an empty
+list leaves those views without a GitHub scope. They do not submit reviews or
+change GitHub data. Public repositories can be read without a token, subject
+to the shared unauthenticated IP quota. This mode is best effort.
+
+For other accessible repositories, the operator can provide `GH_TOKEN` or
+`GITHUB_TOKEN` to the dashboard process; a nonempty `GH_TOKEN` takes
+precedence. Use an operator-managed fine-grained token limited to the listed
+repositories and read-only Contents, Issues, and Pull requests permissions.
+Rotate it according to your policy. Do not pass tokens in URLs, arguments, or
+logs. The dashboard does not read the `gh` credential store, and does not fall
+back to anonymous access after an authentication failure. The service
+installer does not configure either variable.
+
+GitHub requests use bounded HTTPS GETs with certificate verification and no
+redirects. A dedicated agent does not use the global proxy. A Project refresh
+uses one GET; a Review can use up to six. Visible views refresh automatically
+every 10 minutes, and manual refresh is limited to once per minute. Each view
+request times out after 70 seconds. Lists are bounded to 100 items and are
+marked partial when their completeness cannot be established.
+
+A 429 or a 403 carrying a rate-limit signal starts a process-local cooldown;
+an ordinary access-denied 403 does not block other repositories. A complete
+successful response with six or fewer requests remaining also pauses subsequent
+GitHub reads. A truncated diff is incomplete: its quota headers do not change
+the cooldown or reset the repeated-limit counter. Fallback waits are capped at
+one hour and server deadlines at 24 hours, so a longer server-specified delay
+is not fully honoured. Other processes do not share this cooldown, and requests
+already in flight may finish.
+
+Review shows observed head and base information and rechecks both; this is
+not an atomic snapshot. Missing or deferred pieces are marked incomplete.
+Intent is shown only when one matching changed intent file can be read from
+the selected head; a pull-request description is not an approval. The changed
+files request asks for 100 rows and a full page or pagination makes intent
+unavailable because uniqueness cannot be established.
+
 ### Endpoints
 
 - `GET /api/events?limit=60&cursor=...` - bounded pages of the event log, newest first. Only `ts`, `type`, `agent` and `project` cross the boundary; event payloads are never returned.
 - `GET /api/works?limit=60&cursor=...` - bounded pages of blocked work, newest first. The cursor tracks a position in the ordering, not a snapshot: rows inserted or moved ahead of the cursor can be missed in that walk, and previously returned rows moved behind it can be repeated.
 - `GET /api/queue` - a read-only owner queue. It matches blocked reasons against `ownerActionable` and repositories against the allowlist, ignoring repository case. Unknown or future update times sort first, then the oldest updates, with rowid as a tie-breaker. The first 100 matches are returned; `truncated` marks further matches. The page refreshes every 60 seconds by default.
+- `GET /api/work-overview` - bounded non-terminal work observations scoped to configured repositories, with an observation time and a truncation flag.
+- `GET /api/github/repos` - the configured repositories safe for GitHub reads.
+- `GET /api/github/milestones?repo=...` - bounded milestone counts for an allowed repository; a full or paginated first page is partial.
+- `GET /api/github/project?repo=...` - bounded open issues and pull requests.
+- `GET /api/github/review?repo=...&number=...` - bounded review context for one pull request.
 - `GET /`, `/app.js`, `/styles.css` - the static page and its assets.
 
 `rule-missing`, `unavailable`, `stale` and `unknown` mean the queue is not complete. The works database has no upstream synchronization checkpoint: even recent file or row activity cannot prove the source is current, so the queue reports `unknown` unless local evidence is old enough to report `stale`. Item age is the time since the source update, not the time a decision has been waiting. Row-based queue identifiers may change after VACUUM, a rebuild, or deletion and reinsertion.
