@@ -279,7 +279,13 @@ function readWorks(dbPath, config, { limit, after }) {
       : statement.all(limit + 1);
     const visible = rows.slice(0, limit);
     const works = visible.map((row) => {
-      const updatedMs = typeof row.updated_at === 'string' ? Date.parse(row.updated_at) : NaN;
+      // Render the same SQLite instant used for ordering. The Julian-day
+      // conversion also produces valid extended ISO years via toISOString().
+      const updatedMs = typeof row.updated_at !== 'string'
+        ? NaN
+        : Number.isFinite(row.updated_jd)
+          ? Math.round((row.updated_jd - 2440587.5) * 86_400_000)
+          : Date.parse(row.updated_at);
       return {
         repository: labelFor(row.repo, config.repositoryLabels, NEUTRAL.repository),
         issue: row.sort_issue > 0 ? row.sort_issue : null,

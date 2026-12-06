@@ -130,6 +130,8 @@ Rows are selected with `WHERE state = 'blocked'`, ordered newest first by the in
 
 Only rows with a `rowid` between -9007199254740991 and 9007199254740991 (inclusive) are shown. Rows outside that range are omitted even when the source is reported as available, so an available page can be empty when all blocked rows were excluded. The needs-the-owner queue uses text row identifiers and can still include qualifying rows outside that range. An out-of-range integer stored in another selected column such as `blocked_reason` or `updated_at` can still cause the source to report unavailable.
 
+For a textual timestamp SQLite can parse, `/api/works` displays the same instant used for ordering, in UTC; SQLite treats an offsetless date-time as UTC. SQLite also recognizes some non-ISO strings, such as time-only or Julian-day values. Text SQLite cannot parse keeps the previous JavaScript parsing fallback, while non-text values still display as `null`.
+
 ## Dashboard service
 
 The dashboard is a foreground process by default:
