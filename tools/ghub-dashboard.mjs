@@ -242,6 +242,10 @@ const WORKS_COLUMNS =
   // neither end the paging nor make the read fail on an out-of-range integer.
   " CASE WHEN typeof(issue) = 'integer' AND issue BETWEEN 1 AND 9007199254740991" +
   ' THEN issue ELSE 0 END AS sort_issue FROM works';
+// Keep rowids exactly representable in the existing numeric cursor. Filtering
+// before LIMIT prevents a single unsafe value from making the page unavailable.
+const WORKS_ELIGIBLE =
+  "WHERE state = 'blocked' AND rowid BETWEEN -9007199254740991 AND 9007199254740991";
 const WORKS_ORDER =
   'ORDER BY (updated_jd IS NULL), updated_jd DESC, sort_issue DESC, rowid DESC';
 
@@ -268,8 +272,8 @@ function readWorks(dbPath, config, { limit, after }) {
   try {
     const condition = after ? worksAfterCursor(after) : null;
     const statement = condition
-      ? db.prepare(`${WORKS_COLUMNS} WHERE state = 'blocked' AND ${condition.where} ${WORKS_ORDER} LIMIT ?`)
-      : db.prepare(`${WORKS_COLUMNS} WHERE state = 'blocked' ${WORKS_ORDER} LIMIT ?`);
+      ? db.prepare(`${WORKS_COLUMNS} ${WORKS_ELIGIBLE} AND ${condition.where} ${WORKS_ORDER} LIMIT ?`)
+      : db.prepare(`${WORKS_COLUMNS} ${WORKS_ELIGIBLE} ${WORKS_ORDER} LIMIT ?`);
     const rows = condition
       ? statement.all(...condition.params, limit + 1)
       : statement.all(limit + 1);

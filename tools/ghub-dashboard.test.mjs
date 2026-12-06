@@ -750,3 +750,100 @@ test('QUEUE-2-10: a resolved row disappears without claiming verified source fre
     assert.equal(after.category.complete, false);
   });
 });
+
+// Rowids are inserted as BigInts so the fixture includes exact SQLite integers,
+// including values which cannot be represented safely as JavaScript numbers.
+const ROWID_STAMP = '2026-10-13T12:00:00.000Z';
+const ROWID_ROWS = [
+  { rowid: 9223372036854775807n, pr: 1, updated_at: ROWID_STAMP },
+  { rowid: 9007199254740992n, pr: 2, updated_at: ROWID_STAMP },
+  { rowid: 9007199254740991n, pr: 3, updated_at: ROWID_STAMP },
+  { rowid: 9007199254740990n, pr: 4, updated_at: ROWID_STAMP },
+  { rowid: 8n, pr: 5, updated_at: ROWID_STAMP },
+  { rowid: 0n, pr: 6, updated_at: null },
+  { rowid: -9007199254740990n, pr: 7, updated_at: null },
+  { rowid: -9007199254740991n, pr: 8, updated_at: ROWID_STAMP },
+  { rowid: -9007199254740992n, pr: 9, updated_at: ROWID_STAMP },
+  { rowid: -9223372036854775808n, pr: 10, updated_at: null },
+];
+const rowidPrUrl = (number) => `https://github.com/${SECRET_REPO}/pull/${number}`;
+
+function worksDbWithRowids(rows) {
+  const path = worksDb([]);
+  const db = new DatabaseSync(path);
+  try {
+    const insert = db.prepare(
+      'INSERT INTO works (rowid, repo, issue, state, blocked_reason, pr_url, updated_at)' +
+        " VALUES (?, ?, 8, 'blocked', ?, ?, ?)",
+    );
+    for (const row of rows) {
+      insert.run(row.rowid, SECRET_REPO, SECRET_REASON, rowidPrUrl(row.pr), row.updated_at);
+    }
+    const stored = db.prepare('SELECT CAST(rowid AS TEXT) AS rowid FROM works').all();
+    assert.deepEqual(new Set(stored.map((row) => row.rowid)), new Set(rows.map((row) => row.rowid.toString())));
+  } finally {
+    db.close();
+  }
+  return path;
+}
+
+test('DASH-020: unsafe rowids do not hide safe boundary rows in paginated works', async () => {
+  const dbPath = worksDbWithRowids(ROWID_ROWS);
+  const expected = [3, 4, 5, 8, 6, 7].map(rowidPrUrl);
+  for (const limit of [1, 2, 3, 60]) {
+    await withServer({ config: CONFIG, dbPath }, async ({ socketPath }) => {
+      const shown = (await worksPages(socketPath, limit)).flatMap((page) => page.works);
+      const actual = shown.map((work) => work.pr_url);
+      assert.deepEqual(actual, expected, `limit ${limit}: safe rows are ordered and unsafe rows are excluded`);
+      assert.equal(new Set(actual).size, expected.length, `limit ${limit}: each safe row appears once`);
+      assert.deepEqual(shown.map((work) => work.updated_at), [ROWID_STAMP, ROWID_STAMP, ROWID_STAMP, ROWID_STAMP, null, null]);
+    });
+  }
+});
+
+test('DASH-020: a readable database with only unsafe rowids returns an available empty page', async () => {
+  const dbPath = worksDbWithRowids(ROWID_ROWS.filter((row) => [1, 2, 9, 10].includes(row.pr)));
+  await withServer({ config: CONFIG, dbPath }, async ({ socketPath }) => {
+    const response = await get(socketPath, '/api/works?limit=1');
+    assert.equal(response.status, 200);
+    assert.deepEqual(JSON.parse(response.body), { source: 'available', works: [], next: null });
+  });
+});
+
+test('DASH-020: an existing numeric works cursor keeps its position around unsafe rowids', async () => {
+  const dbPath = worksDbWithRowids(ROWID_ROWS);
+  const db = new DatabaseSync(':memory:');
+  let instant;
+  try {
+    instant = db.prepare('SELECT julianday(?) AS instant').get(ROWID_STAMP).instant;
+  } finally {
+    db.close();
+  }
+  // Construct the old numeric format independently of the server's encoder.
+  const cursor = Buffer.from(JSON.stringify({ instant, issue: 8, rowid: 8 })).toString('base64url');
+  await withServer({ config: CONFIG, dbPath }, async ({ socketPath }) => {
+    const response = await get(socketPath, `/api/works?limit=60&cursor=${cursor}`);
+    assert.equal(response.status, 200);
+    const page = JSON.parse(response.body);
+    assert.equal(page.source, 'available');
+    assert.deepEqual(page.works.map((work) => work.pr_url), [8, 6, 7].map(rowidPrUrl));
+    assert.equal(page.next, null);
+  });
+});
+
+test('DASH-020: owner queue retains a large rowid while works stays available', async () => {
+  const dbPath = worksDbWithRowids([
+    { rowid: 9007199254740992n, pr: 1, updated_at: ROWID_STAMP },
+    { rowid: 8n, pr: 2, updated_at: ROWID_STAMP },
+  ]);
+  await withServer({ config: QUEUE_CONFIG, dbPath }, async ({ socketPath }) => {
+    const { category } = await getQueue(socketPath);
+    assert.notEqual(category.status, 'unavailable');
+    assert.deepEqual(new Set(category.items.map((item) => item.id)), new Set(['works:9007199254740992', 'works:8']));
+    const response = await get(socketPath, '/api/works?limit=1');
+    const page = JSON.parse(response.body);
+    assert.equal(page.source, 'available');
+    assert.deepEqual(page.works.map((work) => work.pr_url), [rowidPrUrl(2)]);
+    assert.equal(page.next, null);
+  });
+});

@@ -128,6 +128,8 @@ The dashboard only reads, and only from `works`:
 
 Rows are selected with `WHERE state = 'blocked'`, ordered newest first by the instant of `updated_at` (`julianday(updated_at)`, so timestamps with mixed offsets compare as times rather than as text), then issue number, then the row's `rowid`. Rows whose `updated_at` is missing or unparseable sort last and are still reachable. The page cursor is an opaque keyset over that whole ordering of the last row shown and carries no repository name. Each page reads the current database, so changes between requests can affect which rows a walk returns; start a fresh walk for an updated view. Any other table in that database is ignored.
 
+Only rows with a `rowid` between -9007199254740991 and 9007199254740991 (inclusive) are shown. Rows outside that range are omitted even when the source is reported as available, so an available page can be empty when all blocked rows were excluded. The needs-the-owner queue uses text row identifiers and can still include qualifying rows outside that range. An out-of-range integer stored in another selected column such as `blocked_reason` or `updated_at` can still cause the source to report unavailable.
+
 ## Dashboard service
 
 The dashboard is a foreground process by default:
