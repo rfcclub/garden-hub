@@ -1,0 +1,268 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { JSDOM, VirtualConsole } from 'jsdom';
+
+const html = readFileSync(new URL('../dashboard/index.html', import.meta.url), 'utf8');
+const script = readFileSync(new URL('../dashboard/app.js', import.meta.url), 'utf8');
+const repo = 'example/project';
+const other = 'example/other';
+const time = '2026-12-06T12:00:00.000Z';
+const attack = '<img id="overview-attack" src=x onerror="window.overviewAttack=true">';
+const work = { source: 'available', observed_at: time, truncated: true, works: [
+  { repository: repo, issue: 12, state: 'running', updated_at: time },
+  { repository: repo, issue: 13, state: 'in-review', updated_at: time },
+  { repository: other, issue: 14, state: 'revising', updated_at: time },
+] };
+const milestones = { repo, fetchedAt: time, partial: true, milestones: [
+  { number: 1, title: attack, state: 'open', open: 3, closed: 1, progress: 0.25 },
+  { number: 2, title: 'Empty milestone', state: 'open', open: 0, closed: 0, progress: null },
+] };
+function reply(value, ok = true) { return { ok, json: async () => value }; }
+function defaults(url) {
+  const parsed = new URL(String(url));
+  if (parsed.pathname === '/api/work-overview') return reply(work);
+  if (parsed.pathname === '/api/github/repos') return reply({ repositories: [repo, other] });
+  if (parsed.pathname === '/api/github/milestones') return reply(milestones);
+  if (parsed.pathname === '/api/events') return reply({ source: 'available', events: [], next: null });
+  if (parsed.pathname === '/api/works') return reply({ source: 'available', works: [], next: null });
+  if (parsed.pathname === '/api/queue') return reply({ source: 'available', categories: [{ label: 'Owner', status: 'ok', complete: true, items: [] }], refresh_seconds: 60 });
+  throw new Error(`unexpected request ${parsed.pathname}`);
+}
+function openDom(handler = defaults, fakeTime = false) {
+  const errors = [];
+  const console = new VirtualConsole();
+  console.on('jsdomError', error => errors.push(error));
+  const dom = new JSDOM(html, { url: 'http://127.0.0.1:4567/', runScripts: 'outside-only', virtualConsole: console });
+  let now = 1000, id = 0;
+  const timers = new Map();
+  if (fakeTime) {
+    Object.defineProperty(dom.window.performance, 'now', { value: () => now });
+    const arm = (fn, ms, repeat) => { const key = ++id; timers.set(key, { fn, due: now + ms, repeat }); return key; };
+    dom.window.setTimeout = (fn, ms) => arm(fn, ms, 0);
+    dom.window.setInterval = (fn, ms) => arm(fn, ms, ms);
+    dom.window.clearTimeout = dom.window.clearInterval = key => timers.delete(key);
+  }
+  dom.window.fetch = async (url, options) => handler(url, options);
+  dom.window.eval(script);
+  return { dom, doc: dom.window.document, errors, advance(ms) {
+    now += ms;
+    for (const [key, timer] of [...timers]) {
+      if (!timers.has(key) || timer.due > now) continue;
+      if (timer.repeat) timer.due = now + timer.repeat; else timers.delete(key);
+      timer.fn();
+    }
+  } };
+}
+async function waitFor(check, label) {
+  for (let i = 0; i < 120; i++) {
+    if (check()) return;
+    await new Promise(resolve => setTimeout(resolve, 5));
+  }
+  assert.fail(`timed out waiting for ${label}`);
+}
+function text(doc, id) { const el = doc.getElementById(id); assert.ok(el, `missing #${id}`); return el.textContent; }
+
+test('Floor displays recorded work, projects, review issues and milestone progress as inert text', async () => {
+  const { dom, doc, errors } = openDom();
+  try {
+    await waitFor(() => doc.getElementById('overview-milestones')?.textContent.includes(attack), 'milestones');
+    assert.match(text(doc, 'overview-work-status'), /recorded/i);
+    assert.match(text(doc, 'overview-work-status'), /incomplete|partial/i);
+    assert.match(text(doc, 'overview-lane'), /running/i);
+    assert.match(text(doc, 'overview-lane'), /#12/);
+    assert.match(text(doc, 'overview-lane'), /2026-12-06/);
+    assert.match(text(doc, 'overview-projects'), /example\/project/);
+    assert.match(text(doc, 'overview-projects'), /example\/other/);
+    assert.match(text(doc, 'overview-reviews'), /#13/);
+    assert.match(text(doc, 'overview-reviews'), /#14/);
+    assert.match(text(doc, 'overview-milestone-status'), /incomplete|partial/i);
+    assert.match(text(doc, 'overview-milestones'), /25%/);
+    assert.match(text(doc, 'overview-milestones'), /no items/i);
+    assert.equal(doc.querySelector('#overview-attack'), null);
+    assert.equal(dom.window.overviewAttack, undefined);
+    assert.equal(errors.length, 0);
+  } finally { dom.window.close(); }
+});
+
+test('Floor reports unavailable work and GitHub sources without claiming empty results', async () => {
+  const calls = [];
+  const { dom, doc } = openDom(url => {
+    const pathname = new URL(String(url)).pathname;
+    calls.push(pathname);
+    if (pathname === '/api/work-overview') return reply({ source: 'unavailable', works: [], truncated: false });
+    if (pathname === '/api/github/milestones') return reply({}, false);
+    return defaults(url);
+  });
+  try {
+    await waitFor(() => /unavailable/i.test(doc.getElementById('overview-milestone-status')?.textContent || ''), 'unavailable milestone');
+    assert.match(text(doc, 'overview-work-status'), /unavailable/i);
+    assert.doesNotMatch(text(doc, 'overview-lane'), /no (work|items)/i);
+    assert.match(text(doc, 'overview-milestone-status'), /unavailable/i);
+    assert.ok(calls.includes('/api/github/milestones'));
+  } finally { dom.window.close(); }
+});
+
+test('a delayed milestone response cannot replace the newly selected repository', async () => {
+  let releaseFirst;
+  const pending = new Promise(resolve => { releaseFirst = resolve; });
+  const { dom, doc } = openDom(url => {
+    const parsed = new URL(String(url));
+    if (parsed.pathname === '/api/github/milestones') {
+      if (parsed.searchParams.get('repo') === repo) return pending;
+      return reply({ repo: other, fetchedAt: time, partial: false, milestones: [{ number: 3, title: 'Correct repository', state: 'open', open: 0, closed: 1, progress: 1 }] });
+    }
+    return defaults(url);
+  });
+  try {
+    await waitFor(() => doc.getElementById('overview-repository')?.options.length === 2, 'repository choices');
+    const select = doc.getElementById('overview-repository');
+    select.value = other;
+    select.dispatchEvent(new dom.window.Event('change', { bubbles: true }));
+    await waitFor(() => doc.getElementById('overview-milestones')?.textContent.includes('Correct repository'), 'second repository');
+    releaseFirst(reply(milestones));
+    await new Promise(resolve => setTimeout(resolve, 0));
+    assert.match(text(doc, 'overview-milestones'), /Correct repository/);
+    assert.doesNotMatch(text(doc, 'overview-milestones'), /Empty milestone/);
+  } finally { releaseFirst(reply(milestones)); dom.window.close(); }
+});
+
+for (const settleBeforeReturn of [false, true]) {
+  test(`returning to Floor preserves a pending first milestone response (${settleBeforeReturn ? 'settles away' : 'settles after return'})`, async () => {
+    let release;
+    let calls = 0;
+    const pending = new Promise(resolve => { release = resolve; });
+    const { dom, doc } = openDom(url => {
+      if (new URL(String(url)).pathname === '/api/github/milestones') { calls++; return pending; }
+      return defaults(url);
+    });
+    try {
+      await waitFor(() => calls === 1, 'first milestone request');
+      doc.querySelector('[data-go="project"]').click();
+      if (settleBeforeReturn) {
+        release(reply(milestones));
+        await new Promise(resolve => setTimeout(resolve, 0));
+      }
+      doc.querySelector('[data-go="floor"]').click();
+      if (!settleBeforeReturn) release(reply(milestones));
+      await new Promise(resolve => setTimeout(resolve, 20));
+      assert.equal(calls, 1, 'view changes must not bypass the automatic refresh interval');
+      assert.match(text(doc, 'overview-milestones'), /Empty milestone/,
+        `calls=${calls}; status=${text(doc, 'overview-milestone-status')}`);
+    } finally { release(reply(milestones)); dom.window.close(); }
+  });
+}
+
+test('pagehide preserves an in-flight milestone response without rendering it until return', async () => {
+  let release;
+  let calls = 0;
+  const pending = new Promise(resolve => { release = resolve; });
+  const { dom, doc } = openDom(url => {
+    if (new URL(String(url)).pathname === '/api/github/milestones') { calls++; return pending; }
+    return defaults(url);
+  });
+  try {
+    await waitFor(() => calls === 1, 'first milestone request');
+    dom.window.dispatchEvent(new dom.window.Event('pagehide'));
+    release(reply(milestones));
+    await new Promise(resolve => setTimeout(resolve, 20));
+    assert.doesNotMatch(text(doc, 'overview-milestones'), /Empty milestone/);
+    const restored = new dom.window.Event('pageshow');
+    Object.defineProperty(restored, 'persisted', { value: true });
+    dom.window.dispatchEvent(restored);
+    await new Promise(resolve => setTimeout(resolve, 20));
+    assert.equal(calls, 1, 'restoring a page must not bypass the automatic refresh interval');
+    assert.match(text(doc, 'overview-milestones'), /Empty milestone/);
+  } finally { release(reply(milestones)); dom.window.close(); }
+});
+
+for (const settleBeforeReturn of [false, true]) {
+  test(`returning to Floor preserves a pending first work observation (${settleBeforeReturn ? 'settles away' : 'settles after return'})`, async () => {
+    let release;
+    let calls = 0;
+    const pending = new Promise(resolve => { release = resolve; });
+    const { dom, doc } = openDom(url => {
+      if (new URL(String(url)).pathname === '/api/work-overview') { calls++; return pending; }
+      return defaults(url);
+    });
+    try {
+      await waitFor(() => calls === 1, 'first work observation');
+      doc.querySelector('[data-go="project"]').click();
+      if (settleBeforeReturn) {
+        release(reply(work));
+        await new Promise(resolve => setTimeout(resolve, 0));
+      }
+      assert.doesNotMatch(text(doc, 'overview-lane'), /#12/);
+      doc.querySelector('[data-go="floor"]').click();
+      if (!settleBeforeReturn) release(reply(work));
+      await new Promise(resolve => setTimeout(resolve, 20));
+      assert.equal(calls, 1, 'view changes must not duplicate the pending observation');
+      assert.match(text(doc, 'overview-lane'), /#12/);
+    } finally { release(reply(work)); dom.window.close(); }
+  });
+}
+
+test('work observation failure while away is reported on return without a duplicate request', async () => {
+  let release;
+  let calls = 0;
+  const pending = new Promise(resolve => { release = resolve; });
+  const { dom, doc } = openDom(url => {
+    if (new URL(String(url)).pathname === '/api/work-overview') { calls++; return pending; }
+    return defaults(url);
+  });
+  try {
+    await waitFor(() => calls === 1, 'first work observation');
+    doc.querySelector('[data-go="project"]').click();
+    release(reply({}, false));
+    await new Promise(resolve => setTimeout(resolve, 0));
+    assert.doesNotMatch(text(doc, 'overview-work-status'), /unavailable/i);
+    doc.querySelector('[data-go="floor"]').click();
+    await new Promise(resolve => setTimeout(resolve, 20));
+    assert.equal(calls, 1);
+    assert.match(text(doc, 'overview-work-status'), /unavailable/i);
+  } finally { release(reply({}, false)); dom.window.close(); }
+});
+
+test('milestone refresh is rate-bounded and stops after pagehide', async () => {
+  let calls = 0;
+  const { dom, doc, advance } = openDom(url => {
+    if (new URL(String(url)).pathname === '/api/github/milestones') calls++;
+    return defaults(url);
+  }, true);
+  try {
+    await waitFor(() => calls === 1 && doc.getElementById('overview-milestones')?.textContent.includes('Empty milestone'), 'initial milestone');
+    doc.getElementById('overview-milestone-refresh').click();
+    await new Promise(resolve => setTimeout(resolve, 0));
+    assert.equal(calls, 1);
+    advance(60_001);
+    doc.getElementById('overview-milestone-refresh').click();
+    await waitFor(() => calls === 2, 'manual refresh');
+    advance(599_999);
+    await new Promise(resolve => setTimeout(resolve, 0));
+    assert.equal(calls, 2);
+    advance(2);
+    await waitFor(() => calls === 3, 'automatic refresh');
+    dom.window.dispatchEvent(new dom.window.Event('pagehide'));
+    advance(600_001);
+    await new Promise(resolve => setTimeout(resolve, 0));
+    assert.equal(calls, 3);
+  } finally { dom.window.close(); }
+});
+
+test('recorded work refreshes with the queue and stops after pagehide', async () => {
+  let calls = 0;
+  const { dom, doc, advance } = openDom(url => {
+    if (new URL(String(url)).pathname === '/api/work-overview') calls++;
+    return defaults(url);
+  }, true);
+  try {
+    await waitFor(() => calls === 1 && /recorded/i.test(doc.getElementById('overview-work-status')?.textContent || ''), 'initial work');
+    await waitFor(() => /ordered for triage/i.test(doc.getElementById('queue-status')?.textContent || ''), 'queue timer');
+    advance(60_001);
+    await waitFor(() => calls === 2, 'work refresh with queue');
+    dom.window.dispatchEvent(new dom.window.Event('pagehide'));
+    advance(60_001);
+    await new Promise(resolve => setTimeout(resolve, 0));
+    assert.equal(calls, 2);
+  } finally { dom.window.close(); }
+});

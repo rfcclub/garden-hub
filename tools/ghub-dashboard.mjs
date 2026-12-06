@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { createGithubReader, GithubInputError } from './ghub-dashboard-github.mjs';
 // ghub-dashboard - read-only dashboard for Garden Hub.
 //
 // A loopback-only HTTP server plus static assets in ../dashboard/. Every
@@ -309,6 +310,41 @@ function readWorks(dbPath, config, { limit, after }) {
   }
 }
 
+// The overview describes records in the work database, not live workers.
+// Filter repository and state before the cap so out-of-scope records cannot
+// hide configured work; retain an extra row to disclose an incomplete sample.
+const OVERVIEW_LIMIT = 1000;
+function readWorkOverview(dbPath, config) {
+  const db = new DatabaseSync(dbPath, { readOnly: true });
+  try {
+    const repositories = [...config.repositoryLabels.keys()];
+    if (repositories.length === 0) return { works: [], truncated: false };
+    const placeholders = repositories.map(() => '?').join(',');
+    const rows = db.prepare(
+      'SELECT repo, issue, state, julianday(updated_at) AS updated_jd FROM works' +
+      " WHERE typeof(repo) = 'text' AND lower(repo) IN (" + placeholders + ')' +
+      " AND state IN ('queued', 'running', 'checkpointed', 'in-review', 'revising', 'blocked')" +
+      " AND typeof(issue) = 'integer' AND issue BETWEEN 1 AND 9007199254740991" +
+      ' ORDER BY julianday(updated_at) DESC, rowid DESC LIMIT ?',
+    ).all(...repositories, OVERVIEW_LIMIT + 1);
+    return {
+      works: rows.slice(0, OVERVIEW_LIMIT).map(row => {
+        const updatedMs = row.updated_jd === null ? NaN : Math.round((row.updated_jd - 2440587.5) * 86400000);
+        const updated = new Date(updatedMs);
+        return {
+          repository: config.repositoryLabels.get(row.repo.toLowerCase()),
+          issue: row.issue,
+          state: row.state,
+          updated_at: Number.isFinite(updated.getTime()) ? updated.toISOString() : null,
+        };
+      }),
+      truncated: rows.length > OVERVIEW_LIMIT,
+    };
+  } finally {
+    db.close();
+  }
+}
+
 // --- needs-the-owner queue ------------------------------------------------
 
 const QUEUE_LIMIT = 100;
@@ -484,9 +520,10 @@ function readWorksCursor(cursor) {
 }
 
 export function createDashboardServer(options = {}) {
-  const { config: rawConfig, configPath, dbPath, eventsDir } = options;
+  const { config: rawConfig, configPath, dbPath, eventsDir, githubRunner } = options;
   const config = compileConfig(configPath ? loadConfigFile(configPath) : rawConfig);
   const store = eventsDir ?? storeDir();
+  const github = createGithubReader({ repositories: config.repositories, run: githubRunner });
 
   return createServer((req, res) => {
     const host = req.headers.host;
@@ -519,6 +556,41 @@ export function createDashboardServer(options = {}) {
       return respond(res, 200, asset[1], body);
     }
 
+    if (url.pathname === '/api/github/repos') {
+      return json(res, 200, { repositories: github.repositories() });
+    }
+
+    if (url.pathname === '/api/github/milestones') {
+      const names = url.searchParams.getAll('repo');
+      if (names.length !== 1) return json(res, 400, { error: 'Invalid repository' });
+      return void github.milestones(names[0]).then(
+        result => json(res, 200, result),
+        error => json(res, error instanceof GithubInputError ? error.status : 503,
+          { error: error instanceof GithubInputError ? 'Invalid repository' : 'GitHub data unavailable' }),
+      );
+    }
+
+    if (url.pathname === '/api/github/project') {
+      const names = url.searchParams.getAll('repo');
+      if (names.length !== 1) return json(res, 400, { error: 'Invalid repository' });
+      return void github.project(names[0]).then(
+        result => json(res, 200, result),
+        error => json(res, error instanceof GithubInputError ? error.status : 503,
+          { error: error instanceof GithubInputError ? 'Invalid repository' : 'GitHub data unavailable' }),
+      );
+    }
+
+    if (url.pathname === '/api/github/review') {
+      const names = url.searchParams.getAll('repo');
+      const numbers = url.searchParams.getAll('number');
+      if (names.length !== 1 || numbers.length !== 1) return json(res, 400, { error: 'Invalid request' });
+      return void github.review(names[0], numbers[0]).then(
+        result => json(res, 200, result),
+        error => json(res, error instanceof GithubInputError ? error.status : 503,
+          { error: error instanceof GithubInputError ? 'Invalid request' : 'GitHub data unavailable' }),
+      );
+    }
+
     if (url.pathname === '/api/events') {
       const page = pageParameter(url.searchParams);
       if (page.error) return json(res, 400, { error: 'Invalid page' });
@@ -534,6 +606,17 @@ export function createDashboardServer(options = {}) {
           return json(res, 400, { error: 'Invalid page' });
         }
         return json(res, 200, { source: 'unavailable', events: [], next: null });
+      }
+    }
+
+    if (url.pathname === '/api/work-overview') {
+      const observedAt = new Date().toISOString();
+      if (!dbPath) return json(res, 200, { source: 'unavailable', observed_at: observedAt, works: [], truncated: false });
+      try {
+        const overview = readWorkOverview(dbPath, config);
+        return json(res, 200, { source: 'available', observed_at: observedAt, ...overview });
+      } catch {
+        return json(res, 200, { source: 'unavailable', observed_at: observedAt, works: [], truncated: false });
       }
     }
 

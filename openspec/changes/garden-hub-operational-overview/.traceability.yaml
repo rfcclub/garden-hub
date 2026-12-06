@@ -1,0 +1,28 @@
+scenarios:
+  - scenario: bounded-observed-work-available-configured-work
+    test: tests/garden-hub-operational-overview/specs/overview-scenarios.test.mjs
+    assertion: bounded-observed-work-available-configured-work
+  - scenario: bounded-observed-work-data-outside-scope-or-beyond-the-cap
+    test: tests/garden-hub-operational-overview/specs/overview-scenarios.test.mjs
+    assertion: bounded-observed-work-data-outside-scope-or-beyond-the-cap
+  - scenario: bounded-observed-work-no-readable-work-source
+    test: tests/garden-hub-operational-overview/specs/overview-scenarios.test.mjs
+    assertion: bounded-observed-work-no-readable-work-source
+  - scenario: bounded-observed-work-work-response-across-navigation
+    test: tests/garden-hub-operational-overview/specs/overview-scenarios.test.mjs
+    assertion: bounded-observed-work-work-response-across-navigation
+  - scenario: milestone-progress-available-milestones
+    test: tests/garden-hub-operational-overview/specs/overview-scenarios.test.mjs
+    assertion: milestone-progress-available-milestones
+  - scenario: milestone-progress-unavailable-or-incomplete-milestones
+    test: tests/garden-hub-operational-overview/specs/overview-scenarios.test.mjs
+    assertion: milestone-progress-unavailable-or-incomplete-milestones
+  - scenario: milestone-progress-milestone-response-across-navigation
+    test: tests/garden-hub-operational-overview/specs/overview-scenarios.test.mjs
+    assertion: milestone-progress-milestone-response-across-navigation
+  - scenario: existing-read-only-boundaries-external-content
+    test: tests/garden-hub-operational-overview/specs/overview-scenarios.test.mjs
+    assertion: existing-read-only-boundaries-external-content
+  - scenario: existing-read-only-boundaries-existing-dashboard
+    test: tests/garden-hub-operational-overview/specs/overview-scenarios.test.mjs
+    assertion: existing-read-only-boundaries-existing-dashboard

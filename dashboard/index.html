@@ -1,65 +1,121 @@
 <!doctype html>
 <html lang="en">
-  <head>
-    <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <meta name="referrer" content="no-referrer" />
-    <title>Garden Hub - read-only dashboard</title>
-    <link rel="stylesheet" href="/styles.css" />
-    <script src="/app.js" defer></script>
-  </head>
-  <body>
-    <header>
-      <h1>Garden Hub</h1>
-      <p class="subtitle">Read-only view of recent events and blocked work.</p>
-    </header>
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="referrer" content="no-referrer" />
+  <title>Garden Hub - read-only dashboard</title>
+  <link rel="stylesheet" href="/styles.css" />
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <div class="app">
+    <aside class="rail" aria-label="Main navigation">
+      <button class="brand" type="button" data-go="floor" aria-label="Garden Hub floor">
+        <svg viewBox="0 0 36 36" aria-hidden="true"><path d="M18 2.8 31 10.3v15L18 32.8 5 25.3v-15L18 2.8Z"/><path d="m18 9.2 7.4 4.3v8.6L18 26.4l-7.4-4.3v-8.6L18 9.2Z"/></svg>
+      </button>
+      <nav class="rail-nav">
+        <button class="rail-link" type="button" data-go="floor"><span class="nav-icon" aria-hidden="true">⌂</span><span>Floor</span></button>
+        <button class="rail-link" type="button" data-go="project"><span class="nav-icon" aria-hidden="true">◇</span><span>Project</span></button>
+        <button class="rail-link" type="button" data-go="crew"><span class="nav-icon" aria-hidden="true">◉</span><span>Crew</span></button>
+        <button class="rail-link" type="button" data-go="meeting"><span class="nav-icon" aria-hidden="true">▤</span><span>Meeting</span></button>
+        <button class="rail-link" type="button" data-go="shift"><span class="nav-icon" aria-hidden="true">◷</span><span>Shift</span></button>
+        <button class="rail-link" type="button" data-go="status"><span class="nav-icon" aria-hidden="true">⌁</span><span>Status</span></button>
+      </nav>
+      <p class="rail-foot">READ<br />ONLY</p>
+    </aside>
 
-    <main>
-      <section id="queue" aria-labelledby="queue-heading">
-        <h2 id="queue-heading">Needs the owner</h2>
-        <p class="meta" id="queue-status" role="status">Loading the queue.</p>
-        <ul class="queue" id="queue-list"></ul>
-        <p class="meta" id="queue-categories"></p>
-      </section>
+    <main class="shell">
+      <header class="topbar">
+        <button class="mobile-brand" type="button" data-go="floor" aria-label="Garden Hub floor">⬡</button>
+        <div class="wordmark"><strong>Garden</strong><span>hub</span><em>Read-only</em></div>
+        <div class="top-status"><span class="status-dot" aria-hidden="true"></span> Local dashboard</div>
+      </header>
 
-      <section aria-labelledby="events-heading">
-        <h2 id="events-heading">Events</h2>
-        <p class="meta" id="events-status" role="status">Loading events.</p>
-        <table>
-          <thead>
-            <tr>
-              <th scope="col">Time</th>
-              <th scope="col">Type</th>
-              <th scope="col">Agent</th>
-              <th scope="col">Project</th>
-            </tr>
-          </thead>
-          <tbody id="events-body"></tbody>
-        </table>
-        <p class="more"><button type="button" id="events-more" hidden>More events</button></p>
-      </section>
+      <div class="surface-stack">
+        <section class="surface" data-view="floor" aria-labelledby="floorTitle">
+          <header class="page-heading"><div><p class="overline">WORK OVERVIEW · READ-ONLY</p><h1 id="floorTitle">Floor</h1><p class="subhead">Work, reviews and milestones in the configured scope.</p></div><button class="secondary-button" type="button" data-go="project">Explore projects <span aria-hidden="true">↗</span></button></header>
+          <section class="panel overview" aria-labelledby="overview-heading">
+            <div class="panel-heading"><div><p class="overline">RECORDED WORK</p><h2 id="overview-heading">Working lane</h2></div><span class="quiet-badge">Read-only</span></div>
+            <p id="overview-work-status" class="meta" role="status">Loading recorded work.</p>
+            <div class="overview-grid">
+              <section><h3>Working lane</h3><div id="overview-lane"></div></section>
+              <section><h3>Active projects</h3><div id="overview-projects"></div></section>
+              <section><h3>Reviewing issues</h3><div id="overview-reviews"></div></section>
+            </div>
+          </section>
+          <section class="panel overview-milestone-panel" aria-labelledby="overview-milestone-heading">
+            <div class="panel-heading overview-milestone-heading"><div><p class="overline">GITHUB · READ-ONLY</p><h2 id="overview-milestone-heading">Milestone progress</h2></div><div class="overview-controls"><label for="overview-repository">Repository</label><select id="overview-repository" disabled><option>Loading repositories…</option></select><button class="secondary-button" id="overview-milestone-refresh" type="button">Refresh</button></div></div>
+            <p id="overview-milestone-status" class="meta" role="status">Loading milestones.</p>
+            <div id="overview-milestones" class="milestone-list"></div>
+            <p class="panel-footnote">Milestone counts come from GitHub. Refreshes every 10 minutes while this view is visible.</p>
+          </section>
+          <section class="panel queue-panel" aria-labelledby="queue-heading">
+            <div class="panel-heading"><div><p class="overline">TRIAGE</p><h2 id="queue-heading">Needs the owner</h2></div></div>
+            <p class="meta" id="queue-status" role="status">Loading the queue.</p>
+            <ul class="queue" id="queue-list"></ul>
+            <p class="meta" id="queue-categories"></p>
+          </section>
+          <div class="floor-grid">
+            <section class="panel feed-panel" aria-labelledby="events-heading">
+              <div class="panel-heading"><div><p class="overline">EVENT STREAM</p><h2 id="events-heading">Recent activity</h2></div><span class="section-note">Newest first</span></div>
+              <p class="meta" id="events-status" role="status">Loading events.</p>
+              <div class="table-wrap"><table><thead><tr><th scope="col">Time</th><th scope="col">Type</th><th scope="col">Agent</th><th scope="col">Project</th></tr></thead><tbody id="events-body"></tbody></table></div>
+              <p class="more"><button type="button" id="events-more" hidden>More events <span aria-hidden="true">↓</span></button></p>
+            </section>
+            <aside class="panel attention-panel" aria-labelledby="works-heading">
+              <div class="panel-heading"><div><p class="overline">NEEDS ATTENTION</p><h2 id="works-heading">Blocked work</h2></div><span class="quiet-badge">Observed</span></div>
+              <p class="meta" id="works-status" role="status">Loading work.</p>
+              <div class="table-wrap"><table><thead><tr><th scope="col">Repository</th><th scope="col">Issue</th><th scope="col">Reason</th><th scope="col">Pull request</th><th scope="col">Updated</th></tr></thead><tbody id="works-body"></tbody></table></div>
+              <p class="more"><button type="button" id="works-more" hidden>More work <span aria-hidden="true">↓</span></button></p>
+              <p class="panel-footnote">Labels are limited to the configured safe scope.</p>
+            </aside>
+          </div>
+        </section>
 
-      <section aria-labelledby="works-heading">
-        <h2 id="works-heading">Blocked work</h2>
-        <p class="meta" id="works-status" role="status">Loading work.</p>
-        <table>
-          <thead>
-            <tr>
-              <th scope="col">Repository</th>
-              <th scope="col">Issue</th>
-              <th scope="col">Reason</th>
-              <th scope="col">Pull request</th>
-              <th scope="col">Updated</th>
-            </tr>
-          </thead>
-          <tbody id="works-body"></tbody>
-        </table>
-        <p class="more"><button type="button" id="works-more" hidden>More work</button></p>
-      </section>
+        <section class="surface" data-view="project" aria-labelledby="projectTitle" hidden>
+          <div class="breadcrumbs"><button type="button" data-go="floor">Floor</button><span>/</span><span>Project</span></div>
+          <header class="page-heading github-heading"><div><p class="overline">GITHUB · READ-ONLY</p><h1 id="projectTitle">Project work</h1><p class="subhead">Open issues and pull requests in the configured scope.</p></div><div class="workspace-bar"><label for="githubRepo">Repository</label><select id="githubRepo" aria-label="Repository" disabled><option value="">Loading repositories…</option></select><button class="secondary-button" id="githubProjectRefresh" type="button">Refresh</button></div></header>
+          <p id="githubProjectStatus" class="github-status" role="status" aria-live="polite">Select a repository.</p>
+          <div id="githubProjectItems" class="github-columns"></div>
+          <p class="panel-footnote">Automatically refreshes every 10 minutes while visible. Manual refresh is available once per minute. Data is read-only.</p>
+        </section>
+
+        <section class="surface" data-view="review" aria-labelledby="reviewTitle" hidden>
+          <div class="breadcrumbs"><button type="button" data-go="project">Project</button><span>/</span><span>Review</span></div>
+          <header class="page-heading"><div><p class="overline">GITHUB · READ-ONLY</p><h1 id="reviewTitle">Pull request context</h1><p class="subhead">Inspect the selected head, review context, and available diff.</p></div><button class="secondary-button" id="githubReviewRefresh" type="button">Refresh</button></header>
+          <p id="githubReviewStatus" class="github-status" role="status" aria-live="polite">Select a pull request in Project.</p>
+          <p id="githubReviewNotice" class="review-notice">Displaying context is not a review or approval.</p>
+          <div id="githubReviewContent"></div>
+          <p class="panel-footnote">Automatically refreshes every 10 minutes while visible. Manual refresh is available once per minute.</p>
+        </section>
+
+        <section class="surface" data-view="crew" aria-labelledby="crewTitle" hidden>
+          <header class="page-heading"><div><p class="overline">RECENTLY OBSERVED</p><h1 id="crewTitle">Crew</h1><p class="subhead">Agents seen in loaded events; this does not establish current presence.</p></div></header>
+          <div class="crew-layout"><section class="panel roster"><div class="panel-heading"><div><p class="overline">AGENTS SEEN</p><h2>Recent activity</h2></div></div><div id="rosterList"><p class="meta">Loading observed activity.</p></div></section><section class="panel focus"><p class="overline">FOCUS</p><h2>Event context</h2><p class="subhead">Select up to two observed agents to compare their latest event.</p><div id="focusDetails" class="focus-grid"><p class="meta">No agents selected.</p></div></section></div>
+        </section>
+
+        <section class="surface" data-view="meeting" aria-labelledby="meetingTitle" hidden>
+          <p class="snapshot-disclosure">Prototype snapshot · illustrative example, no live actions</p>
+          <header class="page-heading"><div><p class="overline">EXAMPLE WORKSPACE</p><h1 id="meetingTitle">Meeting</h1><p class="subhead">A place to bring plans and concerns together.</p></div></header>
+          <div class="meeting-layout"><section class="panel broadcast"><p class="overline">EXAMPLE BRIEF</p><blockquote>“Make reviews easier to follow, with smaller steps and a clear handoff.”</blockquote><p>Plans below illustrate a possible discussion. No selection or adoption action is connected.</p></section><div class="plan-grid"><article class="panel plan-card"><p class="overline">PLAN A · EXAMPLE</p><h2>Smaller batches</h2><p>Group related work into reviews that are easier to inspect.</p></article><article class="panel plan-card"><p class="overline">PLAN B · EXAMPLE</p><h2>Clearer handoffs</h2><p>Attach a short summary and current state to each handoff.</p></article></div></div>
+        </section>
+
+        <section class="surface" data-view="shift" aria-labelledby="shiftTitle" hidden>
+          <p class="snapshot-disclosure">Prototype snapshot · illustrative example, no live actions</p>
+          <header class="page-heading"><div><p class="overline">EXAMPLE SCHEDULE</p><h1 id="shiftTitle">Shift</h1><p class="subhead">A sketch of how a shift overview could look.</p></div></header>
+          <div class="shift-layout"><section class="panel"><div class="panel-heading"><div><p class="overline">EXAMPLE TIMELINE</p><h2>Coverage</h2></div><span class="section-note">Illustrative only</span></div><div class="timeline-hours"><span>Start</span><span>Middle</span><span>End</span></div><div class="timeline-row"><b>Agent A</b><span class="timeline-track"><i class="timeline-a"></i></span></div><div class="timeline-row"><b>Agent B</b><span class="timeline-track"><i class="timeline-b"></i></span></div></section><aside class="panel"><p class="overline">HANDOFF</p><h2>What is next</h2><p class="subhead">A handoff summary would appear here when live shift data is available.</p></aside></div>
+        </section>
+
+        <section class="surface" data-view="status" aria-labelledby="statusTitle" hidden>
+          <header class="page-heading"><div><p class="overline">RECENTLY OBSERVED</p><h1 id="statusTitle">Status</h1><p class="subhead">Counts reflect loaded pages, not a complete live inventory.</p></div></header>
+          <div class="status-strip"><article class="panel"><span>EVENTS</span><strong id="statusEventsCount">—</strong><small>loaded</small></article><article class="panel"><span>AGENTS SEEN</span><strong id="statusAgentsCount">—</strong><small>in loaded events</small></article><article class="panel"><span>BLOCKED WORK</span><strong id="statusWorksCount">—</strong><small>loaded</small></article></div>
+          <section class="panel status-note"><p class="overline">ABOUT THIS VIEW</p><h2>Evidence, not presence</h2><p>A recent event is an observation, not proof that an agent or service is running now.</p><button type="button" class="text-button" data-go="floor">View recent activity →</button></section>
+        </section>
+      </div>
+      <footer class="footer">Garden Hub · Read-only · Labels come from the local configuration.</footer>
+      <nav class="mobile-nav" aria-label="Mobile navigation"><button type="button" data-go="floor"><span>⌂</span>Floor</button><button type="button" data-go="project"><span>◇</span>Project</button><button type="button" data-go="crew"><span>◉</span>Crew</button><button type="button" data-go="meeting"><span>▤</span>Meeting</button><button type="button" data-go="shift"><span>◷</span>Shift</button><button type="button" data-go="status"><span>⌁</span>Status</button></nav>
     </main>
-
-    <footer>
-      <p>Garden Hub dashboard. Labels come from the local configuration file.</p>
-    </footer>
-  </body>
+  </div>
+</body>
 </html>
