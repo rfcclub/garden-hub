@@ -469,6 +469,50 @@ test('DASH-011: the works cursor never duplicates a row that arrives at the top'
   });
 });
 
+test('DASH-017: updates crossing a works cursor can skip or repeat rows', async (t) => {
+  const scenarios = [
+    {
+      name: 'an unseen row moved ahead of the cursor is skipped',
+      issue: 1,
+      updatedAt: '2026-10-13T13:00:00.000Z',
+      expected: [],
+    },
+    {
+      name: 'a shown row moved behind the cursor is repeated',
+      issue: 2,
+      updatedAt: '2026-10-13T09:00:00.000Z',
+      expected: [1, 2],
+    },
+  ];
+
+  for (const scenario of scenarios) {
+    await t.test(scenario.name, async () => {
+      const dbPath = worksDb([
+        workRow({ issue: 1, updated_at: '2026-10-13T10:00:00.000Z' }),
+        workRow({ issue: 2, updated_at: '2026-10-13T11:00:00.000Z' }),
+        workRow({ issue: 3, updated_at: '2026-10-13T12:00:00.000Z' }),
+      ]);
+      await withServer({ dbPath }, async ({ socketPath }) => {
+        const firstResponse = await get(socketPath, '/api/works?limit=2');
+        assert.equal(firstResponse.status, 200);
+        const first = JSON.parse(firstResponse.body);
+        assert.equal(first.source, 'available');
+        assert.deepEqual(first.works.map((work) => work.issue), [3, 2]);
+        assert.equal(typeof first.next, 'string');
+
+        changeWorksDb(dbPath, 'UPDATE works SET updated_at = ? WHERE issue = ?', scenario.updatedAt, scenario.issue);
+
+        const nextResponse = await get(socketPath, `/api/works?limit=2&cursor=${first.next}`);
+        assert.equal(nextResponse.status, 200);
+        const next = JSON.parse(nextResponse.body);
+        assert.equal(next.source, 'available');
+        assert.deepEqual(next.works.map((work) => work.issue), scenario.expected);
+        assert.equal(next.next, null);
+      });
+    });
+  }
+});
+
 test('DASH-016: a row whose issue is not a positive integer never ends the paging', async () => {
   const stamp = '2026-10-13T12:00:00.000Z';
   const path = worksDb([
