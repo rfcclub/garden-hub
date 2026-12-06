@@ -1,0 +1,19 @@
+scenarios:
+  - scenario: sqlite-instant-in-works-output-offsetless-timestamp-on-non-utc-host
+    test: tests/dashboard-utc-offsetless-18/http-scenarios.test.mjs
+    assertion: sqlite-instant-in-works-output-offsetless-timestamp-on-non-utc-host
+  - scenario: sqlite-instant-in-works-output-explicit-offsets-and-fractions
+    test: tests/dashboard-utc-offsetless-18/http-scenarios.test.mjs
+    assertion: sqlite-instant-in-works-output-explicit-offsets-and-fractions
+  - scenario: sqlite-instant-in-works-output-unparseable-sqlite-timestamps
+    test: tests/dashboard-utc-offsetless-18/http-scenarios.test.mjs
+    assertion: sqlite-instant-in-works-output-unparseable-sqlite-timestamps
+  - scenario: sqlite-instant-in-works-output-sqlite-supported-non-iso-strings
+    test: tests/dashboard-utc-offsetless-18/http-scenarios.test.mjs
+    assertion: sqlite-instant-in-works-output-sqlite-supported-non-iso-strings
+  - scenario: sqlite-instant-in-works-output-non-text-sqlite-parseable-timestamp
+    test: tests/dashboard-utc-offsetless-18/http-scenarios.test.mjs
+    assertion: sqlite-instant-in-works-output-non-text-sqlite-parseable-timestamp
+  - scenario: sqlite-instant-in-works-output-one-row-pagination
+    test: tests/dashboard-utc-offsetless-18/http-scenarios.test.mjs
+    assertion: sqlite-instant-in-works-output-one-row-pagination

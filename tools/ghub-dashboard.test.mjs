@@ -413,6 +413,142 @@ test('DASH-013: mixed timestamp offsets are ordered by instant, not by text', as
   });
 });
 
+test('DASH-021: offsetless works timestamps display the instant used for ordering', async () => {
+  const previousTZ = process.env.TZ;
+  process.env.TZ = 'America/Toronto';
+  try {
+    const dbPath = worksDb([
+      workRow({ issue: 1, updated_at: '2026-10-13T13:00:00' }),
+      workRow({ issue: 2, updated_at: '2026-10-13T14:00:00.000Z' }),
+    ]);
+    await withServer({ dbPath }, async ({ socketPath }) => {
+      const response = await get(socketPath, '/api/works');
+      assert.equal(response.status, 200);
+      const page = JSON.parse(response.body);
+      assert.equal(page.source, 'available');
+      assert.deepEqual(page.works.map(({ issue, updated_at }) => ({ issue, updated_at })), [
+        { issue: 2, updated_at: '2026-10-13T14:00:00.000Z' },
+        { issue: 1, updated_at: '2026-10-13T13:00:00.000Z' },
+      ]);
+      const walked = (await worksPages(socketPath, 1)).flatMap((each) => each.works);
+      assert.deepEqual(walked.map(({ issue, updated_at }) => ({ issue, updated_at })), [
+        { issue: 2, updated_at: '2026-10-13T14:00:00.000Z' },
+        { issue: 1, updated_at: '2026-10-13T13:00:00.000Z' },
+      ]);
+    });
+  } finally {
+    if (previousTZ === undefined) delete process.env.TZ;
+    else process.env.TZ = previousTZ;
+  }
+});
+
+test('DASH-022: works timestamps reflect the SQLite instant at precision and year boundaries', async () => {
+  // Ask this runtime's SQLite to format its sort instant. SQLite versions can
+  // differ at sub-millisecond boundaries, so do not assume a rounding rule.
+  const oracle = new DatabaseSync(':memory:');
+  let expectedByIssue;
+  try {
+    const asUtc = oracle.prepare("SELECT strftime('%Y-%m-%dT%H:%M:%fZ', julianday(?)) AS value");
+    expectedByIssue = Object.fromEntries([
+      [5, '2026-10-13T13:00:59.9996Z'],
+      [1, '2026-10-13T13:00:00.1235+02:00'],
+      [2, '1970-01-01T00:00:00.0005Z'],
+      [3, '1969-12-31T23:59:59.9995Z'],
+    ].map(([issue, value]) => {
+      const result = asUtc.get(value).value;
+      assert.equal(typeof result, 'string', `SQLite cannot format ${value}`);
+      return [issue, result];
+    }));
+  } finally {
+    oracle.close();
+  }
+  const dbPath = worksDb([
+    workRow({ issue: 5, updated_at: '2026-10-13T13:00:59.9996Z' }),
+    workRow({ issue: 1, updated_at: '2026-10-13T13:00:00.1235+02:00' }),
+    workRow({ issue: 2, updated_at: '1970-01-01T00:00:00.0005Z' }),
+    workRow({ issue: 3, updated_at: '1969-12-31T23:59:59.9995Z' }),
+    workRow({ issue: 4, updated_at: '0000-01-01T00:00:00+14:00' }),
+  ]);
+  await withServer({ dbPath }, async ({ socketPath }) => {
+    const page = JSON.parse((await get(socketPath, '/api/works')).body);
+    assert.equal(page.source, 'available');
+    assert.deepEqual(page.works.map(({ issue, updated_at }) => ({ issue, updated_at })), [
+      { issue: 5, updated_at: expectedByIssue[5] },
+      { issue: 1, updated_at: expectedByIssue[1] },
+      { issue: 2, updated_at: expectedByIssue[2] },
+      { issue: 3, updated_at: expectedByIssue[3] },
+      { issue: 4, updated_at: '-000001-12-31T10:00:00.000Z' },
+    ]);
+  });
+});
+
+test('DASH-023: SQLite-unparseable works timestamps retain their previous fallback', async () => {
+  const dbPath = worksDb([
+    workRow({ issue: 1, updated_at: '2026-10-13T12:00:00.000Z' }),
+    workRow({ issue: 2, updated_at: 'October 13, 2026 13:00 UTC' }),
+    workRow({ issue: 3, updated_at: 'not-a-date' }),
+    workRow({ issue: 4, updated_at: null }),
+  ]);
+  await withServer({ dbPath }, async ({ socketPath }) => {
+    const walked = (await worksPages(socketPath, 1)).flatMap((each) => each.works);
+    assert.deepEqual(walked.map(({ issue, updated_at }) => ({ issue, updated_at })), [
+      { issue: 1, updated_at: '2026-10-13T12:00:00.000Z' },
+      { issue: 4, updated_at: null },
+      { issue: 3, updated_at: null },
+      { issue: 2, updated_at: '2026-10-13T13:00:00.000Z' },
+    ]);
+  });
+});
+
+test('DASH-024: SQLite-recognized time-only and Julian day strings show their sort instants', async () => {
+  const dbPath = worksDb([
+    workRow({ issue: 1, updated_at: '13:00' }),
+    workRow({ issue: 2, updated_at: '2451545' }),
+  ]);
+  await withServer({ dbPath }, async ({ socketPath }) => {
+    const page = JSON.parse((await get(socketPath, '/api/works')).body);
+    assert.equal(page.source, 'available');
+    assert.deepEqual(page.works.map(({ issue, updated_at }) => ({ issue, updated_at })), [
+      { issue: 1, updated_at: '2000-01-01T13:00:00.000Z' },
+      { issue: 2, updated_at: '2000-01-01T12:00:00.000Z' },
+    ]);
+  });
+});
+
+test('DASH-025: SQLite-parseable BLOB keeps null output and SQLite sort order', async () => {
+  const dbPath = worksDb([
+    workRow({ issue: 1, updated_at: '2026-10-13T14:00:00.000Z' }),
+    workRow({ issue: 2, updated_at: Buffer.from('2026-10-13T13:00:00') }),
+    workRow({ issue: 3, updated_at: '2026-10-13T12:00:00.000Z' }),
+  ]);
+  const oracle = new DatabaseSync(dbPath);
+  try {
+    const row = oracle.prepare(
+      "SELECT typeof(updated_at) AS storage, julianday(updated_at) AS actual, " +
+        "julianday('2026-10-13T13:00:00') AS expected FROM works WHERE issue = 2",
+    ).get();
+    assert.equal(row.storage, 'blob');
+    assert.equal(typeof row.actual, 'number');
+    assert.equal(row.actual, row.expected);
+  } finally {
+    oracle.close();
+  }
+  const expected = [
+    { issue: 1, updated_at: '2026-10-13T14:00:00.000Z' },
+    { issue: 2, updated_at: null },
+    { issue: 3, updated_at: '2026-10-13T12:00:00.000Z' },
+  ];
+  await withServer({ dbPath }, async ({ socketPath }) => {
+    const response = await get(socketPath, '/api/works');
+    assert.equal(response.status, 200);
+    const page = JSON.parse(response.body);
+    assert.equal(page.source, 'available');
+    assert.deepEqual(page.works.map(({ issue, updated_at }) => ({ issue, updated_at })), expected);
+    const walked = (await worksPages(socketPath, 1)).flatMap((each) => each.works);
+    assert.deepEqual(walked.map(({ issue, updated_at }) => ({ issue, updated_at })), expected);
+  });
+});
+
 test('DASH-014: a row without an updated_at timestamp is still reachable after page one', async () => {
   const dbPath = worksDb([
     workRow({ issue: 1, updated_at: '2026-10-13T12:00:00.000Z' }),
