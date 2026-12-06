@@ -231,9 +231,9 @@ function safePrUrl(value, config) {
 // instant is the numeric julianday of updated_at, so mixed offsets compare as
 // times rather than as text, rows without a timestamp (or with an unparseable
 // one) sort last, and rowid makes the key unique because an issue number
-// repeats across repositories. Rows that appear at, or leave, the top of the
-// queue between two pages neither shift the cursor nor produce duplicates. One
-// extra row is read to learn whether a next page exists.
+// repeats across repositories. The cursor is an ordering position, not a
+// snapshot: rows inserted or moved ahead can be missed, and already returned
+// rows moved behind can repeat. One extra row reveals whether a next page exists.
 const WORKS_COLUMNS =
   'SELECT rowid AS work_rowid, repo, state, blocked_reason, pr_url, updated_at,' +
   ' julianday(updated_at) AS updated_jd,' +
