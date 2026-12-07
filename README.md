@@ -236,17 +236,24 @@ job. The rename is atomic per file, but a crash between the rename and the
 bootstrap leaves the new plist loaded by nobody; the next `install` repairs
 that.
 
-`install` and `uninstall` take an advisory lock, a `.ghub-service.lock`
-directory beside the plist holding the holder's pid, for the interval in which
-they read the destination and replace or remove it. A second run fails closed
-naming the holder instead of interleaving with the first; a lock whose process
-is gone is taken over. The lock excludes another run of this script only, not
-an editor or an unrelated tool, so the destination is still checked immediately
-before the rename. A writer can still change the path after that check.
+`install` and `uninstall` hold an advisory kernel lock on the agent directory
+while they read and replace or remove the plist. Another cooperating run fails
+closed; the kernel releases the lock when the descriptor and all copies inherited
+by child processes have closed, including after a process is killed. The lock
+does not exclude an editor, another tool, an older script using a different lock,
+or a process replacing the agent directory itself. The destination is still
+checked immediately before the rename, and another writer can change the path
+after that check.
+
+On a fresh home, `uninstall` creates and retains `~/Library/LaunchAgents` so it
+can use the same lock as a concurrent install. If the configured home itself
+does not exist, its missing parent directories are created too. The platform
+probe uses `uname` from `PATH`; on Linux the lock path also requires util-linux
+`/usr/bin/flock`. Linux behavior has not been verified here.
 
 `uninstall` unloads a loaded job before removing its plist. It also removes a
 leftover plist when `launchctl` exits 113 and its message says that this exact
-job cannot be found in this user's gui domain. The wording is read for what it
+job cannot be found in this user's gui domain in the same statement. The wording is read for what it
 asserts rather than compared to one recorded string, so a change of prefix or
 spacing does not require a patch; a message naming another job or another user,
 any other exit status, or no `launchctl` at all leaves any existing plist in

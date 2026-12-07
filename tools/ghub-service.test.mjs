@@ -2,7 +2,7 @@
 // No test installs, unloads, or otherwise contacts a real launchd service.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { chmodSync, cpSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
@@ -66,7 +66,7 @@ function makeUninstallFixture({ bootoutStatus = 0, loaded = true, missingLaunchc
     GHUB_TEST_UID: String(process.getuid()),
   };
   return {
-    root, agent, marker, log,
+    root, agent, marker, log, env,
     uninstall: () => spawnSync('/bin/bash', [SCRIPT, 'uninstall'], { env, encoding: 'utf8' }),
     status: () => spawnSync('/bin/bash', [SCRIPT, 'status'], { env, encoding: 'utf8' }),
     print: () => spawnSync(join(bin, 'launchctl'), ['print', `gui/test/${LABEL}`], { env, encoding: 'utf8' }),
@@ -487,6 +487,7 @@ function makeInstallFixture({ race = false, raceLink = 'symbolic', bootstrapStat
   return {
     root, agent, log, marker, victim, aside, temp, env,
     install: (...args) => spawnSync('/bin/bash', [join(repoTools, 'service', 'ghub-service.sh'), 'install', ...args], { env, encoding: 'utf8' }),
+    print: () => spawnSync('/bin/bash', [join(repoTools, 'service', 'ghub-service.sh'), 'print'], { env, encoding: 'utf8' }),
     cleanup: () => rmSync(root, { recursive: true, force: true }),
   };
 }
@@ -951,13 +952,14 @@ test('SVC-ATOMIC-3: replacing a plist swaps the whole file in one step', () => {
     writeFileSync(f.agent, 'operator plist\n');
     chmodSync(f.agent, 0o600);
     const before = statSync(f.agent);
+    const expected = f.print();
+    assert.equal(expected.status, 0, expected.stderr);
     const result = f.install('--force');
     assert.equal(result.status, 0, result.stderr);
     const after = statSync(f.agent);
     assert.notEqual(after.ino, before.ino, 'the destination must be replaced by rename, not rewritten in place');
     assert.equal(after.nlink, 1);
-    assert.equal(after.size, Buffer.byteLength(readFileSync(f.agent)));
-    assert.match(readFileSync(f.agent, 'utf8'), /^<\?xml/);
+    assert.deepEqual(readFileSync(f.agent), Buffer.from(expected.stdout), 'the replacement must contain the complete rendered plist');
     assert.equal(after.mode & 0o777, 0o644);
     assert.deepEqual(readdirSync(dirname(f.agent)).filter((n) => n !== `${LABEL}.plist`), [], 'no temporary or backup file may outlive a successful install');
     assert.equal(readdirSync(f.temp).length, 0);
@@ -990,32 +992,61 @@ test('SVC-ATOMIC-4: a failed previous-copy write aborts before replacing anythin
   } finally { f.cleanup(); }
 });
 
-test('SVC-LOCK-1: a held lock makes install fail closed without touching the plist', () => {
+// Hold the same directory lock from a separate process. Closing its stdin or
+// killing it releases the descriptor, just as an interrupted invocation does.
+async function holdAgentLock(agent, root) {
+  const ready = join(root, 'holder-ready');
+  const script = [
+    'exec 9<"$1"',
+    'if command -v lockf >/dev/null 2>&1; then lockf -s -t 0 9',
+    'elif command -v flock >/dev/null 2>&1; then flock -n 9',
+    'else exit 88; fi',
+    'lock_result=$?',
+    '[ "$lock_result" -eq 0 ] || exit "$lock_result"',
+    ': > "$2"',
+    'read -r ignored',
+  ].join('\n');
+  const holder = spawn('/bin/bash', ['-c', script, 'lock-holder', dirname(agent), ready], { stdio: ['pipe', 'ignore', 'pipe'] });
+  let stderr = '';
+  holder.stderr.on('data', (part) => { stderr += part; });
+  const deadline = Date.now() + 5000;
+  while (!existsSync(ready)) {
+    if (holder.exitCode !== null || holder.signalCode !== null || Date.now() >= deadline) {
+      if (holder.exitCode === null && holder.signalCode === null) holder.kill('SIGKILL');
+      throw new Error(`lock holder did not start: ${stderr}`);
+    }
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  return async () => {
+    if (holder.exitCode !== null || holder.signalCode !== null) return;
+    holder.kill('SIGKILL');
+    await new Promise((resolve) => holder.once('exit', resolve));
+  };
+}
+
+test('SVC-LOCK-1: a held lock makes install fail closed without touching the plist', async () => {
   const f = makeInstallFixture();
+  let release;
   try {
-    const lock = join(dirname(f.agent), LOCK_NAME);
-    mkdirSync(lock);
-    writeFileSync(join(lock, 'pid'), `${process.pid}\n`);
+    release = await holdAgentLock(f.agent, f.root);
     const result = f.install();
     assert.notEqual(result.status, 0, 'a second invocation must not proceed');
     assert.match(result.stderr, /another|in progress/i);
     assert.equal(existsSync(f.agent), false, 'no plist may be written');
     assert.equal(existsSync(f.log), false, 'launchctl must not be called');
-    assert.ok(existsSync(lock), 'a held lock belongs to its holder, not to this run');
-  } finally { f.cleanup(); }
+  } finally { if (release) await release(); f.cleanup(); }
 });
 
-test('SVC-LOCK-2: a lock left by a dead process is taken over', () => {
+test('SVC-LOCK-2: the kernel releases a lock when its holder dies', async () => {
   const f = makeInstallFixture();
+  let release;
   try {
-    const lock = join(dirname(f.agent), LOCK_NAME);
-    mkdirSync(lock);
-    writeFileSync(join(lock, 'pid'), '2147483646\n');
+    release = await holdAgentLock(f.agent, f.root);
+    await release();
     const result = f.install();
     assert.equal(result.status, 0, result.stderr);
     assert.ok(existsSync(f.agent));
-    assert.equal(existsSync(lock), false, 'the taken-over lock must be released');
-  } finally { f.cleanup(); }
+  } finally { if (release) await release(); f.cleanup(); }
 });
 
 test('SVC-LOCK-3: the lock is released after a successful and after a refused install', () => {
@@ -1023,24 +1054,24 @@ test('SVC-LOCK-3: the lock is released after a successful and after a refused in
   try {
     let result = f.install();
     assert.equal(result.status, 0, result.stderr);
-    assert.equal(existsSync(join(dirname(f.agent), LOCK_NAME)), false, 'a successful install must release the lock');
-    result = f.install('--bogus-option');
+    writeFileSync(f.agent, 'different plist\n');
+    result = f.install();
     assert.notEqual(result.status, 0);
-    assert.equal(existsSync(join(dirname(f.agent), LOCK_NAME)), false, 'a refused install must release the lock');
+    result = f.install('--force');
+    assert.equal(result.status, 0, 'the refused run must release the lock: ' + result.stderr);
   } finally { f.cleanup(); }
 });
 
-test('SVC-LOCK-4: uninstall honours a held lock', () => {
+test('SVC-LOCK-4: uninstall honours a held lock', async () => {
   const f = makeUninstallFixture();
+  let release;
   try {
-    const lock = join(dirname(f.agent), LOCK_NAME);
-    mkdirSync(lock);
-    writeFileSync(join(lock, 'pid'), `${process.pid}\n`);
+    release = await holdAgentLock(f.agent, f.root);
     const result = f.uninstall();
     assert.notEqual(result.status, 0);
     assert.match(result.stderr, /another|in progress/i);
     assert.equal(readFileSync(f.agent, 'utf8'), 'operator plist\n', 'the plist must survive');
-  } finally { f.cleanup(); }
+  } finally { if (release) await release(); f.cleanup(); }
 });
 
 // ---------------------------------------------------------------------------
@@ -1062,6 +1093,23 @@ test('SVC-ABSENT-1: an absence message with different wording is still evidence'
       const removed = f.uninstall();
       assert.equal(removed.status, 0, removed.stderr);
       assert.equal(existsSync(f.agent), false);
+    } finally { f.cleanup(); }
+  }
+});
+
+test('SVC-ABSENT-6: gui domain spacing is optional but the user id must be exact', () => {
+  const uid = process.getuid();
+  for (const [reportedUid, expectedAbsent] of [[String(uid), true], [`${uid}9`, false]]) {
+    const f = makeUninstallFixture({
+      printStatus: 113,
+      printError: `Could not find service "${LABEL}" in domain for user gui:${reportedUid}`,
+    });
+    try {
+      const status = f.status();
+      assert.ok(status.stdout.includes(`job: ${expectedAbsent ? 'not loaded' : 'unknown'} (${LABEL})`), status.stdout);
+      const result = f.uninstall();
+      assert.equal(result.status === 0, expectedAbsent, result.stderr);
+      assert.equal(existsSync(f.agent), !expectedAbsent);
     } finally { f.cleanup(); }
   }
 });
@@ -1099,6 +1147,273 @@ test('SVC-LOCK-5: a first install on a machine without the agent directory still
     const result = f.install();
     assert.equal(result.status, 0, result.stderr);
     assert.ok(existsSync(f.agent), 'the plist must be installed');
-    assert.equal(existsSync(join(dirname(f.agent), LOCK_NAME)), false, 'the lock must not survive the run');
+    const repeated = f.install();
+    assert.equal(repeated.status, 0, 'a subsequent install must acquire the released lock: ' + repeated.stderr);
+  } finally { f.cleanup(); }
+});
+
+test('SVC-LOCK-6: uninstall on a fresh home does not fail for a missing agent directory', () => {
+  const f = makeUninstallFixture({ loaded: false });
+  try {
+    rmSync(join(f.root, 'home'), { recursive: true });
+    const result = f.uninstall();
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(result.stdout, /not installed/);
+    assert.ok(existsSync(dirname(f.agent)), 'the directory used to acquire the shared lock is retained');
+  } finally { f.cleanup(); }
+});
+
+test('SVC-LOCK-10: platform detection uses uname from PATH', () => {
+  const f = makeUninstallFixture({ loaded: false });
+  try {
+    const marker = join(f.root, 'uname-called');
+    const uname = join(f.root, 'bin', 'uname');
+    const platform = process.platform === 'darwin' ? 'Darwin' : 'Linux';
+    writeFileSync(uname, `#!/bin/bash\n: > "$GHUB_TEST_UNAME_MARKER"\nprintf '%s\\n' '${platform}'\n`);
+    chmodSync(uname, 0o755);
+    f.env.GHUB_TEST_UNAME_MARKER = marker;
+    const result = f.uninstall();
+    assert.equal(result.status, 0, result.stderr);
+    assert.ok(existsSync(marker), 'the platform probe must use the available uname on PATH');
+  } finally { f.cleanup(); }
+  const rejected = makeUninstallFixture({ loaded: false });
+  try {
+    const uname = join(rejected.root, 'bin', 'uname');
+    writeFileSync(uname, '#!/bin/bash\nexit 127\n', { mode: 0o755 });
+    const failed = rejected.uninstall();
+    assert.notEqual(failed.status, 0, 'an unavailable uname must fail closed');
+    assert.match(failed.stderr, /cannot determine operating system/);
+    assert.equal(existsSync(rejected.log), false, 'launchctl must not run without a confirmed platform');
+    assert.equal(readFileSync(rejected.agent, 'utf8'), 'operator plist\n');
+  } finally { rejected.cleanup(); }
+});
+
+// These barriers force the old two-contender race without relying on timing.
+// The launchctl and the entire home are synthetic; no actual job is touched.
+test('SVC-LOCK-7: two stale-lock contenders never enter the operation together', { timeout: 10000 }, async () => {
+  const f = makeUninstallFixture({ loaded: false });
+  const agentDir = dirname(f.agent);
+  const lock = join(agentDir, LOCK_NAME);
+  const sync = join(f.root, 'sync');
+  const bin = join(f.root, 'bin');
+  const children = [];
+  const exited = new Map();
+  const errors = new Map();
+  const waitFor = async (predicate, description) => {
+    const deadline = Date.now() + 5000;
+    while (!predicate()) {
+      if (Date.now() >= deadline) throw new Error(`timed out waiting for ${description}`);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+  };
+  try {
+    mkdirSync(sync);
+    mkdirSync(lock);
+    writeFileSync(join(lock, 'pid'), '2147483646\n');
+    writeFileSync(join(bin, 'rm'), [
+      '#!/bin/bash',
+      'case "${2:-}" in',
+      '  */.ghub-service.lock/pid)',
+      '    : > "$GHUB_TEST_SYNC/ready-$GHUB_TEST_CONTENDER"',
+      '    while [ ! -e "$GHUB_TEST_SYNC/go-$GHUB_TEST_CONTENDER" ]; do sleep 0.02; done ;;',
+      'esac',
+      'exec /bin/rm "$@"',
+      '',
+    ].join('\n'));
+    chmodSync(join(bin, 'rm'), 0o755);
+    writeFileSync(join(bin, 'launchctl'), [
+      '#!/bin/bash',
+      'if [ "$1" = print ]; then',
+      '  : > "$GHUB_TEST_SYNC/entered-$GHUB_TEST_CONTENDER"',
+      '  while [ ! -e "$GHUB_TEST_SYNC/release" ]; do sleep 0.02; done',
+      '  printf "Could not find service \\\"%s\\\" in domain for user gui: %s\\n" "${2##*/}" "$GHUB_TEST_UID" >&2',
+      '  exit 113',
+      'fi',
+      'exit 0',
+      '',
+    ].join('\n'));
+    chmodSync(join(bin, 'launchctl'), 0o755);
+    for (const id of ['a', 'b']) {
+      const child = spawn('/bin/bash', [SCRIPT, 'uninstall'], {
+        env: { ...f.env, GHUB_TEST_SYNC: sync, GHUB_TEST_CONTENDER: id },
+        stdio: ['ignore', 'ignore', 'pipe'],
+      });
+      children.push(child);
+      child.stderr.on('data', (part) => errors.set(id, (errors.get(id) ?? '') + part));
+      child.on('close', (code) => exited.set(id, code));
+    }
+    const has = (name) => existsSync(join(sync, name));
+    await waitFor(() => (has('ready-a') && has('ready-b')) || has('entered-a') || has('entered-b'), 'both stale checks or one operation');
+    if (has('ready-a') && has('ready-b')) {
+      writeFileSync(join(sync, 'go-a'), '');
+      await waitFor(() => has('entered-a'), 'first contender to enter');
+      writeFileSync(join(sync, 'go-b'), '');
+      await waitFor(() => has('entered-b') || exited.has('b'), 'second contender outcome');
+    } else {
+      await waitFor(() => exited.size > 0 || (has('entered-a') && has('entered-b')), 'other contender to fail closed');
+    }
+    const entered = ['a', 'b'].filter((id) => has(`entered-${id}`));
+    assert.equal(entered.length, 1, `only one operation may enter, got ${entered.join(',')}`);
+    const other = entered[0] === 'a' ? 'b' : 'a';
+    assert.ok(exited.has(other), 'the other contender must have exited');
+    assert.notEqual(exited.get(other), 0);
+    assert.match(errors.get(other) ?? '', /another ghub-service run is in progress/);
+  } finally {
+    for (const marker of ['go-a', 'go-b', 'release']) writeFileSync(join(sync, marker), '');
+    await Promise.all(children.map((child) => new Promise((resolve) => {
+      if (child.exitCode !== null || child.signalCode !== null) return resolve();
+      const timer = setTimeout(() => child.kill('SIGKILL'), 2000);
+      child.once('exit', () => { clearTimeout(timer); resolve(); });
+    })));
+    f.cleanup();
+  }
+});
+
+test('SVC-LOCK-8: a held kernel lock blocks uninstall and is released after the holder dies', { timeout: 10000 }, async () => {
+  const f = makeUninstallFixture({ loaded: false });
+  let release;
+  try {
+    release = await holdAgentLock(f.agent, f.root);
+    const blocked = f.uninstall();
+    assert.notEqual(blocked.status, 0, 'a separate process holds the lock');
+    assert.ok(existsSync(f.agent), 'the plist must survive a held lock');
+    assert.equal(existsSync(f.log), false, 'launchctl must not run while locked');
+    await release();
+    const after = f.uninstall();
+    assert.equal(after.status, 0, after.stderr);
+    assert.equal(existsSync(f.agent), false);
+  } finally {
+    if (release) await release();
+    f.cleanup();
+  }
+});
+
+test('SVC-LOCK-9: an inherited lock survives another descriptor closing until its own descriptor closes', { timeout: 20000 }, async () => {
+  const f = makeUninstallFixture({ loaded: false });
+  const ready = join(f.root, 'child-ready');
+  const release = join(f.root, 'child-release');
+  const done = join(f.root, 'child-done');
+  const closeOther = join(f.root, 'close-other');
+  const otherClosed = join(f.root, 'other-closed');
+  const inheritedClosed = join(f.root, 'inherited-closed');
+  const exitChild = join(f.root, 'exit-child');
+  const childPidFile = join(f.root, 'child-pid');
+  const childScript = join(f.root, 'child.sh');
+  writeFileSync(childScript, [
+    'printf "%s\\n" "$$" > "${10}"',
+    ': > "$1"',
+    'while [ -d "$4" ] && [ ! -f "$5" ]; do /bin/sleep 0.05; done',
+    '[ -d "$4" ] || exit 0',
+    'exec 8<"$6" || exit 1',
+    'exec 8<&-',
+    ': > "$7"',
+    'while [ -d "$4" ] && [ ! -f "$2" ]; do /bin/sleep 0.05; done',
+    '[ -d "$4" ] || exit 0',
+    'exec 9<&-',
+    ': > "$8"',
+    'while [ -d "$4" ] && [ ! -f "$9" ]; do /bin/sleep 0.05; done',
+    '[ ! -d "$4" ] || : > "$3"',
+  ].join('\n'));
+  const script = [
+    'exec 9<"$1"',
+    process.platform === 'darwin' ? '/usr/bin/lockf -s -t 0 9' : '/usr/bin/flock -n 9',
+    '[ "$?" -eq 0 ] || exit 1',
+    '/bin/bash "$2" "$3" "$4" "$5" "$6" "$7" "$1" "$8" "$9" "${10}" "${11}" &',
+    'wait',
+  ].join('\n');
+  const probe = () => spawnSync('/bin/bash', [
+    '-c',
+    process.platform === 'darwin'
+      ? 'exec 9<"$1"; exec /usr/bin/lockf -t 0 9'
+      : 'exec 9<"$1"; exec /usr/bin/flock -n 9',
+    'lock-contender', dirname(f.agent),
+  ], { encoding: 'utf8', timeout: 5000 });
+  const assertContended = () => {
+    const result = probe();
+    assert.equal(result.status, process.platform === 'darwin' ? 75 : 1, result.stderr);
+    if (process.platform === 'darwin') assert.match(result.stderr, /already locked/i);
+  };
+  const holder = spawn('/bin/bash', ['-c', script, 'lock-holder', dirname(f.agent), childScript, ready, release, done, f.root, closeOther, otherClosed, inheritedClosed, exitChild, childPidFile], { stdio: 'ignore' });
+  try {
+    let deadline = Date.now() + 5000;
+    while (!existsSync(ready)) {
+      if (holder.exitCode !== null || Date.now() >= deadline) throw new Error('inheriting child did not start');
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    const childPid = Number(readFileSync(childPidFile, 'utf8'));
+    assert.ok(Number.isInteger(childPid) && childPid > 0);
+    holder.kill('SIGKILL');
+    await new Promise((resolve) => holder.once('exit', resolve));
+    assertContended();
+    let blocked = f.uninstall();
+    assert.notEqual(blocked.status, 0, 'the inherited descriptor must still exclude another run');
+    assert.match(blocked.stderr, /another|in progress/i);
+    assert.ok(existsSync(f.agent));
+    assert.equal(existsSync(f.log), false);
+    writeFileSync(closeOther, '');
+    deadline = Date.now() + 5000;
+    while (!existsSync(otherClosed)) {
+      if (Date.now() >= deadline) throw new Error('child did not close the distinct descriptor');
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    assertContended();
+    blocked = f.uninstall();
+    assert.notEqual(blocked.status, 0, 'closing a different descriptor must not release the inherited lock');
+    assert.match(blocked.stderr, /another|in progress/i);
+    assert.equal(existsSync(f.log), false);
+    writeFileSync(release, '');
+    deadline = Date.now() + 5000;
+    while (!existsSync(inheritedClosed)) {
+      if (Date.now() >= deadline) throw new Error('child did not close the inherited descriptor');
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    const rawReleased = probe();
+    assert.equal(rawReleased.status, 0, 'closing the inherited descriptor must release the kernel lock');
+    assert.doesNotThrow(() => process.kill(childPid, 0), 'the child must still be alive after closing the inherited descriptor');
+    const result = f.uninstall();
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(existsSync(f.agent), false);
+    assert.doesNotThrow(() => process.kill(childPid, 0), 'the child must still be alive when the contender succeeds');
+    assert.equal(existsSync(done), false, 'the child must still be alive after closing the inherited descriptor');
+  } finally {
+    writeFileSync(closeOther, '');
+    writeFileSync(release, '');
+    writeFileSync(exitChild, '');
+    if (holder.exitCode === null && holder.signalCode === null) {
+      holder.kill('SIGKILL');
+      await new Promise((resolve) => holder.once('exit', resolve));
+    }
+    const deadline = Date.now() + 2000;
+    while (existsSync(ready) && !existsSync(done) && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    f.cleanup();
+  }
+});
+
+for (const [name, message] of [
+  ['domain on another line', `Could not find service "${LABEL}" in domain for user gui: 999999999\nAdditional diagnostics: domain for user gui: ${process.getuid()}`],
+  ['label on another line', `Could not find service "com.example.other" in domain for user gui: ${process.getuid()}\nAdditional diagnostics: checked "${LABEL}"`],
+  ['different label punctuation', `Could not find service "comXanimaXgarden-hub-dashboard" in domain for user gui: ${process.getuid()}`],
+]) {
+  test(`SVC-ABSENT-4: ${name} does not establish absence`, () => {
+    const f = makeUninstallFixture({ printStatus: 113, printError: message });
+    try {
+      assert.match(f.status().stdout, /job: unknown/);
+      const result = f.uninstall();
+      assert.notEqual(result.status, 0, 'ambiguous output must fail closed');
+      assert.equal(readFileSync(f.agent, 'utf8'), 'operator plist\n');
+    } finally { f.cleanup(); }
+  });
+}
+
+test('SVC-ABSENT-5: a matching absence message with a different error status fails closed', () => {
+  const message = `Could not find service "${LABEL}" in domain for user gui: ${process.getuid()}`;
+  const f = makeUninstallFixture({ printStatus: 112, printError: message });
+  try {
+    assert.match(f.status().stdout, /job: unknown/);
+    const result = f.uninstall();
+    assert.notEqual(result.status, 0);
+    assert.equal(readFileSync(f.agent, 'utf8'), 'operator plist\n');
   } finally { f.cleanup(); }
 });

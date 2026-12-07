@@ -95,65 +95,32 @@ agent_path() {
 #
 # The checks on the destination and the replacement of it are not one atomic
 # step, so two runs could interleave and one could replace or remove what the
-# other just decided about. A lock directory beside the plist closes that for
-# cooperating runs; it is advisory and cannot exclude an unrelated process.
-# `mkdir` is atomic on every filesystem this script can meet, and bash 3.2 has
-# no portable flock, so the directory is the lock.
-LOCK_NAME=".ghub-service.lock"
-LOCK_DIR=""
-
-release_lock() {
-  if [ -n "${LOCK_DIR}" ]; then
-    rm -f "${LOCK_DIR}/pid" 2>/dev/null || true
-    rmdir "${LOCK_DIR}" 2>/dev/null || true
-    LOCK_DIR=""
-  fi
-}
-
-# The lock must not outlive the run that took it, including on `die`.
-trap release_lock EXIT
-
-# A pid that is gone, or a lock that never got a pid written, is stale: the
-# holder died. Anything else means another run is working and this one refuses.
-lock_is_stale() {
-  local dir="$1" pid
-  pid="$(cat "${dir}/pid" 2>/dev/null || true)"
-  case "${pid}" in
-    ''|*[!0-9]*)
-      # The holder may be between `mkdir` and writing the pid; give it a moment
-      # before treating an empty lock as abandoned.
-      sleep 0.2
-      pid="$(cat "${dir}/pid" 2>/dev/null || true)"
-      case "${pid}" in
-        ''|*[!0-9]*) return 0 ;;  # still empty: abandoned
-        *) kill -0 "${pid}" 2>/dev/null && return 1 || return 0 ;;
-      esac
-      ;;
-    *) kill -0 "${pid}" 2>/dev/null && return 1 || return 0 ;;
-  esac
-}
+# other just decided about. The agent directory is the stable lock object for
+# cooperating runs. The lock is advisory and cannot exclude another tool or a
+# process that replaces the directory itself. Unlike a PID marker, a kernel
+# lock cannot be mistaken for stale; it is released when the descriptor and
+# any copies inherited by children are closed.
 
 acquire_lock() {
-  local dir pid
-  dir="$(agent_dir)/${LOCK_NAME}"
-  if mkdir "${dir}" 2>/dev/null; then
-    printf '%s\n' "$$" > "${dir}/pid" ||
-      { rmdir "${dir}" 2>/dev/null || true; die "cannot write the lock pid in ${dir}"; }
-    LOCK_DIR="${dir}"
-    return 0
+  local dir kernel
+  dir="$(agent_dir)"
+  # The shell retains fd 9 after lockf/flock exits; the kernel releases the
+  # lock when the shell and its short-lived children close that descriptor.
+  if ! exec 9<"${dir}"; then
+    die "cannot open agent directory for locking: ${dir}"
   fi
-  if lock_is_stale "${dir}"; then
-    pid="$(cat "${dir}/pid" 2>/dev/null || true)"
-    rm -f "${dir}/pid" 2>/dev/null || true
-    rmdir "${dir}" 2>/dev/null || die "cannot clear the stale lock ${dir}; remove it by hand"
-    mkdir "${dir}" 2>/dev/null ||
-      die "another ghub-service run is in progress (${dir}); refusing to continue"
-    printf '%s\n' "$$" > "${dir}/pid" ||
-      { rmdir "${dir}" 2>/dev/null || true; die "cannot write the lock pid in ${dir}"; }
-    LOCK_DIR="${dir}"
-    return 0
-  fi
-  die "another ghub-service run is in progress (pid $(cat "${dir}/pid" 2>/dev/null || echo unknown)); refusing to continue"
+  kernel="$(uname -s 2>/dev/null)" || die "cannot determine operating system; refusing to continue"
+  case "${kernel}" in
+    Darwin)
+      [ -x /usr/bin/lockf ] || die "system lockf is unavailable; refusing to continue"
+      /usr/bin/lockf -s -t 0 9 || die "another ghub-service run is in progress, or the lock is unavailable; refusing to continue"
+      ;;
+    Linux)
+      [ -x /usr/bin/flock ] || die "system flock is unavailable; refusing to continue"
+      /usr/bin/flock -n 9 || die "another ghub-service run is in progress, or the lock is unavailable; refusing to continue"
+      ;;
+    *) die "no supported kernel lock utility is available; refusing to continue" ;;
+  esac
 }
 
 # The port the agent was actually installed with. `status` asks the running
@@ -293,7 +260,7 @@ cmd_install() {
   plist="$(render)" || die "cannot render plist; nothing written"
   agent="$(agent_path)"
 
-  # The lock is a directory beside the plist, so the agent directory must exist
+  # The lock is held on the agent directory, so that directory must exist
   # first. This is the first thing install changes on disk; every refusal that
   # comes before it (a bad port, a missing node, a missing dashboard) has
   # already happened, so nothing is created for a run that cannot proceed.
@@ -458,27 +425,18 @@ cmd_install() {
 LAUNCHCTL_ABSENT=113
 
 job_is_confirmed_absent() {
-  local status="$1" output="$2" uid="$3"
+  local status="$1" output="$2" uid="$3" line pattern escaped_label
   case "${status}" in ''|*[!0-9]*) return 1 ;; esac
   [ "${status}" -eq "${LAUNCHCTL_ABSENT}" ] || return 1
-  # Matched through a variable, not a pipeline: under `pipefail` a `grep -q`
-  # that exits early can fail the whole pipeline on SIGPIPE.
-  case "${output}" in
-    *[Cc]ould\ not\ find\ service*) ;;
-    *) return 1 ;;
-  esac
-  case "${output}" in
-    *"\"${LABEL}\""*) ;;
-    *) return 1 ;;
-  esac
-  # The uid must be the whole number after the colon: a message naming a
-  # longer uid such as 12345 for 1234 must not count for this user.
-  local rest="${output##*domain for user gui: }"
-  [ "${rest}" != "${output}" ] || return 1
-  case "${rest}" in
-    "${uid}"|"${uid}"[!0-9]*) return 0 ;;
-    *) return 1 ;;
-  esac
+  case "${uid}" in ''|*[!0-9]*) return 1 ;; esac
+  escaped_label="${LABEL//./[.]}"
+  pattern="[Cc]ould[[:space:]]+not[[:space:]]+find[[:space:]]+service[[:space:]]+\"${escaped_label}\"[[:space:]]+in[[:space:]]+domain[[:space:]]+for[[:space:]]+user[[:space:]]+gui:[[:space:]]*${uid}([^[:digit:]]|$)"
+  # Every part must occur in one statement, not on unrelated diagnostic lines.
+  # No pipeline is used: pipefail and grep's early exit cannot alter the result.
+  while IFS= read -r line || [ -n "${line}" ]; do
+    if [[ ${line} =~ ${pattern} ]]; then return 0; fi
+  done <<< "${output}"
+  return 1
 }
 
 cmd_uninstall() {
@@ -492,6 +450,7 @@ cmd_uninstall() {
 
   # The job state and the plist are read and removed under the lock: a second
   # run must not remove a plist that this one is still deciding about.
+  mkdir -p "$(agent_dir)" || die "cannot create $(agent_dir); plist not removed"
   acquire_lock
 
   print_status=0

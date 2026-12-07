@@ -37,14 +37,15 @@ Item 4 (a time-of-check gap between `launchctl print` and `bootout`) and item 5 
 
 ## Constraints
 
-- `/bin/bash` 3.2 must still run the script: no bash 4 features, no `flock`.
+- `/bin/bash` 3.2 must still run the script: no bash 4 features. Locking uses the system kernel-lock utility: `/usr/bin/lockf` on macOS and `/usr/bin/flock` from util-linux on Linux. If the required utility or lock is unavailable, fail closed.
+- Do not use PID files or `mkdir` ownership for locking. The kernel lock is advisory on the opened agent-directory descriptor; it remains held while any process retains an inherited copy of that descriptor.
 - The destination is never opened for writing.
-- No new dependency.
+- No new package dependency; the platform lock utility above must already be available.
 
 ## Success Criteria
 
 - A write that fails after a partial `write(2)` leaves the destination's bytes, mode and inode unchanged.
-- A held lock makes a second run fail closed without touching the plist; a lock left by a dead process is taken over.
+- A held lock makes a second run fail closed without touching the plist; after all descriptors holding the kernel lock are closed, another run can acquire it.
 - An 113 message naming this label and this gui domain is accepted whatever its prefix or spacing; a message naming another label or another uid is not.
 - `npm test`, `npm run test:orca` and `npm run test:wake` pass.
 
