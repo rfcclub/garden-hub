@@ -68,6 +68,31 @@ node tools/ghub-dashboard.mjs
 
 Then open `http://127.0.0.1:47820/`. `GHUB_DASHBOARD_PORT` and `GHUB_DASHBOARD_CONFIG` are optional; the configuration file is optional too. There is **no default database path**: without `GHUB_WORK_DB`, `/api/works` reports `source: "unavailable"` and no error text, exactly as it does for a database it cannot read.
 
+### Starting it, and what the two error lines mean
+
+The process prints exactly one line when it is ready:
+
+```
+Garden Hub dashboard: http://127.0.0.1:47820/
+```
+
+The port in that line is the port actually bound, so with `GHUB_DASHBOARD_PORT=0` the OS picks a free one and the printed URL is the one to open.
+
+Two start-up failures are reported on stderr, each with exit status 1 and no URL printed:
+
+| Line | Meaning |
+| --- | --- |
+| `Garden Hub dashboard: invalid port` | `GHUB_DASHBOARD_PORT` is not an integer in 0-65535. |
+| `Garden Hub dashboard could not start on loopback` | The port is valid but could not be bound on `127.0.0.1`, typically because another process already holds it. |
+
+To confirm a running dashboard, request `/api/events` and expect HTTP 200:
+
+```sh
+curl -sS -o /dev/null -w '%{http_code}\n' http://127.0.0.1:47820/api/events
+```
+
+`tools/service/ghub-service.sh status` performs that same request for the installed service and prints the code it observed. The dashboard installs no signal handler: it is a foreground process, so stop it with Ctrl-C, or with a signal when it runs as a launchd agent. `tools/ghub-dashboard-startup.test.mjs` covers these three start-up paths by spawning the entry point with an isolated environment and a port the OS hands out.
+
 ### Configuration file
 
 The configuration file is JSON with optional lists. Every name in it is an allowlist entry: a value that is present is shown with its configured spelling, and any value that is not present is replaced by a neutral label. With no configuration file, every value is neutral, so nothing is leaked.
