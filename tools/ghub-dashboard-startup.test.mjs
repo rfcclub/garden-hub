@@ -10,15 +10,21 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
+import { mkdtempSync } from 'node:fs';
 import { createServer } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const ENTRY = fileURLToPath(new URL('./ghub-dashboard.mjs', import.meta.url));
 const GRACE_MS = 2_000;
 
-/** An environment that carries nothing the dashboard reads except what each case sets. */
+/**
+ * An environment that carries nothing the dashboard reads except what each case sets:
+ * PATH is needed to start the interpreter, HOME points at an empty temporary directory.
+ */
 function isolatedEnv(extra) {
-  return { PATH: process.env.PATH, HOME: process.env.HOME, ...extra };
+  return { PATH: process.env.PATH, HOME: mkdtempSync(join(tmpdir(), 'ghub-startup-')), ...extra };
 }
 
 /** Resolve with the promise's value, or reject after `ms`, always clearing the timer. */
@@ -44,6 +50,12 @@ function runEntry(env, { onStdout } = {}) {
     child.on('exit', (code, signal) => {
       reaped = true;
       resolve({ code, signal });
+    });
+    // A child that cannot be started never emits 'exit': settle `exited` with the cause
+    // instead of crashing the runner with an unhandled 'error' event or timing out.
+    child.on('error', (error) => {
+      reaped = true;
+      resolve({ code: null, signal: null, error });
     });
   });
   child.stdout.setEncoding('utf8');
@@ -107,8 +119,7 @@ test('a loopback port that is already taken is reported and exits 1', async () =
 
 test('port 0 prints the port the OS bound, keeps serving, and SIGTERM ends it', async () => {
   let resolveUrl;
-  let rejectUrl;
-  const url = new Promise((resolve, reject) => { resolveUrl = resolve; rejectUrl = reject; });
+  const url = new Promise((resolve) => { resolveUrl = resolve; });
   const run = runEntry(isolatedEnv({ GHUB_DASHBOARD_PORT: '0' }), {
     onStdout(text) {
       const found = /http:\/\/127\.0\.0\.1:(\d+)\//.exec(text);
@@ -122,11 +133,19 @@ test('port 0 prints the port the OS bound, keeps serving, and SIGTERM ends it', 
     assert.ok(port > 0 && port <= 65535, `expected a bound port, got ${port}`);
 
     // A foreground server: printing its URL must not mean it has already exited.
+    // Wait a real interval (the race is decided by the timer, never by an
+    // already-settled promise), then require that the child has not exited.
     const stillRunning = await Promise.race([
-      run.exited.then(() => 'exited'),
-      Promise.resolve('running'),
+      run.exited.then((result) => (result.error ? `spawn failed: ${result.error.message}` : 'exited')),
+      new Promise((resolve) => setTimeout(() => resolve('running'), 750)),
     ]);
-    assert.equal(stillRunning, 'running', 'the server exited immediately after printing its URL');
+    assert.equal(stillRunning, 'running', `the server did not stay up after printing its URL: ${stillRunning}`);
+
+    // A live process is not a listening server: a program that only prints a URL and
+    // waits would pass the check above. Ask the printed address for the health route.
+    const response = await fetch(`${printed}api/events`, { signal: AbortSignal.timeout(5_000) });
+    assert.equal(response.status, 200, 'the printed URL must answer /api/events with HTTP 200');
+    await response.body?.cancel();
 
     // No signal handler is installed, so a signal ends the process instead of
     // letting it return a status. Assert it is gone, not that it exited cleanly.
@@ -134,6 +153,5 @@ test('port 0 prints the port the OS bound, keeps serving, and SIGTERM ends it', 
     assert.ok(stopped.code === null || stopped.signal !== null, `expected a signalled exit, got code ${stopped.code}`);
   } finally {
     await run.stop();
-    rejectUrl(new Error('unused'));
   }
 });
