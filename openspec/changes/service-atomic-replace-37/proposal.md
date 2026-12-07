@@ -5,7 +5,7 @@ The installer could leave a truncated plist behind after a failed write, two run
 ## What Changes
 
 - Replace the plist by writing a complete, synced temporary file beside it and renaming it into place. The destination is never opened for writing.
-- Serialise `install` and `uninstall` with an advisory lock directory beside the plist, taking over a lock left by a dead process.
+- Serialise `install` and `uninstall` with a kernel advisory lock released when the holder and its children close all inherited descriptors.
 - Recognise an absent job by status 113 with a message that names this label and this gui domain, regardless of the surrounding wording.
 - Keep a private preimage only for a failed bootstrap, where it is still the only way back.
 

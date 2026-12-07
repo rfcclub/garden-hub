@@ -1,0 +1,31 @@
+scenarios:
+  - scenario: replace-the-plist-without-an-incomplete-state-a-write-fails-partway
+    test: tests/service-atomic-replace-37/service.test.ts
+  - scenario: replace-the-plist-without-an-incomplete-state-a-fresh-install-fails-partway
+    test: tests/service-atomic-replace-37/service.test.ts
+  - scenario: replace-the-plist-without-an-incomplete-state-a-replacement-succeeds
+    test: tests/service-atomic-replace-37/service.test.ts
+  - scenario: serialise-cooperating-runs-another-run-holds-the-lock
+    test: tests/service-atomic-replace-37/service.test.ts
+  - scenario: serialise-cooperating-runs-a-lock-was-left-by-a-dead-process
+    test: tests/service-atomic-replace-37/service.test.ts
+  - scenario: serialise-cooperating-runs-a-child-inherits-the-lock-descriptor
+    test: tests/service-atomic-replace-37/service.test.ts
+  - scenario: serialise-cooperating-runs-two-contenders-start-together
+    test: tests/service-atomic-replace-37/service.test.ts
+  - scenario: serialise-cooperating-runs-uninstall-on-a-fresh-home
+    test: tests/service-atomic-replace-37/service.test.ts
+  - scenario: serialise-cooperating-runs-platform-detection-fails
+    test: tests/service-atomic-replace-37/service.test.ts
+  - scenario: serialise-cooperating-runs-the-command-finishes-or-is-refused
+    test: tests/service-atomic-replace-37/service.test.ts
+  - scenario: detect-an-absent-job-by-meaning-not-by-exact-wording-the-absence-message-is-worded-differently
+    test: tests/service-atomic-replace-37/service.test.ts
+  - scenario: detect-an-absent-job-by-meaning-not-by-exact-wording-the-message-names-another-domain
+    test: tests/service-atomic-replace-37/service.test.ts
+  - scenario: detect-an-absent-job-by-meaning-not-by-exact-wording-the-message-names-another-job
+    test: tests/service-atomic-replace-37/service.test.ts
+  - scenario: detect-an-absent-job-by-meaning-not-by-exact-wording-conflicting-output-names-the-target-on-a-separate-line
+    test: tests/service-atomic-replace-37/service.test.ts
+  - scenario: detect-an-absent-job-by-meaning-not-by-exact-wording-the-status-is-not-113
+    test: tests/service-atomic-replace-37/service.test.ts
