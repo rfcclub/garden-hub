@@ -1258,6 +1258,9 @@ test('SVC-LOCK-7: two stale-lock contenders never enter the operation together',
     assert.ok(exited.has(other), 'the other contender must have exited');
     assert.notEqual(exited.get(other), 0);
     assert.match(errors.get(other) ?? '', /another ghub-service run is in progress/);
+    writeFileSync(join(sync, 'release'), '');
+    await waitFor(() => exited.has(entered[0]), 'winning contender to complete');
+    assert.equal(exited.get(entered[0]), 0, errors.get(entered[0]) ?? 'winning contender failed');
   } finally {
     for (const marker of ['go-a', 'go-b', 'release']) writeFileSync(join(sync, marker), '');
     await Promise.all(children.map((child) => new Promise((resolve) => {

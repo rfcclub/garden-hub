@@ -41,7 +41,7 @@ Items 4 and 5 of #37 are deliberately out of scope: item 4's window is narrowed 
 - [x] **GREEN** Hold a kernel lock on the agent directory across the protected interval and require an absence statement to name the job and domain on the same line. A lock is released when the last inherited descriptor closes.
 - [x] **RED/GREEN** SVC-ABSENT-6 checks a message with no space after `gui:` and rejects a different numeric uid; the no-space case first failed against the reviewed matcher and then passed with optional whitespace.
 - [x] **RED/GREEN** SVC-LOCK-10 checks platform detection through `uname` on `PATH`; it first failed against the hard-coded `/usr/bin/uname`. A failing probe now also refuses to continue before calling launchctl.
-- [x] **Verify** Run the focused service tests and the full suite, preserving the RED/GREEN results. A Vitest adapter executes the existing `node:test` assertions for each mapped Orca scenario; it is not an independent test suite. A real launchd round trip remains outside this change.
+- [x] **Verify** Run the focused service tests and the full suite, preserving the RED/GREEN results. `orca verify` selects the Vitest adapter through traceability; the adapter executes the existing `node:test` assertions for each mapped scenario and is not an independent test suite or selected by the standard CI scripts. A real launchd round trip remains outside this change.
 - [x] **Step 3: Verify** Re-run the focused cases and the full suite.
 
 ## Verification
