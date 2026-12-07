@@ -220,23 +220,41 @@ unless the database is configured elsewhere), listens only on `127.0.0.1` at
 `~/Library/Logs/anima/garden-hub-dashboard.log`. It holds no secret. A missing
 node or repository path is an error; nothing is guessed.
 
-If bootstrap fails, `install` restores the previous plist bytes and mode, or
-removes a newly created plist. If it cannot safely restore the path, it reports
-the retained private backup for manual recovery; after a partial write, the
-destination may still be incomplete. Restoring the plist does not restart a
-previously stopped job. Rollback is not atomic against crashes or concurrent
-writers. The no-`--force` content check is repeated on the opened plist, but a
-writer can still change it after the check.
+`install` never opens the installed plist for writing. It writes the whole
+rendered plist to a temporary file in the same directory, flushes it, and
+renames it over the destination, so a failed or short write can only damage
+the temporary file: the installed plist keeps its bytes, mode and inode and no
+recovery copy is needed. A destination that is a symbolic link, is not a
+regular file, or has more than one link is refused before anything is written.
+
+If bootstrap fails, `install` restores the previous plist bytes and mode by the
+same rename, or removes a plist this run created. It restores only after
+checking that the path still is the file it wrote; if anything about the path
+changed it reports the retained private backup under `TMPDIR` for manual
+recovery instead. Restoring the plist does not restart a previously stopped
+job. The rename is atomic per file, but a crash between the rename and the
+bootstrap leaves the new plist loaded by nobody; the next `install` repairs
+that.
+
+`install` and `uninstall` take an advisory lock, a `.ghub-service.lock`
+directory beside the plist holding the holder's pid, for the interval in which
+they read the destination and replace or remove it. A second run fails closed
+naming the holder instead of interleaving with the first; a lock whose process
+is gone is taken over. The lock excludes another run of this script only, not
+an editor or an unrelated tool, so the destination is still checked immediately
+before the rename. A writer can still change the path after that check.
 
 `uninstall` unloads a loaded job before removing its plist. It also removes a
-leftover plist if `launchctl` reports that this exact job is absent using a
-specific response observed on macOS. `launchctl` output is not a stable API:
-other errors or responses leave any existing plist in place and report an
-error. An operator who has independently verified that the job is absent may
-remove a leftover plist manually. Concurrent changes to the job between the
-status check and removal are not coordinated by this command.
-`status` reports `job: unknown` if launchctl cannot establish whether the job
-is loaded.
+leftover plist when `launchctl` exits 113 and its message says that this exact
+job cannot be found in this user's gui domain. The wording is read for what it
+asserts rather than compared to one recorded string, so a change of prefix or
+spacing does not require a patch; a message naming another job or another user,
+any other exit status, or no `launchctl` at all leaves any existing plist in
+place and reports an error. An operator who has independently verified that the
+job is absent may remove a leftover plist manually. The launchd job can still
+change between the state query and the removal; that window is narrowed by the
+lock but not closed. `status` takes no lock and reports `job: unknown` if
+launchctl cannot establish whether the job is loaded.
 
 ## Channel conversation controls
 
