@@ -1,0 +1,111 @@
+# Intent: Owner-attested relay
+
+## Raw Request
+
+Issue #44 requests a way to verify that an instruction relayed by an agent was
+authorized by the owner, without treating the relay's own assertion as proof.
+
+## Problem
+
+A receiver cannot distinguish an owner instruction from a relayer's incorrect
+or fabricated claim. A reusable bearer credential or a caller-supplied sender
+name would allow impersonation, substitution, or replay.
+
+## Desired Outcome
+
+A receiver can obtain an online, single-use confirmation for the exact
+instruction and intended receiver, based on an owner-verified action. An
+invalid, missing, expired, already-used, unverifiable, or unavailable
+attestation never establishes owner attribution.
+
+## Users / Actors
+
+- The owner, who authorizes the exact instruction.
+- A relay, which can forward an attestation but cannot create or alter one.
+- The intended receiver, which verifies the attestation with the Hub.
+- The Hub, which verifies owner authorization and enforces single use.
+
+## Current Context
+
+The collaboration server binds an actor to a configured process and stores
+messages on disk. It does not provide an owner-authenticated instruction
+issuance path or proof that a network caller is a particular receiver.
+
+## Proposed Direction
+
+Use independently authenticated owner actions and receiver identities, a
+Hub-held signing key, and a durable atomic single-use record. Define the
+integration and trust boundary in the design before adding code. Treat the
+existing message transport as transport, not as owner authentication.
+
+## Scope
+
+- Issuing an attestation only from a verified owner authorization.
+- Binding it to exact instruction bytes, a receiver, an expiry, and a nonce.
+- Online verification, authenticated receiver binding, and durable single use.
+- Isolated end-to-end and concurrency tests and operator-facing documentation.
+
+## Non-Goals
+
+- Changing who can approve issues, reviews, merges, or deployments.
+- A general-purpose secret manager or an automatic production deployment.
+- Claiming an existing transport authenticates an owner without evidence.
+
+## Constraints
+
+- The relay cannot mint, extend, alter, or reuse an attestation.
+- The Hub signing key and the owner's private authorization key are unavailable
+  to the relay. The production trust boundary must state how that is enforced.
+- The recipient identity is authenticated, not accepted from caller input.
+- Do not log or publish real instructions, tokens, signing keys, or credentials.
+- Failure or interruption of verification cannot be reported as confirmation.
+
+## Success Criteria
+
+- A verified owner action produces an attestation that can be confirmed at most
+  once for the matching instruction and authenticated intended receiver before
+  expiry. A lost response after consumption remains unconfirmed to the client.
+- Forgery, unauthorized issuance, altered text, wrong receiver, expiry, and
+  replay are rejected, including concurrent attempts and a service restart.
+- Missing or unreachable verification yields unverified attribution; ordinary
+  relayed messages remain ordinary messages.
+- Tests exercise the real verification and persistence boundary with synthetic
+  keys and isolated state; documentation identifies deployment prerequisites.
+
+## Risks
+
+- If owner or receiver identity is only a caller-supplied string, an agent can
+  impersonate that identity. The design must use independently verified proof.
+- If the signing key or ledger is writable by the relay, it can forge approval.
+  The deployment must isolate both from the relay and fail closed otherwise.
+
+## Ambiguities
+
+### Blocking
+
+- Establish the owner-authenticated action source and the receiver
+  authentication boundary from the actual host design before enabling them.
+
+### Non-Blocking
+
+- The concrete private transport may vary by deployment if it preserves the
+  same authenticated request, response, and single-use guarantees.
+
+## Assumptions
+
+- A verified owner action is bound to the instruction and intended receiver;
+  an unrelated issue label or an agent's assertion is not sufficient.
+
+## Spec Seeds
+
+- WHEN an authenticated receiver presents a matching, unused, unexpired
+  attestation, THEN the Hub confirms it once and prevents reuse.
+- WHEN owner proof, receiver proof, or Hub verification is absent or invalid,
+  THEN the receiver does not treat the instruction as owner-verified.
+
+## Intent Approval
+
+Status: DRAFT
+
+Approved by:
+Date:

@@ -1,0 +1,77 @@
+{
+  "schema_version": "1.3",
+  "change_id": "owner-attested-relay-44",
+  "invariants": {
+    "require_artifact_hashes": true,
+    "require_provenance_chain": true,
+    "require_verdict_before_finish": true
+  },
+  "current_phase": "intent",
+  "lifecycle": [
+    "intent",
+    "plan",
+    "branch",
+    "apply",
+    "gate-code",
+    "verify",
+    "finish",
+    "archive",
+    "learn"
+  ],
+  "phases": {
+    "intent": {
+      "status": "pending",
+      "consumed": [],
+      "produced": [],
+      "authorized_exit_by": null
+    },
+    "plan": {
+      "status": "pending",
+      "consumed": [],
+      "produced": [],
+      "authorized_exit_by": null
+    },
+    "branch": {
+      "status": "pending",
+      "consumed": [],
+      "produced": [],
+      "authorized_exit_by": null
+    },
+    "apply": {
+      "status": "pending",
+      "consumed": [],
+      "produced": [],
+      "authorized_exit_by": null
+    },
+    "gate-code": {
+      "status": "pending",
+      "consumed": [],
+      "produced": [],
+      "authorized_exit_by": null
+    },
+    "verify": {
+      "status": "pending",
+      "consumed": [],
+      "produced": [],
+      "authorized_exit_by": null
+    },
+    "finish": {
+      "status": "pending",
+      "consumed": [],
+      "produced": [],
+      "authorized_exit_by": null
+    },
+    "archive": {
+      "status": "pending",
+      "consumed": [],
+      "produced": [],
+      "authorized_exit_by": null
+    },
+    "learn": {
+      "status": "pending",
+      "consumed": [],
+      "produced": [],
+      "authorized_exit_by": null
+    }
+  }
+}
