@@ -33,22 +33,29 @@ issuance path or proof that a network caller is a particular receiver.
 
 ## Proposed Direction
 
-Use independently authenticated owner actions and receiver identities, a
-Hub-held signing key, and a durable atomic single-use record. Define the
-integration and trust boundary in the design before adding code. Treat the
-existing message transport as transport, not as owner authentication.
+Use WebAuthn passkeys for owner confirmation of high-impact commands and
+independently authenticated receiver identities, a Hub-held signing key, and a
+durable atomic single-use record. The Hub is the intended primary channel for
+owner instructions and approvals after the product is complete and passes live
+acceptance; this change does not retire an existing channel. Define the
+integration and trust boundary before adding code. Treat the existing message
+transport as transport, not as owner authentication.
 
 ## Scope
 
 - Issuing an attestation only from a verified owner authorization.
 - Binding it to exact instruction bytes, a receiver, an expiry, and a nonce.
 - Online verification, authenticated receiver binding, and durable single use.
+- Owner passkey enrollment, a trusted confirmation ceremony for high-impact
+  commands, and explicit secure-deployment prerequisites.
 - Isolated end-to-end and concurrency tests and operator-facing documentation.
 
 ## Non-Goals
 
 - Changing who can approve issues, reviews, merges, or deployments.
 - A general-purpose secret manager or an automatic production deployment.
+- Treating ordinary messages as signed or requiring a passkey for every message.
+- Retiring any existing owner channel before Hub completion and live acceptance.
 - Claiming an existing transport authenticates an owner without evidence.
 
 ## Constraints
@@ -56,6 +63,10 @@ existing message transport as transport, not as owner authentication.
 - The relay cannot mint, extend, alter, or reuse an attestation.
 - The Hub signing key and the owner's private authorization key are unavailable
   to the relay. The production trust boundary must state how that is enforced.
+- The Hub stores the owner's WebAuthn public credential, not its private key.
+  The requested live credential is device-bound and hardware-protected. A
+  passkey provider may synchronize credentials, and a Touch ID prompt alone
+  does not prove that requirement; verify the actual authenticator before use.
 - The recipient identity is authenticated, not accepted from caller input.
 - Do not log or publish real instructions, tokens, signing keys, or credentials.
 - Failure or interruption of verification cannot be reported as confirmation.
@@ -69,6 +80,10 @@ existing message transport as transport, not as owner authentication.
   replay are rejected, including concurrent attempts and a service restart.
 - Missing or unreachable verification yields unverified attribution; ordinary
   relayed messages remain ordinary messages.
+- High-impact commands require an owner-confirmed, instruction-bound passkey
+  ceremony. This initial flow does not claim proof for unsigned normal messages.
+- The executor cannot treat an operation as low-impact solely because a relay
+  labels it that way; an unrecognized operation cannot bypass confirmation.
 - Tests exercise the real verification and persistence boundary with synthetic
   keys and isolated state; documentation identifies deployment prerequisites.
 
@@ -83,8 +98,8 @@ existing message transport as transport, not as owner authentication.
 
 ### Blocking
 
-- Establish the owner-authenticated action source and the receiver
-  authentication boundary from the actual host design before enabling them.
+- Establish trustworthy first-passkey enrollment, a protected confirmation UI,
+  and the independently authenticated receiver boundary before live use.
 
 ### Non-Blocking
 
