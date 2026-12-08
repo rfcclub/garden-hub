@@ -118,14 +118,63 @@ The events section is available as soon as the event-log directory exists
 
 #### Browser check with controlled data
 
-To confirm every section renders and to tell an available source from an
-unconfigured one, point the dashboard at the deterministic recipe in
-`tools/ghub-dashboard-firstrun.test.mjs` (`FIRST-RUN-3`): a config file with one
-repository, one event, and one blocked row. With that data the events table,
-the needs-the-owner queue, and the blocked-work table are all populated, and
-every value is an allowlist spelling rather than a neutral label. The same test
-asserts the reverse: with no work database the blocked-work source reports
-`unavailable` rather than an empty healthy result.
+Two different checks live here, and they prove different things:
+
+- **Manual browser check (this subsection).** A real browser loads the page over
+  TCP from a fixture you create in one command. This is the check to run when
+  you want to see the rendered sections yourself.
+- **Automated render check.** `tools/ghub-dashboard-firstrun.test.mjs` renders
+  the *served* page in a DOM: `FIRST-RUN-4` runs the served `dashboard/app.js`
+  against the fixture and asserts the rendered table cells, `FIRST-RUN-5`
+  asserts the rendered page says a missing source is unavailable rather than
+  showing an empty table, `FIRST-RUN-6`/`FIRST-RUN-7` cover the fixture script
+  itself. Those two render tests need the `jsdom` development dependency
+  (`npm ci`) and are skipped with a visible reason without it. `FIRST-RUN-1`
+  through `FIRST-RUN-3` are **API** tests: they reach the server over a Unix
+  socket and assert payloads, not rendered HTML.
+
+Manual recipe. Write the deterministic fixture (one config file, one event
+file, one blocked row) somewhere permanent, then start the dashboard with the
+commands the script prints:
+
+```sh
+cd /absolute/path/to/garden-hub
+node tools/ghub-dashboard-firstrun-demo.mjs /absolute/path/to/garden-hub-demo
+# prints the four GHUB_* settings and the node command; run them, e.g.
+GHUB_DASHBOARD_CONFIG=/absolute/path/to/garden-hub-demo/dashboard.json \
+GHUB_WORK_DB=/absolute/path/to/garden-hub-demo/works.db \
+GHUB_EVENTS_DIR=/absolute/path/to/garden-hub-demo/events \
+GHUB_DASHBOARD_PORT=47820 \
+  node tools/ghub-dashboard.mjs
+```
+
+The script writes only `dashboard.json`, `events/events-2026-12.jsonl` and the
+one documented row in `works.db`; it leaves any other row alone, so it is safe
+to re-run. The dashboard still binds loopback only and stays read-only.
+
+Open `http://127.0.0.1:47820/` in a browser and check the Floor view:
+
+1. **Recent activity** shows two rows, newest first: `BLOCKER_REPORTED` /
+   `agent-2` / `project-1`, then `TASK_CLAIMED` / `agent-1` / `project-1`, above
+   the line "Events shown newest first." The names are the configured
+   allowlist spellings, not `Other agent` / `Other project`.
+2. **Blocked work** shows one row: `example-org/example-repo`, issue `7`,
+   reason `Needs an owner`, above "Blocked work shown newest first."
+3. **Needs the owner** lists one item titled `Needs an owner` with
+   `example-org/example-repo - #7 ...`, and its status line confirms the queue
+   is ordered for triage. The item's age is stated relative to the row's
+   source update, never as live worker presence.
+4. **Working lane** lists the blocked row read from the fixture database, and
+   **Milestone progress** lists the configured repository but reports the
+   milestones as unavailable: the fixture authorizes no `gh` call, so the panel
+   states the source is unavailable instead of showing an empty healthy list.
+
+Then stop the server (Ctrl-C), start it **again without** `GHUB_WORK_DB`, and
+reload. The events table still renders; **Blocked work** says "Blocked work is
+unavailable." and **Needs the owner** says "The queue source is unavailable.
+This is not an empty queue." with no items. That is the difference between an
+empty result and an unavailable source, and it is what `FIRST-RUN-5` asserts
+automatically.
 
 #### Supported platforms and limitations
 
