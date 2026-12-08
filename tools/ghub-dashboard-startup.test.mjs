@@ -147,10 +147,17 @@ test('port 0 prints the port the OS bound, keeps serving, and SIGTERM ends it', 
     assert.equal(response.status, 200, 'the printed URL must answer /api/events with HTTP 200');
     await response.body?.cancel();
 
-    // No signal handler is installed, so a signal ends the process instead of
-    // letting it return a status. Assert it is gone, not that it exited cleanly.
+    // No signal handler is installed, so SIGTERM ends the process instead of
+    // letting it return a status. `stop()` waits for that exit and escalates to
+    // SIGKILL only if the child ignores SIGTERM, so the winning signal names the
+    // outcome: SIGTERM means the server stopped on its own, SIGKILL means it had
+    // to be killed.
     const stopped = await run.stop();
-    assert.ok(stopped.code === null || stopped.signal !== null, `expected a signalled exit, got code ${stopped.code}`);
+    assert.equal(
+      stopped.signal,
+      'SIGTERM',
+      `expected the server to stop on SIGTERM, got ${JSON.stringify(stopped)}`,
+    );
   } finally {
     await run.stop();
   }
