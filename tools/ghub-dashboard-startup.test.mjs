@@ -10,7 +10,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { mkdtempSync } from 'node:fs';
+import { mkdtempSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -153,5 +153,51 @@ test('port 0 prints the port the OS bound, keeps serving, and SIGTERM ends it', 
     assert.ok(stopped.code === null || stopped.signal !== null, `expected a signalled exit, got code ${stopped.code}`);
   } finally {
     await run.stop();
+  }
+});
+
+// A first run commonly fails on the configuration file. An uncaught throw would
+// bury the cause in a module stack trace, so the entry point must name it in one
+// documented line and exit 1 without printing a URL or (for an invalid regular
+// expression) echoing any configured value.
+test('a configuration file that cannot be read is reported and exits 1', async () => {
+  const env = isolatedEnv({ GHUB_DASHBOARD_PORT: '0' });
+  const missing = join(env.HOME, 'absent.json');
+  const run = runEntry({ ...env, GHUB_DASHBOARD_CONFIG: missing });
+  try {
+    const { code } = await withDeadline(run.exited, 10_000, () => 'the child did not exit');
+    assert.equal(code, 1);
+    assert.match(run.stderr, /^Garden Hub dashboard: the configuration file cannot be read\n/m);
+    assert.equal(run.stdout, '', 'a configuration failure must not print a listening URL');
+    assert.doesNotMatch(run.stderr, /\n\s+at /, 'the cause must not be reported as a stack trace');
+    assert.equal(run.stderr.includes(missing), false, 'the path must not be echoed');
+  } finally {
+    await run.stop();
+  }
+});
+
+test('a configuration file that is not valid JSON or has an invalid entry is reported and exits 1', async () => {
+  const cases = [
+    { name: 'not JSON', body: '{bad json', pattern: /^Garden Hub dashboard: the configuration file is not valid JSON\n/m },
+    { name: 'wrong type', body: JSON.stringify({ agents: 'agent-1' }), pattern: /^Garden Hub dashboard: the configuration file is invalid: agents must be an array of strings\n/m },
+    { name: 'bad pattern', body: JSON.stringify({ blockedReasons: ['[unclosed'] }), pattern: /^Garden Hub dashboard: the configuration file is invalid: blockedReasons pattern is not a valid regular expression\n/m },
+    { name: 'bad repository', body: JSON.stringify({ repositories: ['not-a-repository'] }), pattern: /^Garden Hub dashboard: the configuration file is invalid: repositories entries must look like "owner\/name"\n/m },
+  ];
+  for (const testCase of cases) {
+    const env = isolatedEnv({ GHUB_DASHBOARD_PORT: '0' });
+    const path = join(env.HOME, 'dashboard.json');
+    writeFileSync(path, testCase.body);
+    const run = runEntry({ ...env, GHUB_DASHBOARD_CONFIG: path });
+    try {
+      const { code } = await withDeadline(run.exited, 10_000, () => `${testCase.name}: the child did not exit`);
+      assert.equal(code, 1, testCase.name);
+      assert.match(run.stderr, testCase.pattern, testCase.name);
+      assert.equal(run.stdout, '', `${testCase.name}: no listening URL may be printed`);
+      assert.doesNotMatch(run.stderr, /\n\s+at /, `${testCase.name}: no stack trace`);
+      assert.equal(run.stderr.includes('[unclosed'), false, `${testCase.name}: a configured value must not be echoed`);
+      assert.equal(run.stderr.includes('not-a-repository'), false, `${testCase.name}: a configured value must not be echoed`);
+    } finally {
+      await run.stop();
+    }
   }
 });
