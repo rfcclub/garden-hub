@@ -14,7 +14,7 @@
 // fixture over TCP.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { request } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -295,10 +295,10 @@ test('FIRST-RUN-6: the demo script prints the exact commands the README recipe u
   const { prepareDemo } = await import('./ghub-dashboard-firstrun-demo.mjs');
   const paths = prepareDemo(dir);
   const commands = demoCommands(paths, '47821');
-  assert.match(commands, /GHUB_DASHBOARD_CONFIG=/);
-  assert.match(commands, /GHUB_WORK_DB=/);
-  assert.match(commands, /GHUB_EVENTS_DIR=/);
-  assert.match(commands, /GHUB_DASHBOARD_PORT=47821/);
+  assert.match(commands, /GHUB_DASHBOARD_CONFIG='[^']*dashboard\.json'/);
+  assert.match(commands, /GHUB_WORK_DB='[^']*works\.db'/);
+  assert.match(commands, /GHUB_EVENTS_DIR='[^']*events'/);
+  assert.match(commands, /GHUB_DASHBOARD_PORT='47821'/);
   assert.match(commands, /node tools\/ghub-dashboard\.mjs$/);
   assert.equal(paths.eventsFile.endsWith(DEMO_EVENTS_FILE), true, 'the event file the page reads is the one written');
   assert.equal(DEMO_REPOSITORY, REPOSITORY);
@@ -320,7 +320,7 @@ test('FIRST-RUN-7: re-running the demo fixture keeps rows it does not own', asyn
   } finally {
     db.close();
   }
-  const second = prepareDemo(dir);
+  const second = prepareDemo(dir, { overwrite: true });
   const check = new DatabaseSync(second.dbPath, { readOnly: true });
   try {
     const issues = check.prepare('SELECT issue FROM works ORDER BY issue').all().map((row) => row.issue);
@@ -328,4 +328,60 @@ test('FIRST-RUN-7: re-running the demo fixture keeps rows it does not own', asyn
   } finally {
     check.close();
   }
+});
+
+// The printed recipe is copied into a shell, so each value must survive a path
+// with a space and must not be able to run anything: `$(...)` inside a path is
+// data, not a command.
+test('FIRST-RUN-8: the demo commands shell-quote every value', async () => {
+  const { demoCommands } = await import('./ghub-dashboard-firstrun-demo.mjs');
+  const dir = join(tmpdirFor('quote'), 'demo dir $(touch pwned)');
+  const paths = {
+    configPath: join(dir, "dashboard's.json"),
+    dbPath: join(dir, 'works db.sqlite'),
+    eventsDir: join(dir, 'events dir'),
+  };
+  const commands = demoCommands(paths, '47821');
+  const lines = commands.split('\n').filter((line) => line.includes('='));
+  assert.equal(lines.length, 4, 'four GHUB_* assignments are printed');
+
+  // Every value is single-quoted, so a shell sees one word per assignment.
+  for (const line of lines) {
+    assert.match(line, /^GHUB_[A-Z_]+='.*' \\$/, `assignment is quoted: ${line}`);
+  }
+  // The quote that would end the string is escaped as '\'' and no bare
+  // expansion or command substitution is left outside the quotes.
+  assert.match(commands, /GHUB_DASHBOARD_CONFIG='[^']*dashboard'\\''s\.json' \\/);
+  assert.match(commands, /GHUB_WORK_DB='[^']*works db\.sqlite' \\/);
+  assert.match(commands, /GHUB_EVENTS_DIR='[^']*events dir' \\/);
+
+  // A shell must read each assignment back as exactly the path we passed.
+  const { execFileSync } = await import('node:child_process');
+  const script = lines.map((line) => line.replace(/ \\$/, '')).join('\n')
+    + '\nprintf "%s\\n" "$GHUB_DASHBOARD_CONFIG" "$GHUB_WORK_DB" "$GHUB_EVENTS_DIR" "$GHUB_DASHBOARD_PORT"\n';
+  const printed = execFileSync('/bin/sh', ['-c', script], { encoding: 'utf8' }).trim().split('\n');
+  assert.deepEqual(printed, [paths.configPath, paths.dbPath, paths.eventsDir, '47821']);
+});
+
+// Pointing the script at a directory that already holds a config or an event log
+// must not truncate it. Re-running with an explicit --overwrite is the only way
+// to replace the fixture files.
+test('FIRST-RUN-9: the demo fixture refuses to overwrite existing files without --overwrite', async () => {
+  const { prepareDemo, DEMO_CONFIG } = await import('./ghub-dashboard-firstrun-demo.mjs');
+  const dir = tmpdirFor('guard');
+  const first = prepareDemo(dir);
+  const userConfig = '{"agents":["real-agent"],"projects":[],"repositories":[]}\n';
+  writeFileSync(first.configPath, userConfig);
+  const userEvents = '{"event_id":"keep-me"}\n';
+  writeFileSync(first.eventsFile, userEvents);
+
+  assert.throws(() => prepareDemo(dir), /refusing to overwrite existing files/,
+    'a second run without --overwrite must refuse');
+  // Nothing was truncated by the refused run.
+  assert.equal(readFileSync(first.configPath, 'utf8'), userConfig, 'the config file is untouched');
+  assert.equal(readFileSync(first.eventsFile, 'utf8'), userEvents, 'the event log is untouched');
+
+  const forced = prepareDemo(dir, { overwrite: true });
+  assert.deepEqual(JSON.parse(readFileSync(forced.configPath, 'utf8')), DEMO_CONFIG);
+  assert.doesNotMatch(readFileSync(forced.eventsFile, 'utf8'), /keep-me/);
 });

@@ -127,11 +127,12 @@ Two different checks live here, and they prove different things:
   the *served* page in a DOM: `FIRST-RUN-4` runs the served `dashboard/app.js`
   against the fixture and asserts the rendered table cells, `FIRST-RUN-5`
   asserts the rendered page says a missing source is unavailable rather than
-  showing an empty table, `FIRST-RUN-6`/`FIRST-RUN-7` cover the fixture script
-  itself. Those two render tests need the `jsdom` development dependency
-  (`npm ci`) and are skipped with a visible reason without it. `FIRST-RUN-1`
-  through `FIRST-RUN-3` are **API** tests: they reach the server over a Unix
-  socket and assert payloads, not rendered HTML.
+  showing an empty table, `FIRST-RUN-6` through `FIRST-RUN-9` cover the fixture
+  script itself: the printed commands, their shell quoting, and the refusal to
+  overwrite existing files. Those two render tests need the `jsdom` development
+  dependency (`npm ci`) and are skipped with a visible reason without it.
+  `FIRST-RUN-1` through `FIRST-RUN-3` are **API** tests: they reach the server
+  over a Unix socket and assert payloads, not rendered HTML.
 
 Manual recipe. Write the deterministic fixture (one config file, one event
 file, one blocked row) somewhere permanent, then start the dashboard with the
@@ -141,16 +142,24 @@ commands the script prints:
 cd /absolute/path/to/garden-hub
 node tools/ghub-dashboard-firstrun-demo.mjs /absolute/path/to/garden-hub-demo
 # prints the four GHUB_* settings and the node command; run them, e.g.
-GHUB_DASHBOARD_CONFIG=/absolute/path/to/garden-hub-demo/dashboard.json \
-GHUB_WORK_DB=/absolute/path/to/garden-hub-demo/works.db \
-GHUB_EVENTS_DIR=/absolute/path/to/garden-hub-demo/events \
-GHUB_DASHBOARD_PORT=47820 \
+GHUB_DASHBOARD_CONFIG='/absolute/path/to/garden-hub-demo/dashboard.json' \
+GHUB_WORK_DB='/absolute/path/to/garden-hub-demo/works.db' \
+GHUB_EVENTS_DIR='/absolute/path/to/garden-hub-demo/events' \
+GHUB_DASHBOARD_PORT='47820' \
   node tools/ghub-dashboard.mjs
 ```
 
 The script writes only `dashboard.json`, `events/events-2026-12.jsonl` and the
-one documented row in `works.db`; it leaves any other row alone, so it is safe
-to re-run. The dashboard still binds loopback only and stays read-only.
+one documented row in `works.db`. It prints every value single-quoted, so a
+directory with spaces works and a path containing `$(...)` stays data instead
+of running a command — copy the block exactly as printed.
+
+The script refuses to run if any of those three files already exists, so
+pointing it at a directory that holds your real config or event log cannot
+truncate it. To refresh the fixture files in place, pass `--overwrite`; even
+then only the one documented row in `works.db` is replaced and every other row
+is kept, so the database is safe to reuse. The dashboard still binds loopback
+only and stays read-only.
 
 Open `http://127.0.0.1:47820/` in a browser and check the Floor view:
 

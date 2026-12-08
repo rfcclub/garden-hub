@@ -11,8 +11,14 @@
 // The fixture is inert data: one configured repository, one agent, one project,
 // one blocked row whose reason matches the owner-actionable rule. Nothing here
 // reaches the network, and the dashboard it points at stays read-only.
+//
+// The script refuses to touch a directory that already holds any of those three
+// files unless you pass --overwrite, so pointing it at real data cannot wipe a
+// config or an event log by accident. With --overwrite the fixture files are
+// rewritten and only the one documented row in works.db is replaced; other rows
+// in that database are kept.
 
-import { mkdirSync, realpathSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, realpathSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
@@ -41,25 +47,44 @@ function demoEvents() {
   ];
 }
 
+// POSIX shell quoting: inside single quotes every byte is literal, and an
+// embedded single quote is written as '\''. Paths come from the command line and
+// are printed for a reader to copy, so an unquoted path containing a space would
+// break the recipe and one containing `$(...)` would run a command.
+export function shellQuote(value) {
+  return `'${String(value).split("'").join("'\\''")}'`;
+}
+
 /**
  * Write the fixture into `directory` and return the paths the dashboard reads.
- * Existing fixture files are replaced; nothing outside those three files is
- * touched, so pointing this at a directory that already holds data is refused
- * by the caller's checks rather than silently wiped.
+ * Existing fixture files are refused unless `overwrite` is set, so this can be
+ * pointed at a directory of real data without silently truncating it.
  */
-export function prepareDemo(directory) {
+export function prepareDemo(directory, { overwrite = false } = {}) {
   const dir = resolve(directory);
-  mkdirSync(dir, { recursive: true });
   const configPath = resolve(dir, 'dashboard.json');
   const dbPath = resolve(dir, 'works.db');
   const eventsDir = resolve(dir, 'events');
+  const eventsFile = resolve(eventsDir, DEMO_EVENTS_FILE);
+
+  const existing = [configPath, dbPath, eventsFile].filter((path) => existsSync(path));
+  if (existing.length > 0 && !overwrite) {
+    throw new Error(
+      `refusing to overwrite existing files: ${existing.join(', ')};`
+        + ' choose an empty directory or pass --overwrite',
+    );
+  }
+
+  mkdirSync(dir, { recursive: true });
   mkdirSync(eventsDir, { recursive: true });
 
-  writeFileSync(configPath, JSON.stringify(DEMO_CONFIG, null, 2) + '\n');
+  const flags = { flag: overwrite ? 'w' : 'wx' };
+  writeFileSync(configPath, JSON.stringify(DEMO_CONFIG, null, 2) + '\n', flags);
   const events = demoEvents();
   writeFileSync(
-    resolve(eventsDir, DEMO_EVENTS_FILE),
+    eventsFile,
     events.map((event) => JSON.stringify(event)).join('\n') + '\n',
+    flags,
   );
 
   const db = new DatabaseSync(dbPath);
@@ -78,28 +103,40 @@ export function prepareDemo(directory) {
     db.close();
   }
 
-  return { dir, configPath, dbPath, eventsDir, eventsFile: resolve(eventsDir, DEMO_EVENTS_FILE) };
+  return { dir, configPath, dbPath, eventsDir, eventsFile };
 }
 
 /** The commands the README tells a reader to run, with this fixture's paths. */
 export function demoCommands(paths, port = process.env.GHUB_DASHBOARD_PORT || '47820') {
   return [
-    `GHUB_DASHBOARD_CONFIG=${paths.configPath} \\`,
-    `GHUB_WORK_DB=${paths.dbPath} \\`,
-    `GHUB_EVENTS_DIR=${paths.eventsDir} \\`,
-    `GHUB_DASHBOARD_PORT=${port} \\`,
+    `GHUB_DASHBOARD_CONFIG=${shellQuote(paths.configPath)} \\`,
+    `GHUB_WORK_DB=${shellQuote(paths.dbPath)} \\`,
+    `GHUB_EVENTS_DIR=${shellQuote(paths.eventsDir)} \\`,
+    `GHUB_DASHBOARD_PORT=${shellQuote(port)} \\`,
     '  node tools/ghub-dashboard.mjs',
   ].join('\n');
 }
 
+const USAGE = 'usage: node tools/ghub-dashboard-firstrun-demo.mjs <absolute-directory> [--overwrite]';
+
 function main(argv) {
-  const target = argv[2];
-  if (!target || target.startsWith('-')) {
-    console.error('ghub-dashboard-firstrun-demo: usage: node tools/ghub-dashboard-firstrun-demo.mjs <absolute-directory>');
+  const args = argv.slice(2);
+  const overwrite = args.includes('--overwrite');
+  const positional = args.filter((arg) => arg !== '--overwrite');
+  const target = positional[0];
+  if (!target || target.startsWith('-') || positional.length > 1) {
+    console.error(`ghub-dashboard-firstrun-demo: ${USAGE}`);
     process.exitCode = 2;
     return;
   }
-  const paths = prepareDemo(target);
+  let paths;
+  try {
+    paths = prepareDemo(target, { overwrite });
+  } catch (error) {
+    console.error(`ghub-dashboard-firstrun-demo: ${error.message}`);
+    process.exitCode = 1;
+    return;
+  }
   console.log(`Garden Hub first-run fixture written to ${paths.dir}`);
   console.log('');
   console.log('Start the dashboard from this checkout:');
