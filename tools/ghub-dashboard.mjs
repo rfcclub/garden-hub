@@ -19,11 +19,13 @@ import { createGithubReader, GithubInputError } from './ghub-dashboard-github.mj
 // https://github.com/<owner>/<name>/pull/<number> for a configured repository.
 
 import { createServer } from 'node:http';
+import { timingSafeEqual } from 'node:crypto';
 import { readFileSync, realpathSync, statSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import { pageEvents, storeDir } from './ghub-log.mjs';
+import { createEventLogSessionSource, readSessions, unsupportedCapabilities } from './ghub-sessions.mjs';
 
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
 const DASHBOARD_DIR = join(ROOT, 'dashboard');
@@ -59,6 +61,7 @@ const PAGE_LIMIT_PATTERN = /^(?:[1-9]|[1-9][0-9]|100)$/;
 const CURSOR_PATTERN = /^[A-Za-z0-9_-]+$/;
 const REPOSITORY_PATTERN = /^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/;
 const DEFAULT_QUEUE_STALE_SECONDS = 3600;
+const DEFAULT_SESSION_STALE_SECONDS = 900;
 // Keep seconds * 1000 within the browser timer's signed 32-bit limit.
 const DEFAULT_QUEUE_REFRESH_SECONDS = 60;
 const MAX_QUEUE_REFRESH_SECONDS = 2147483;
@@ -116,6 +119,12 @@ function ownerActionableList(value) {
   });
 }
 
+function sessionStaleAfterSeconds(value) {
+  if (value === undefined) return DEFAULT_SESSION_STALE_SECONDS;
+  if (!Number.isSafeInteger(value) || value <= 0) fail('sessionStaleAfterSeconds must be a positive whole number of seconds');
+  return value;
+}
+
 function queueStaleAfterSeconds(value) {
   if (value === undefined) return DEFAULT_QUEUE_STALE_SECONDS;
   if (!Number.isSafeInteger(value) || value <= 0) fail('queueStaleAfterSeconds must be a positive whole number of seconds');
@@ -135,7 +144,8 @@ export function normalizeConfig(raw) {
   if (raw === undefined || raw === null) {
     return {
       agents: [], projects: [], repositories: [], eventTypes: [], blockedReasons: [],
-      ownerActionable: [], queueStaleAfterSeconds: DEFAULT_QUEUE_STALE_SECONDS,
+      ownerActionable: [], harnesses: [], sessionStaleAfterSeconds: DEFAULT_SESSION_STALE_SECONDS,
+      queueStaleAfterSeconds: DEFAULT_QUEUE_STALE_SECONDS,
       queueRefreshSeconds: DEFAULT_QUEUE_REFRESH_SECONDS,
     };
   }
@@ -145,6 +155,8 @@ export function normalizeConfig(raw) {
     projects: stringList(raw.projects, 'projects'),
     repositories: stringList(raw.repositories, 'repositories'),
     eventTypes: stringList(raw.eventTypes, 'eventTypes'),
+    harnesses: stringList(raw.harnesses, 'harnesses'),
+    sessionStaleAfterSeconds: sessionStaleAfterSeconds(raw.sessionStaleAfterSeconds),
     blockedReasons: blockedReasonList(raw.blockedReasons),
     ownerActionable: ownerActionableList(raw.ownerActionable),
     queueStaleAfterSeconds: queueStaleAfterSeconds(raw.queueStaleAfterSeconds),
@@ -188,6 +200,8 @@ function compileConfig(raw) {
     repositories: config.repositories,
     repositoryLabels: lower(config.repositories),
     eventTypes: new Set(config.eventTypes),
+    harnesses: lower(config.harnesses),
+    sessionStaleAfterSeconds: config.sessionStaleAfterSeconds,
     blockedReasons: config.blockedReasons.map(({ pattern, label }) => ({ regex: new RegExp(pattern), label })),
     ownerActionable: config.ownerActionable.map((pattern) => new RegExp(pattern)),
     queueStaleAfterSeconds: config.queueStaleAfterSeconds,
@@ -525,11 +539,35 @@ function readWorksCursor(cursor) {
   return { instant, issue: decoded.issue, rowid: decoded.rowid };
 }
 
+// The Host header carries the port the browser actually reached; an Origin
+// with a different port is a different origin, even on loopback.
+function portOf(value) {
+  const match = /(?:^|:)([0-9]{1,5})$/.exec(value);
+  return match ? match[1] : null;
+}
+
+function tokenMatches(header, token) {
+  if (typeof header !== 'string' || typeof token !== 'string' || token === '') return false;
+  const match = /^Bearer ([^\s]+)$/.exec(header);
+  if (!match) return false;
+  const given = Buffer.from(match[1]);
+  const expected = Buffer.from(token);
+  if (given.length !== expected.length) return false;
+  return timingSafeEqual(given, expected);
+}
+
 export function createDashboardServer(options = {}) {
-  const { config: rawConfig, configPath, dbPath, eventsDir, githubRunner } = options;
+  const {
+    config: rawConfig, configPath, dbPath, eventsDir, githubRunner,
+    sessionToken = process.env.GHUB_DASHBOARD_TOKEN || undefined,
+    sessionSource: injectedSource, sessionStaleAfterSeconds: injectedStale, now,
+  } = options;
   const config = compileConfig(configPath ? loadConfigFile(configPath) : rawConfig);
   const store = eventsDir ?? storeDir();
   const github = createGithubReader({ repositories: config.repositories, run: githubRunner });
+  const clock = typeof now === 'function' ? now : () => new Date();
+  const sessionSource = injectedSource ?? createEventLogSessionSource({ dir: store });
+  const sessionStale = injectedStale ?? config.sessionStaleAfterSeconds;
 
   return createServer((req, res) => {
     const host = req.headers.host;
@@ -594,6 +632,38 @@ export function createDashboardServer(options = {}) {
         result => json(res, 200, result),
         error => json(res, error instanceof GithubInputError ? error.status : 503,
           { error: error instanceof GithubInputError ? 'Invalid request' : 'GitHub data unavailable' }),
+      );
+    }
+
+    if (url.pathname === '/api/sessions') {
+      // The loopback Host/Origin check above is not authentication. Without a
+      // configured token there is no authenticated host, so the route reports
+      // the capability unsupported instead of serving sessions.
+      if (typeof sessionToken !== 'string' || sessionToken === '') {
+        return json(res, 503, {
+          error: 'Sessions require an authenticated host',
+          unsupported: unsupportedCapabilities(),
+        });
+      }
+      if (!tokenMatches(req.headers.authorization, sessionToken)) {
+        return json(res, 401, { error: 'Unauthorized' }, { 'WWW-Authenticate': 'Bearer' });
+      }
+      const hostPort = portOf(host);
+      if (origin !== undefined && portOf(origin) !== hostPort) {
+        return json(res, 400, { error: 'Origin does not match this host' });
+      }
+      return void readSessions({
+        sessionSource,
+        now: clock(),
+        staleAfterSeconds: sessionStale,
+        harnesses: config.harnesses,
+      }).then(
+        result => json(res, 200, result),
+        error => json(res, 200, error && error.sessions ? error : {
+          source: 'unavailable', adapter: null, observed_at: null, complete: false,
+          incomplete_reasons: ['source-unavailable'], sessions: [],
+          unsupported: unsupportedCapabilities(),
+        }),
       );
     }
 
