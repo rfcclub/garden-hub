@@ -65,8 +65,19 @@ const MAX_QUEUE_REFRESH_SECONDS = 2147483;
 
 // --- configuration --------------------------------------------------------
 
+// A configuration error's message is printed verbatim on stderr before the
+// process exits, so it names the offending field but never echoes the
+// configured value: those are allowlist entries the operator may not want in
+// a log or terminal scrollback.
+class DashboardConfigError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = 'DashboardConfigError';
+  }
+}
+
 function fail(message) {
-  throw new Error(`dashboard configuration: ${message}`);
+  throw new DashboardConfigError(message);
 }
 
 function stringList(value, field) {
@@ -99,7 +110,7 @@ function blockedReasonList(value) {
       // Keep the compiled expression reachable for the server.
       new RegExp(pattern); // eslint-disable-line no-new
     } catch {
-      fail(`blockedReasons pattern is not a valid regular expression: ${pattern}`);
+      fail('blockedReasons pattern is not a valid regular expression');
     }
     return { pattern, label };
   });
@@ -157,19 +168,27 @@ export function loadConfigFile(path) {
   try {
     text = readFileSync(path, 'utf8');
   } catch {
-    throw new Error('dashboard configuration: cannot read configuration file');
+    throw new DashboardConfigError('the configuration file cannot be read');
   }
   let raw;
   try {
     raw = JSON.parse(text);
   } catch {
-    throw new Error('dashboard configuration: configuration file is not valid JSON');
+    throw new DashboardConfigError('the configuration file is not valid JSON');
   }
-  const config = normalizeConfig(raw);
-  for (const repository of config.repositories) {
-    if (!REPOSITORY_PATTERN.test(repository)) {
-      fail(`repositories entries must look like "owner/name": ${repository}`);
+  let config;
+  try {
+    config = normalizeConfig(raw);
+    for (const repository of config.repositories) {
+      if (!REPOSITORY_PATTERN.test(repository)) {
+        fail('repositories entries must look like "owner/name"');
+      }
     }
+  } catch (error) {
+    if (error instanceof DashboardConfigError) {
+      throw new DashboardConfigError(`the configuration file is invalid: ${error.message}`);
+    }
+    throw error;
   }
   return config;
 }
@@ -178,7 +197,7 @@ function compileConfig(raw) {
   const config = normalizeConfig(raw);
   for (const repository of config.repositories) {
     if (!REPOSITORY_PATTERN.test(repository)) {
-      fail(`repositories entries must look like "owner/name": ${repository}`);
+      fail('repositories entries must look like "owner/name"');
     }
   }
   const lower = (list) => new Map(list.map((value) => [value.toLowerCase(), value]));
@@ -677,16 +696,32 @@ if (main) {
     console.error('Garden Hub dashboard: invalid port');
     process.exitCode = 1;
   } else {
-    createDashboardServer({
-      configPath: process.env.GHUB_DASHBOARD_CONFIG || undefined,
-      dbPath: process.env.GHUB_WORK_DB || undefined,
-    })
-      .listen(port, '127.0.0.1', function ready() {
-        console.log(`Garden Hub dashboard: http://127.0.0.1:${this.address().port}/`);
-      })
-      .on('error', () => {
-        console.error('Garden Hub dashboard could not start on loopback');
-        process.exitCode = 1;
+    let server;
+    let configError = null;
+    try {
+      server = createDashboardServer({
+        configPath: process.env.GHUB_DASHBOARD_CONFIG || undefined,
+        dbPath: process.env.GHUB_WORK_DB || undefined,
       });
+    } catch (error) {
+      // A first run fails here when the configuration file is missing,
+      // unparseable or invalid. Report the one-line cause instead of an
+      // uncaught throw and a module stack trace, and never print a URL.
+      if (!(error instanceof DashboardConfigError)) throw error;
+      configError = error;
+    }
+    if (configError) {
+      console.error(`Garden Hub dashboard: ${configError.message}`);
+      process.exitCode = 1;
+    } else {
+      server
+        .listen(port, '127.0.0.1', function ready() {
+          console.log(`Garden Hub dashboard: http://127.0.0.1:${this.address().port}/`);
+        })
+        .on('error', () => {
+          console.error('Garden Hub dashboard could not start on loopback');
+          process.exitCode = 1;
+        });
+    }
   }
 }
