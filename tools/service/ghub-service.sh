@@ -101,59 +101,80 @@ agent_path() {
 # no portable flock, so the directory is the lock.
 LOCK_NAME=".ghub-service.lock"
 LOCK_DIR=""
-
 release_lock() {
   if [ -n "${LOCK_DIR}" ]; then
-    rm -f "${LOCK_DIR}/pid" 2>/dev/null || true
-    rmdir "${LOCK_DIR}" 2>/dev/null || true
+    # Only release a lock that is still ours: never let a late trap delete a
+    # successor's lock. The old code removed the pid file and then removed the
+    # directory, so it deleted whatever lock was there at exit.
+    if [ "$(cat "${LOCK_DIR}/pid" 2>/dev/null || true)" = "$$" ]; then
+      rm -f "${LOCK_DIR}/pid" 2>/dev/null || true
+      rmdir "${LOCK_DIR}" 2>/dev/null || true
+    fi
     LOCK_DIR=""
   fi
 }
-
-# The lock must not outlive the run that took it, including on `die`.
 trap release_lock EXIT
-
-# A pid that is gone, or a lock that never got a pid written, is stale: the
-# holder died. Anything else means another run is working and this one refuses.
 lock_is_stale() {
   local dir="$1" pid
   pid="$(cat "${dir}/pid" 2>/dev/null || true)"
   case "${pid}" in
     ''|*[!0-9]*)
-      # The holder may be between `mkdir` and writing the pid; give it a moment
-      # before treating an empty lock as abandoned.
       sleep 0.2
       pid="$(cat "${dir}/pid" 2>/dev/null || true)"
       case "${pid}" in
-        ''|*[!0-9]*) return 0 ;;  # still empty: abandoned
+        ''|*[!0-9]*) return 0 ;;
         *) kill -0 "${pid}" 2>/dev/null && return 1 || return 0 ;;
       esac
       ;;
     *) kill -0 "${pid}" 2>/dev/null && return 1 || return 0 ;;
   esac
 }
-
+_write_own_pid() {  # $1 = dir; fails if the dir is not ours
+  printf '%s\n' "$$" > "$1/pid" ||
+    { rmdir "$1" 2>/dev/null || true; die "cannot write the lock pid in $1"; }
+  if [ "$(cat "$1/pid" 2>/dev/null || true)" != "$$" ]; then
+    die "lost the lock to another run while writing $1/pid; refusing to continue"
+  fi
+  LOCK_DIR="$1"
+}
 acquire_lock() {
-  local dir pid
+  local dir grave attempt ino
+  require_home
   dir="$(agent_dir)/${LOCK_NAME}"
-  if mkdir "${dir}" 2>/dev/null; then
-    printf '%s\n' "$$" > "${dir}/pid" ||
-      { rmdir "${dir}" 2>/dev/null || true; die "cannot write the lock pid in ${dir}"; }
-    LOCK_DIR="${dir}"
-    return 0
-  fi
-  if lock_is_stale "${dir}"; then
-    pid="$(cat "${dir}/pid" 2>/dev/null || true)"
-    rm -f "${dir}/pid" 2>/dev/null || true
-    rmdir "${dir}" 2>/dev/null || die "cannot clear the stale lock ${dir}; remove it by hand"
-    mkdir "${dir}" 2>/dev/null ||
-      die "another ghub-service run is in progress (${dir}); refusing to continue"
-    printf '%s\n' "$$" > "${dir}/pid" ||
-      { rmdir "${dir}" 2>/dev/null || true; die "cannot write the lock pid in ${dir}"; }
-    LOCK_DIR="${dir}"
-    return 0
-  fi
-  die "another ghub-service run is in progress (pid $(cat "${dir}/pid" 2>/dev/null || echo unknown)); refusing to continue"
+  # The lock lives beside the plist, so the parent must exist first: on a fresh
+  # machine `uninstall` died here with "cannot clear the stale lock" because
+  # `mkdir` could not create the lock inside a directory that did not exist.
+  mkdir -p "$(agent_dir)" 2>/dev/null ||
+    die "cannot create $(agent_dir); refusing to continue"
+  for attempt in 1 2 3 4 5; do
+    if mkdir "${dir}" 2>/dev/null; then _write_own_pid "${dir}"; return 0; fi
+    lock_is_stale "${dir}" || break
+    # Stale takeover is itself a critical section. Two runs that both judged
+    # the lock stale used to race here (rmdir one's lock, then mkdir its own),
+    # and the owner's finding was that both then entered the protected work.
+    # A second mkdir-based token serialises exactly the reclaimers; the winner
+    # clears the stale lock and loops back to an ordinary mkdir, so the lock is
+    # only ever created by one plain atomic mkdir.
+    reclaim="${dir}.reclaim"
+    if mkdir "${reclaim}" 2>/dev/null; then
+      printf '%s\n' "$$" > "${reclaim}/pid" 2>/dev/null || true
+      if lock_is_stale "${dir}"; then   # re-check under the reclaim token
+        ino="$(ls -di "${dir}" 2>/dev/null | awk '{print $1}')"
+        grave="${dir}.stale.$$"
+        if [ -n "${ino}" ] && mv "${dir}" "${grave}" 2>/dev/null; then
+          rm -rf "${grave}" 2>/dev/null || true
+        fi
+      fi
+      rm -f "${reclaim}/pid" 2>/dev/null || true
+      rmdir "${reclaim}" 2>/dev/null || true
+    else
+      # A crashed reclaimer could leave the token behind; clear it only if its
+      # owner is gone.
+      lock_is_stale "${reclaim}" && { rm -rf "${reclaim}" 2>/dev/null || true; }
+      sleep 0.05
+    fi
+  done
+  die "another ghub-service run is in progress $(cat "${dir}/pid" 2>/dev/null || echo "(no pid)"); refusing to continue"
 }
 
 # The port the agent was actually installed with. `status` asks the running
