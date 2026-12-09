@@ -11,7 +11,8 @@ delete) in a trusted Hub interface using an enrolled WebAuthn passkey. Hub
 generates a fresh random, short-lived challenge and records it against a
 versioned authorization ID, a SHA-256 digest of the exact instruction bytes,
 the action, intended receiver key ID and expiry. The interface displays the
-same command and recipient associated with that challenge. Hub verifies the
+same command, recipient and complete resolved action and parameters associated
+with that challenge. Hub verifies the
 authenticator's assertion against the pinned public credential, expected
 challenge, exact origin and relying-party ID, requiring user verification.
 Only then does it atomically consume the challenge and sign a token carrying
@@ -29,17 +30,67 @@ when it would require owner authorization. Free-form shell text cannot safely
 be classified as harmless merely by a keyword scan: indirect operations and
 delegated side effects remain outside any such simple classifier. This change
 does not grant permission to execute an operation or replace an existing
-approval policy. Until an executor provides this boundary, the relay protocol
-alone does not enforce approval of that executor's actions.
+approval policy. No existing executor is selected by this draft. Real-action
+authorization stays unavailable until a specific executor implements and
+passes independent tests for this boundary; a successful relay confirmation
+alone is not permission to execute an operation.
+
+The executor contract is a strict `ActionV1` object containing `domain`
+(`ghub.owner-relay.action.v1`), `version` (1), `executor_id`, `kind`
+and `parameters`. The executor owns an allowlist of
+operations and an exact parameter schema for each kind, including the resolved
+target and any version or revision that affects the action. It derives the
+object independently from the operation it will actually perform, then compares
+the SHA-256 digest of its canonical bytes to the owner-approved binding at the
+execution boundary. The protected confirmation interface displays that same
+resolved action and its complete parameters; the issued token binds its digest.
+The executor rejects unknown fields, kinds, executors, or parameter
+types, and does not fill defaults or accept implicit conversions from the relay.
+`ActionV1` is encoded as UTF-8 using RFC 8785 JSON Canonicalization Scheme
+(JCS): input with duplicate object names or invalid Unicode is rejected. Each
+executor and kind needs a separately reviewed concrete schema before it can be
+enabled. The executor must enforce the checked target and revision atomically
+with the operation, or revalidate them at an equivalent protected boundary:
+changes between approval and execution deny the action. This contract does not
+classify arbitrary shell text as safe.
 
 The receiver sends the token, the instruction bytes, a fresh unpredictable
 challenge and a receiver signature over the request. The authority validates
 the Hub token signature, owner-approved bindings, receiver signature and expiry
 before atomically consuming the nonce. It returns a Hub-signed confirmation
-bound to the token digest, instruction digest, receiver and challenge. The
+bound to the SHA-256 digest of the complete receiver transcript and token
+digest, without including the raw token. The
 receiver verifies the signature and all bindings before attributing the message
-to the owner. Canonical encodings are versioned and domain separated; no text
-normalization, trimming or implicit conversion changes the hashed bytes.
+to the owner.
+
+The receiver signs exactly the UTF-8 RFC 8785 JCS encoding of this strict
+`ReceiverProofV1` object; duplicate names, unknown fields, invalid Unicode,
+implicit coercions and noncanonical input are rejected:
+
+```json
+{
+  "domain": "ghub.owner-relay.receiver-proof.v1",
+  "version": 1,
+  "audience": "the configured authority identifier",
+  "token_digest": "lowercase hex SHA-256 of the exact issued token bytes",
+  "instruction_digest": "lowercase hex SHA-256 of the exact instruction bytes",
+  "action_digest": "lowercase hex SHA-256 of the canonical ActionV1 bytes",
+  "receiver_key_id": "the registered intended receiver key identifier",
+  "challenge": "unpadded base64url of a fresh random 32-byte receiver challenge",
+  "expires_at": "the token expiry as a decimal Unix-seconds string"
+}
+```
+
+The quoted values describe the required types and are not literal credentials.
+The expiry is a nonnegative decimal integer with no leading zeros except `0`.
+The authority checks the audience, expiry, action and receiver key against its
+trusted authorization record and the issued token, not against relay claims.
+It verifies the signature using the registered key and its fixed algorithm;
+the caller cannot select the algorithm. The receiver checks the Hub's signed
+response against its own fresh challenge and all of these bindings. Text is
+hashed as the exact bytes approved, without normalization, trimming or implicit
+conversion. Every transcript field is covered by a mutation test, including
+the domain and version, and an invalid proof does not spend the token.
 
 The authority's owner-credential registry, receiver-key registry, signing key and
 ledger are trusted inputs. In a real installation the relay must not be able to
@@ -65,8 +116,9 @@ assumed from the existing process actor name.
   ceremony and receiver proof checks, attestation issuance, and signed online
   confirmations.
 - An owner-facing WebAuthn registration and confirmation interface, integrated
-  only with a protected Hub origin. Trusted first-passkey enrollment, recovery,
-  replacement, and revocation must be specified and verified before live use.
+  only with a protected Hub origin. First enrollment uses the independently
+  provisioned bootstrap authority described below; recovery, replacement and
+  revocation also require separately reviewed owner-controlled procedures.
 - `tools/ghub-owner-relay-store.mjs`: a dedicated SQLite ledger with unique
   authorization IDs and token nonces; issuance and consumption use atomic
   transactions and durable commits. A database error denies confirmation.
@@ -94,10 +146,40 @@ enable this flow until that property is established for the chosen
 authenticator, or the owner explicitly changes the requirement. No live trust
 claim is made until the selected device and deployment are tested.
 
+## Enrollment and device acceptance prerequisites
+
+An empty credential registry does not authorize its first caller. Registration
+and real-action authorization default to unavailable. A separate, reviewed
+owner-controlled out-of-band bootstrap must provision a high-entropy,
+single-use, expiring enrollment capability to the independently protected
+authority; its delivery and storage must be inaccessible to the relay. Its
+consumption and the registry's empty-to-enrolled transition must commit
+atomically, so simultaneous attempts have at most one authorized winner. The
+capability is not put in logs, URLs, command lines or public artifacts. This
+draft identifies no existing owner-authenticated channel or protected
+provisioning mechanism: until one is selected, implemented and independently
+verified, no production first-enrollment endpoint may be enabled. Replacement,
+recovery and revocation remain unavailable until their own owner-controlled
+procedures have equivalent evidence; an empty or lost registry is not consent.
+
+Live acceptance requires evidence for the actual enrolled credential and
+deployment, separate from synthetic WebAuthn tests. Verify the registration
+challenge, RP ID, origin, credential binding and attestation chain against an
+independently maintained, reviewed trust policy; check authenticator metadata
+and certification or equivalent independent evidence sufficient to establish
+hardware protection and device binding for the selected credential. Record a
+reviewable acceptance decision without publishing credential or device secrets.
+Unknown, absent, self-only, untrusted, revoked or insufficient attestation or
+metadata, a backup-eligible credential, or inability to verify the deployment's
+isolation leaves the feature disabled. A backup flag or biometric prompt alone
+does not establish hardware protection or non-exportability. Where a platform
+does not provide sufficient evidence, that platform is not accepted under this
+requirement; synthetic authenticators prove verifier behavior only.
+
 ## Data Model
 
 The dedicated ledger stores each random challenge and its authorization ID,
-action, token nonce, instruction digest, receiver key ID, expiry and
+action digest, token nonce, instruction digest, receiver key ID, expiry and
 consumption state, plus public credential data and authenticator counters as
 needed for WebAuthn. Raw instructions and private keys are not persisted in
 the ledger. Unique constraints and transactions ensure a second process
@@ -112,13 +194,18 @@ nonce spent; this is at-most-once confirmation, not exactly-once execution.
 
 | Scenario | Test |
 |----------|------|
-| Passkey ceremony, exact binding, duplicate challenge | Real WebAuthn verification with synthetic authenticators, a trusted test origin and an isolated ledger |
-| Receiver proof, exact bytes, expiry, forgery | The same test against the real authority and client helpers |
+| First enrollment, attacker race, replacement, recovery | Synthetic capability and independent processes against the real registry boundary; empty registry alone never grants authority |
+| Passkey ceremony, exact binding, duplicate challenge | Real WebAuthn verification with synthetic authenticators, a trusted test origin and an isolated ledger; not device-acceptance evidence |
+| Physical credential and deployment acceptance | Independently reviewed evidence for the actual authenticator, credential and protected deployment; fail closed when evidence is unavailable |
+| Executor action binding | Real selected executor with strict schemas: action A cannot authorize B, a changed parameter or changed resolved target |
+| Receiver proof, exact bytes, expiry, forgery | The real authority and client helpers; independently mutate every ReceiverProofV1 field and verify rejection without nonce consumption |
 | Restart, races, persistence errors and lost response | Separate processes and a temporary ledger; a fault-injected storage boundary |
 | Unreachable Hub, forged response, ordinary messages, logging | The real client boundary with local transport and synthetic data |
 
-Tests must assert observable outcomes; a setup failure, skipped test or timeout
-is not RED evidence. No test uses live keys, the running Hub, or real messages.
+Automated tests must assert observable outcomes; a setup failure, skipped test
+or timeout is not RED evidence. They use no live keys, running Hub or real
+messages. The separate physical-device and protected-deployment acceptance is
+performed by an authorized operator and is not claimed by this draft.
 
 ## Dependencies
 
@@ -130,6 +217,11 @@ receiver proof and ledger. An HTTPS origin is required outside the browser's
 local secure-context exception, and the relying-party ID and origin must be
 explicitly configured and verified. Neither a phone flow nor a physical device
 has been validated by this draft.
+
+Canonical JSON uses [RFC 8785](https://www.rfc-editor.org/rfc/rfc8785.html).
+Credential attestation and backup eligibility are evaluated against the
+[WebAuthn specification](https://www.w3.org/TR/webauthn-3/), not inferred from
+the presence of a user-verification prompt.
 
 ## Migration
 

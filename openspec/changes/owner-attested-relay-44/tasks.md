@@ -8,8 +8,8 @@
 - [ ] Review a maintained WebAuthn library, its locked dependency graph and
   compatible CI runtimes before selecting an exact version.
 - [ ] Verify that the selected authenticator meets the requested device-bound,
-  hardware-protected credential property before live use; ordinary synchronized
-  passkeys and a biometric prompt alone do not establish that property.
+  hardware-protected credential property using the actual credential and
+  deployment evidence in the design; synthetic tests do not establish it.
 - [ ] Bind each spec scenario to an executable assertion in traceability.
 - [ ] Publish an early draft for review after the public-content guard check.
 
@@ -26,12 +26,19 @@
   missing user verification, wrong origin, RP ID or challenge, changed command,
   duplicate challenge and concurrent or post-restart reuse. Save assertion RED
   on the base before implementing each behavior.
+- [ ] Test that an unauthenticated caller cannot initialize an empty registry,
+  race an authorized synthetic bootstrap, replay its capability, or replace
+  the resulting credential. A valid bootstrap succeeds with healthy storage;
+  capability consumption and first registration must be atomic.
 - [ ] Implement challenge creation and atomic consumption, versioned command
-  binding, WebAuthn verification and the owner confirmation interface. Specify
-  a protected bootstrap, credential replacement and recovery boundary.
-- [ ] Identify and test the executor-owned action policy and exact parameter
-  binding. If no executor can enforce it, keep the feature unavailable for
-  real actions and document that boundary instead of trusting a relay label.
+  binding, WebAuthn verification and the owner confirmation interface. Keep
+  first enrollment disabled until the protected out-of-band bootstrap is
+  selected, implemented and independently verified; also keep replacement and
+  recovery disabled until their separate owner-controlled procedures are ready.
+- [ ] Identify a specific executor and strict per-action schema. Test the real
+  executor derives ActionV1 from the actual operation and rejects action B,
+  altered parameters and changed resolved targets when approval was for A.
+  Until this exists, keep real-action authorization unavailable.
 - [ ] Run the targeted tests and retain the passing output.
 
 ### Task 2: Online confirmation and replay protection
@@ -42,6 +49,9 @@
 - [ ] Add failing tests for authenticated receiver proof, exact instruction
   bytes, expiry, forged tokens, replay, restart and simultaneous separate-process
   verification. Confirm invalid requests do not consume a valid nonce.
+- [ ] Mutate each signed ReceiverProofV1 field independently and reject every
+  altered proof; include wrong audience, key, challenge, expiry, domain and
+  version, and verify the invalid request cannot consume the valid token.
 - [ ] Implement strict request validation, signature verification, a durable
   atomic consume and challenge-bound signed confirmation.
 - [ ] Run the targeted tests; check exactly one process obtains confirmation.

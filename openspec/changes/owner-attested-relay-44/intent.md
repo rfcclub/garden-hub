@@ -84,6 +84,9 @@ transport as transport, not as owner authentication.
   ceremony. This initial flow does not claim proof for unsigned normal messages.
 - The executor cannot treat an operation as low-impact solely because a relay
   labels it that way; an unrecognized operation cannot bypass confirmation.
+- First enrollment, device acceptance and real-action authorization stay
+  unavailable until their independent owner-controlled trust boundaries and
+  acceptance evidence are established.
 - Tests exercise the real verification and persistence boundary with synthetic
   keys and isolated state; documentation identifies deployment prerequisites.
 
@@ -98,8 +101,9 @@ transport as transport, not as owner authentication.
 
 ### Blocking
 
-- Establish trustworthy first-passkey enrollment, a protected confirmation UI,
-  and the independently authenticated receiver boundary before live use.
+- Establish an owner-controlled out-of-band bootstrap, device-bound hardware
+  evidence, a protected confirmation UI, an independently authenticated
+  receiver, and a named executor with a strict action schema before live use.
 
 ### Non-Blocking
 
