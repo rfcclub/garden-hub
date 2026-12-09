@@ -412,6 +412,28 @@ Controls are accepted only from the configured operator in the configured chat; 
 
 One operation runs at a time: a second compact/wrapup/summary reports `busy` without queueing, while normal messages keep flowing. An operation that outlives `deadlineMs` settles as `uncertain` with `deadline-exceeded`, and one interrupted by a restart surfaces as `uncertain` with `interrupted-restart`; neither is retried automatically.
 
+An adapter with a readiness probe can create controls with
+`initialReadiness: 'failed'`, then call `controls.observeChannelReadiness('ready')`
+only after it has evidence the channel is ready for new work. On loss, call
+`controls.observeChannelReadiness('failed', { cause: 'worker-exited' })`
+(use `probe-failed` or `transport-unavailable` when applicable). Without an
+observer, controls keep their previous behaviour. While failed the controller
+does not admit new control commands; ordinary messages stay adapter-owned.
+An admitted operation becomes `uncertain` with `channel-readiness-lost`.
+The controller persists this outcome; if the write fails, it still settles the
+caller as uncertain and reports `persistence: 'write-failed'`. A late result does not overwrite that outcome, change
+local control state, or advance a multi-step control. Readiness returning
+permits a fresh command; it never replays the interrupted one. An adapter
+must supply current observations in order, and must establish that new work is
+safe before reporting ready; the controller cannot cancel or verify remote
+effects.
+
+Each readiness transition emits one content-free diagnostic (JSON on stderr by
+default, or the injected `onDiagnostic` sink): from/to readiness, bounded
+cause, active control type, persistence result, and whether an outcome remains uncertain. This
+adapter boundary does not diagnose the original incident or supervise an
+external worker.
+
 ## Tests
 
 ```sh
