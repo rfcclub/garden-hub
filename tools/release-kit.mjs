@@ -1,7 +1,8 @@
-import { execSync } from 'node:child_process';
-import { existsSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { execSync, execFileSync } from 'node:child_process';
+import { env } from 'node:process';
+import { existsSync, readFileSync, statSync, writeFileSync, unlinkSync, mkdirSync } from 'node:fs';
 import { createHash } from 'node:crypto';
-import { join } from 'node:path';
+import { join, dirname } from 'node:path';
 
 /**
  * Build a versioned release kit tarball and manifest.
@@ -16,20 +17,26 @@ export function buildReleaseKit({ workdir, version }) {
     throw new Error(`version mismatch: requested ${version}, package.json has ${packageJson.version}`);
   }
 
-  // 2. Detect uncommitted changes in the workdir.
+  // 2. Clean any previous own artifacts so reruns are not flagged dirty.
+  const manifestPath = join(workdir, `garden-hub-${version}.manifest.json`);
+  const tarPath = join(workdir, `garden-hub-${version}.tar.gz`);
+  for (const p of [manifestPath, tarPath]) {
+    if (existsSync(p)) unlinkSync(p);
+  }
+
+  // 3. Detect uncommitted changes in the workdir.
   const status = execSync('git status --porcelain', { cwd: workdir, encoding: 'utf8' }).trim();
   if (status.length > 0) {
     throw new Error(`dirty tree: uncommitted changes detected\n${status}`);
   }
 
-  // 3. Collect tracked files from the current tree.
+  // 4. Collect tracked files from the current tree.
   const trackedRaw = execSync('git ls-files', { cwd: workdir, encoding: 'utf8' });
   const tracked = trackedRaw.split('\n').filter((path) => path.length > 0);
 
-  // 4. Build manifest entries.
+  // 5. Build manifest entries (omit per-build timestamp for reproducibility).
   const manifest = {
     version,
-    generatedAt: new Date().toISOString(),
     files: tracked.map((path) => {
       const full = join(workdir, path);
       const data = readFileSync(full);
@@ -41,16 +48,27 @@ export function buildReleaseKit({ workdir, version }) {
     }),
   };
 
-  // 5. Write manifest.
-  const manifestPath = join(workdir, `garden-hub-${version}.manifest.json`);
-  writeFileSync(manifestPath, JSON.stringify(manifest, null, 2));
+  // 6. Write manifest outside the checked tree to avoid dirty reruns.
+  const outdir = join(workdir, '.release-out');
+  mkdirSync(outdir, { recursive: true });
+  const outManifestPath = join(outdir, `garden-hub-${version}.manifest.json`);
+  writeFileSync(outManifestPath, JSON.stringify(manifest, null, 2));
 
-  // 6. Create tar.gz archive with deterministic ordering.
-  const tarPath = join(workdir, `garden-hub-${version}.tar.gz`);
+  // 7. Create deterministic tar.gz archive with fixed mtime and gzip timestamp.
+  const outTarPath = join(outdir, `garden-hub-${version}.tar.gz`);
   const sorted = [...tracked].sort();
-  const manifestRel = manifestPath.slice(workdir.length + 1);
-  const tarCommand = `tar -czf ${JSON.stringify(tarPath)} -C ${JSON.stringify(workdir)} ${[...sorted, manifestRel].map(JSON.stringify).join(' ')}`;
-  execSync(tarCommand, { cwd: workdir, encoding: 'utf8' });
+  const manifestRel = outManifestPath.slice(outdir.length + 1);
+  execFileSync('tar', [
+    '-czf',
+    outTarPath,
+    '-C',
+    workdir,
+    '--mtime=@0',
+    '-I',
+    env.GZIP ?? 'gzip -n',
+    ...sorted,
+    manifestRel,
+  ], { cwd: outdir });
 
-  return { tarPath, manifestPath };
+  return { tarPath: outTarPath, manifestPath: outManifestPath };
 }
