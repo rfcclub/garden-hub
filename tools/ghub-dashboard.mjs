@@ -24,6 +24,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import { pageEvents, storeDir } from './ghub-log.mjs';
+import { createAssignmentApi } from './ghub-assignment-api.mjs';
 
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
 const DASHBOARD_DIR = join(ROOT, 'dashboard');
@@ -545,10 +546,26 @@ function readWorksCursor(cursor) {
 }
 
 export function createDashboardServer(options = {}) {
-  const { config: rawConfig, configPath, dbPath, eventsDir, githubRunner } = options;
+  const {
+    config: rawConfig,
+    configPath,
+    dbPath,
+    eventsDir,
+    githubRunner,
+    assignmentsDir,
+    assignmentIdentities,
+    staleAfterSeconds,
+    now,
+  } = options;
   const config = compileConfig(configPath ? loadConfigFile(configPath) : rawConfig);
   const store = eventsDir ?? storeDir();
   const github = createGithubReader({ repositories: config.repositories, run: githubRunner });
+  const assignments = createAssignmentApi({
+    stateRoot: assignmentsDir,
+    identities: assignmentIdentities,
+    ...(staleAfterSeconds === undefined ? {} : { staleAfterSeconds }),
+    ...(now === undefined ? {} : { now }),
+  });
 
   return createServer((req, res) => {
     const host = req.headers.host;
@@ -559,15 +576,21 @@ export function createDashboardServer(options = {}) {
     if (origin !== undefined && !ORIGIN_PATTERN.test(origin)) {
       return json(res, 403, { error: 'Forbidden' });
     }
-    if (req.method !== 'GET') {
-      return json(res, 405, { error: 'Method not allowed' }, { Allow: 'GET' });
-    }
 
     let url;
     try {
       url = new URL(req.url, 'http://127.0.0.1');
     } catch {
       return json(res, 400, { error: 'Invalid request' });
+    }
+
+    // Assignment writes are the only non-GET routes. They authenticate their
+    // own identity and exact loopback origin before touching the store.
+    if (req.method !== 'GET') {
+      if (assignments.matchWrite(url) && assignments.handleWrite(req, res, url, json)) return;
+      return json(res, 405, { error: 'Method not allowed' }, { Allow: 'GET' });
+    } else if (assignments.handleRead(url, json, res)) {
+      return;
     }
 
     const asset = ASSETS.get(url.pathname);
