@@ -1,5 +1,5 @@
-import { execSync } from 'node:child_process';
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { execSync, execFileSync } from 'node:child_process';
+import { chmodSync, existsSync, mkdtempSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -64,6 +64,21 @@ test('RELEASE-2: buildReleaseKit errors on a dirty tree', async () => {
   }
 });
 
+test('RELEASE-2b: dirty filter matches only the output directory itself', async () => {
+  const workdir = mkdtempSync(join(tmpdir(), 'ghub-release-dirty-name-'));
+  try {
+    writeFileSync(join(workdir, 'package.json'), '{"version":"0.1.0"}');
+    writeFileSync(join(workdir, 'README.md'), 'ok');
+    initGitRepo(workdir);
+    // A tracked-adjacent untracked file whose name merely contains the output dir
+    // name must still count as dirty: only the output dir subtree is ignored.
+    writeFileSync(join(workdir, 'foo.release-out-notes.txt'), 'dirty');
+    assert.throws(() => buildReleaseKit({ workdir, version: '0.1.0' }), /dirty tree/);
+  } finally {
+    execSync(`rm -rf ${JSON.stringify(workdir)}`, { stdio: 'ignore' });
+  }
+});
+
 test('RELEASE-3: buildReleaseKit errors on version mismatch', async () => {
   const workdir = mkdtempSync(join(tmpdir(), 'ghub-release-mismatch-'));
   try {
@@ -76,28 +91,50 @@ test('RELEASE-3: buildReleaseKit errors on version mismatch', async () => {
   }
 });
 
-test('RELEASE-4: buildReleaseKit produces reproducible artifacts', async () => {
+test('RELEASE-4: buildReleaseKit produces reproducible artifacts across a second boundary', async () => {
   const workdir = mkdtempSync(join(tmpdir(), 'ghub-release-repro-'));
+  const saved = mkdtempSync(join(tmpdir(), 'ghub-release-repro-saved-'));
   try {
     writeFileSync(join(workdir, 'package.json'), '{"version":"0.1.0"}');
     writeFileSync(join(workdir, 'README.md'), 'ok');
+    // A tracked executable fixture: its mode must survive into the tarball.
+    writeFileSync(join(workdir, 'run.sh'), '#!/bin/sh\necho ok\n');
+    chmodSync(join(workdir, 'run.sh'), 0o755);
     initGitRepo(workdir);
-    const first = buildReleaseKit({ workdir, version: '0.1.0' });
-    const second = buildReleaseKit({ workdir, version: '0.1.0' });
 
-    const firstTarHash = createHash('sha256').update(readFileSync(first.tarPath)).digest('hex');
-    const secondTarHash = createHash('sha256').update(readFileSync(second.tarPath)).digest('hex');
+    const first = buildReleaseKit({ workdir, version: '0.1.0' });
+    const firstTar = readFileSync(first.tarPath);
+    const firstManifest = JSON.parse(readFileSync(first.manifestPath, 'utf8'));
+    // Copy the first artifacts aside; the second build overwrites the same paths.
+    writeFileSync(join(saved, 'first.tar.gz'), firstTar);
+
+    // Cross the gzip timestamp second boundary so a build-time stamp is visible.
+    await new Promise((resolve) => setTimeout(resolve, 2100));
+
+    const second = buildReleaseKit({ workdir, version: '0.1.0' });
+    const secondTar = readFileSync(second.tarPath);
+    const secondManifest = JSON.parse(readFileSync(second.manifestPath, 'utf8'));
+
+    // The gzip header MTIME (bytes 4-7) must be zero, not the build time.
+    assert.equal(secondTar.subarray(4, 8).readUInt32LE(0), 0, 'gzip header MTIME must be zero');
+
+    const firstTarHash = createHash('sha256').update(firstTar).digest('hex');
+    const secondTarHash = createHash('sha256').update(secondTar).digest('hex');
     assert.equal(firstTarHash, secondTarHash, 'tar.gz must be byte-reproducible');
 
-    const firstManifest = JSON.parse(readFileSync(first.manifestPath, 'utf8'));
-    const secondManifest = JSON.parse(readFileSync(second.manifestPath, 'utf8'));
     assert.equal(firstManifest.files.length, secondManifest.files.length);
     for (let i = 0; i < firstManifest.files.length; i++) {
       assert.equal(firstManifest.files[i].sha256, secondManifest.files[i].sha256, `manifest sha256 mismatch for ${firstManifest.files[i].path}`);
     }
     assert.ok(!('generatedAt' in firstManifest), 'manifest must not contain per-build generatedAt');
+
+    // The executable bit must survive extraction from the tarball.
+    const extractDir = join(saved, 'extract');
+    mkdirSync(extractDir, { recursive: true });
+    execFileSync('tar', ['-xzf', second.tarPath, '-C', extractDir, 'run.sh']);
+    assert.equal(statSync(join(extractDir, 'run.sh')).mode & 0o777, 0o755, 'run.sh must extract as 0755');
   } finally {
-    execSync(`rm -rf ${JSON.stringify(workdir)}`, { stdio: 'ignore' });
+    execSync(`rm -rf ${JSON.stringify(workdir)} ${JSON.stringify(saved)}`, { stdio: 'ignore' });
   }
 });
 
@@ -112,8 +149,9 @@ test('RELEASE-5: CLI entrypoint builds release kit', async () => {
     const releaseKitSrc = join(process.cwd(), 'tools', 'release-kit.mjs');
     const releaseKitDest = join(cliDir, 'release-kit.mjs');
     writeFileSync(releaseKitDest, readFileSync(releaseKitSrc));
+    // Copy the shipped entrypoint bytes so the test exercises the real CLI.
     const cliPath = join(cliDir, 'release-kit-cli.mjs');
-    writeFileSync(cliPath, `import { buildReleaseKit } from './release-kit.mjs';\nconst workdir = process.cwd();\nconst version = JSON.parse(await import('node:fs').then(({readFileSync}) => readFileSync(workdir + '/package.json', 'utf8'))).version;\nconst result = buildReleaseKit({ workdir, version });\nconsole.log(JSON.stringify(result));\n`);
+    writeFileSync(cliPath, readFileSync(join(process.cwd(), 'tools', 'release-kit-cli.mjs')));
     initGitRepo(workdir);
     const out = execSync(`node tools/release-kit-cli.mjs`, { cwd: workdir, encoding: 'utf8' });
     const result = JSON.parse(out);

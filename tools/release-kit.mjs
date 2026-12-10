@@ -1,6 +1,5 @@
 import { execSync, execFileSync } from 'node:child_process';
-import { env } from 'node:process';
-import { existsSync, readFileSync, statSync, writeFileSync, unlinkSync, mkdirSync, readdirSync, utimesSync } from 'node:fs';
+import { existsSync, readFileSync, statSync, writeFileSync, unlinkSync, mkdirSync, readdirSync, utimesSync, chmodSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { join, dirname } from 'node:path';
 
@@ -24,11 +23,19 @@ export function buildReleaseKit({ workdir, version }) {
     if (existsSync(p)) unlinkSync(p);
   }
 
-  // 3. Detect uncommitted changes in the workdir (ignore our own release artifacts).
+  // 3. Detect uncommitted changes in the workdir. Only the output directory
+  // subtree itself is ignored (prefix match on the porcelain path), never an
+  // unrelated path that merely contains the same substring.
+  const outdirRel = '.release-out';
   const statusRaw = execSync('git status --porcelain', { cwd: workdir, encoding: 'utf8' }).trim();
   const status = statusRaw
     .split('\n')
-    .filter((line) => !line.includes('.release-out'))
+    .filter((line) => line.length > 0)
+    .filter((line) => {
+      // Porcelain v1: two status columns, a space, then the path.
+      const path = line.slice(3).replace(/^"(.*)"$/, '$1');
+      return path !== outdirRel && !path.startsWith(`${outdirRel}/`);
+    })
     .join('\n')
     .trim();
   if (status.length > 0) {
@@ -69,6 +76,8 @@ export function buildReleaseKit({ workdir, version }) {
     const dest = join(staging, path);
     mkdirSync(dirname(dest), { recursive: true });
     writeFileSync(dest, readFileSync(src));
+    // Preserve the source mode: tracked executables (100755) must ship executable.
+    chmodSync(dest, statSync(src).mode & 0o777);
   }
   // Include the manifest at the root of the tarball as well.
   const stagingManifest = join(staging, manifestRel);
@@ -87,14 +96,23 @@ export function buildReleaseKit({ workdir, version }) {
   setMtimes(staging);
 
   const outTarPath = join(outdir, `garden-hub-${version}.tar.gz`);
-  execFileSync('tar', [
-    '-czf',
-    outTarPath,
+  // Build the gzip member ourselves with `gzip -n` (no name/timestamp) and feed
+  // it a tar stream with normalized owner/group, so no header byte depends on
+  // the build time or the builder's identity.
+  const tarBuffer = execFileSync('tar', [
+    '-cf',
+    '-',
+    '--format=ustar',
+    '--owner=0',
+    '--group=0',
+    '--numeric-owner',
     '-C',
     staging,
     ...sorted,
     manifestRel,
-  ]);
+  ], { maxBuffer: 1024 * 1024 * 1024 });
+  const gzBuffer = execFileSync('gzip', ['-n'], { input: tarBuffer, maxBuffer: 1024 * 1024 * 1024 });
+  writeFileSync(outTarPath, gzBuffer);
   // Normalize the resulting archive mtime for reproducibility.
   utimesSync(outTarPath, new Date(0), new Date(0));
 
