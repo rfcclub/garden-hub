@@ -1,2 +1,3 @@
 .garden-hub-mcp/
 node_modules/
+.release-out/

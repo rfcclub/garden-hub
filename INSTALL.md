@@ -33,6 +33,10 @@ read-only PR tools. For non-public repositories, the dashboard process needs an
 operator-managed, read-only token provided through its environment; the service
 installer does not add one.
 
+> Version 0.1.0 is the first installable release. Its release record — supported
+> platforms, what was tested, upgrade, rollback, and known limitations — is in
+> [RELEASES.md](RELEASES.md).
+
 ## 1. Prepare
 
 Extract the delivery kit into a permanent directory you control. Do not run an

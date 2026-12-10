@@ -1,7 +1,7 @@
 import { execSync, execFileSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdtempSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
@@ -138,6 +138,39 @@ test('RELEASE-4: buildReleaseKit produces reproducible artifacts across a second
   }
 });
 
+test('RELEASE-6: buildReleaseKit writes a verifiable SHASUMS.txt into the kit', async () => {
+  const workdir = mkdtempSync(join(tmpdir(), 'ghub-release-sums-'));
+  const extractDir = mkdtempSync(join(tmpdir(), 'ghub-release-sums-extract-'));
+  try {
+    writeFileSync(join(workdir, 'package.json'), '{"version":"0.1.0"}');
+    writeFileSync(join(workdir, 'README.md'), 'ok');
+    initGitRepo(workdir);
+    const result = buildReleaseKit({ workdir, version: '0.1.0' });
+
+    // SHASUMS.txt ships inside the kit, so a user can check it after extraction.
+    execFileSync('tar', ['-xzf', result.tarPath, '-C', extractDir]);
+    const sumsPath = join(extractDir, 'SHASUMS.txt');
+    assert.ok(existsSync(sumsPath), 'SHASUMS.txt must be inside the kit');
+    const sums = readFileSync(sumsPath, 'utf8');
+    assert.match(sums, /^[0-9a-f]{64}  README\.md$/m);
+
+    // `shasum -a 256 -c` is the documented verification command; it must pass.
+    const checked = execSync('shasum -a 256 -c SHASUMS.txt', { cwd: extractDir, encoding: 'utf8' });
+    assert.match(checked, /README\.md: OK/);
+
+    // The archive digest is published next to the archive for the sender to relay.
+    const archiveDigest = createHash('sha256').update(readFileSync(result.tarPath)).digest('hex');
+    assert.equal(result.tarSha256, archiveDigest, 'buildReleaseKit must report the archive digest');
+    assert.ok(existsSync(result.checksumsPath), 'a checksum file must accompany the archive');
+    assert.equal(
+      readFileSync(result.checksumsPath, 'utf8'),
+      `${archiveDigest}  garden-hub-0.1.0.tar.gz\n`,
+    );
+  } finally {
+    execSync(`rm -rf ${JSON.stringify(workdir)} ${JSON.stringify(extractDir)}`, { stdio: 'ignore' });
+  }
+});
+
 test('RELEASE-5: CLI entrypoint builds release kit', async () => {
   const workdir = mkdtempSync(join(tmpdir(), 'ghub-release-cli-'));
   try {
@@ -160,4 +193,31 @@ test('RELEASE-5: CLI entrypoint builds release kit', async () => {
   } finally {
     execSync(`rm -rf ${JSON.stringify(workdir)}`, { stdio: 'ignore' });
   }
+});
+
+test('RELEASE-7: release notes record the version, checks, and limits without claiming a publish', async () => {
+  const packageJson = JSON.parse(readFileSync(join(process.cwd(), 'package.json'), 'utf8'));
+  const notes = readFileSync(join(process.cwd(), 'RELEASES.md'), 'utf8');
+
+  // The notes must describe the version this repository builds.
+  assert.match(notes, new RegExp(`^# Garden Hub ${packageJson.version}`, 'm'));
+  // The versioned artifact names are what the kit actually produces.
+  assert.ok(notes.includes(`garden-hub-${packageJson.version}.tar.gz`), 'notes must name the archive');
+  assert.ok(notes.includes(`garden-hub-${packageJson.version}.manifest.json`), 'notes must name the manifest');
+  assert.ok(notes.includes('SHASUMS.txt'), 'notes must document checksum verification');
+  assert.ok(notes.includes('shasum -a 256 -c SHASUMS.txt'), 'notes must show the verification command');
+
+  // The tag to create, and that publishing it is a separate authorized action.
+  assert.ok(notes.includes(`v${packageJson.version}`), 'notes must name the release tag');
+  assert.match(notes, /separately authorized/i, 'notes must state that publishing is separately authorized');
+  assert.doesNotMatch(notes, /\b(is|has been|was) published (to|on) npm\b/i, 'notes must not claim a publish happened');
+
+  // Required sections for operators.
+  for (const heading of ['Upgrade', 'Rollback', 'Known limitations', 'Tested']) {
+    assert.match(notes, new RegExp(`^#+ .*${heading}`, 'mi'), `notes must document ${heading}`);
+  }
+
+  // INSTALL.md must point at the release record instead of duplicating it.
+  const install = readFileSync(join(process.cwd(), 'INSTALL.md'), 'utf8');
+  assert.ok(install.includes('RELEASES.md'), 'INSTALL.md must link the release notes');
 });

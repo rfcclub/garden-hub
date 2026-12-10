@@ -7,7 +7,7 @@ import { join, dirname } from 'node:path';
  * Build a versioned release kit tarball and manifest.
  *
  * @param {{ workdir: string, version: string }} opts
- * @returns {{ tarPath: string, manifestPath: string }}
+ * @returns {{ tarPath: string, manifestPath: string, checksumsPath: string, tarSha256: string }}
  */
 export function buildReleaseKit({ workdir, version }) {
   // 1. Verify version matches package.json.
@@ -83,6 +83,14 @@ export function buildReleaseKit({ workdir, version }) {
   const stagingManifest = join(staging, manifestRel);
   writeFileSync(stagingManifest, readFileSync(outManifestPath));
 
+  // Ship a SHASUMS.txt inside the kit so an operator can verify the extracted
+  // contents with the documented `shasum -a 256 -c SHASUMS.txt` command.
+  const kitFiles = [...sorted, manifestRel].sort();
+  const kitSums = kitFiles
+    .map((path) => `${createHash('sha256').update(readFileSync(join(staging, path))).digest('hex')}  ${path}`)
+    .join('\n');
+  writeFileSync(join(staging, 'SHASUMS.txt'), `${kitSums}\n`);
+
   // Set all staged files and directories to epoch 0 for deterministic tar headers.
   function setMtimes(dir) {
     for (const entry of readdirSync(dir)) {
@@ -108,13 +116,20 @@ export function buildReleaseKit({ workdir, version }) {
     '--numeric-owner',
     '-C',
     staging,
-    ...sorted,
-    manifestRel,
+    ...kitFiles,
+    'SHASUMS.txt',
   ], { maxBuffer: 1024 * 1024 * 1024 });
   const gzBuffer = execFileSync('gzip', ['-n'], { input: tarBuffer, maxBuffer: 1024 * 1024 * 1024 });
   writeFileSync(outTarPath, gzBuffer);
   // Normalize the resulting archive mtime for reproducibility.
   utimesSync(outTarPath, new Date(0), new Date(0));
 
-  return { tarPath: outTarPath, manifestPath: outManifestPath };
+  // Publish the archive digest next to the archive for the sender to relay, and
+  // return it so a release transcript can record the exact tested bytes.
+  const tarSha256 = createHash('sha256').update(readFileSync(outTarPath)).digest('hex');
+  const checksumsPath = join(outdir, 'SHASUMS.txt');
+  writeFileSync(checksumsPath, `${tarSha256}  garden-hub-${version}.tar.gz\n`);
+  utimesSync(checksumsPath, new Date(0), new Date(0));
+
+  return { tarPath: outTarPath, manifestPath: outManifestPath, checksumsPath, tarSha256 };
 }
