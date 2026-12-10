@@ -75,7 +75,7 @@ function identityKey(identity) {
   return `${identity.meshId}\u0000${identity.harness}`;
 }
 
-function sameIdentity(left, right) {
+export function sameIdentity(left, right) {
   return identityKey(left) === identityKey(right);
 }
 
@@ -272,6 +272,9 @@ export function createAssignments({
     const assignment = requireAssignment(state, assignmentId, null);
     if (source === 'assignee') requireAssignment(state, assignmentId, 'assignee');
     if (source === 'assigner') requireAssignment(state, assignmentId, 'assigner');
+    if (source === 'observed' && !sameIdentity(actor, assignment.assigner)) {
+      throw new Error('only the assigner can report as observed');
+    }
     let blockReason = null;
     if (reportState === 'blocked') {
       assertString(reportReason, 'reason');

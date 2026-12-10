@@ -10,7 +10,7 @@
 // what, and when. Reads are open on loopback like the rest of the dashboard;
 // writes are authenticated.
 
-import { createAssignments } from './ghub-assignments.mjs';
+import { createAssignments, sameIdentity } from './ghub-assignments.mjs';
 
 const MAX_BODY_BYTES = 8 * 1024;
 const TOKEN_PATTERN = /^[A-Za-z0-9_-]{16,128}$/;
@@ -245,11 +245,23 @@ export function createAssignmentApi({ stateRoot, identities, staleAfterSeconds, 
     within(input.reason, 'reason', 200);
     within(input.observedAt, 'observation time', 40);
     const store = storeFor(identity);
+    const assignment = store.getAssignment(assignmentId);
+    if (!assignment) throw new AssignmentApiError(404, 'Not found');
+    const derivedSource = sameIdentity(identity, assignment.assigner)
+      ? 'assigner'
+      : sameIdentity(identity, assignment.assignee)
+        ? 'assignee'
+        : null;
+    if (derivedSource === null) throw new AssignmentApiError(403, 'Forbidden');
+    const claimedSource = typeof input.source === 'string' ? input.source : null;
+    if (claimedSource !== null && claimedSource !== derivedSource) {
+      throw new AssignmentApiError(403, 'Forbidden');
+    }
     const record = store.report({
       ...(input.idempotentId === undefined ? {} : { idempotentId: input.idempotentId }),
       assignmentId,
       state: input.state,
-      source: input.source,
+      source: derivedSource,
       ...(input.reason === undefined ? {} : { reason: input.reason }),
       ...(input.observedAt === undefined ? {} : { observedAt: input.observedAt }),
     });

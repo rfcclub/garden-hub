@@ -399,3 +399,25 @@ test('ASSIGN-21: an over-long description is refused rather than stored', () => 
     /200 characters or fewer/,
   );
 });
+
+test('ASSIGN-23: only the assigner can report as observed; unrelated agents and assignee are refused', () => {
+  const root = tmpdirFor('observed-auth');
+  const orchestrator = storeAt(root, ORCHESTRATOR);
+  const receipt = orchestrator.createAssignment({ assignee: COLONY_AGENT, taskDescription: 'Task' });
+
+  const unrelated = storeAt(root, HARNESS_AGENT);
+  assert.throws(
+    () => unrelated.report({ assignmentId: receipt.id, state: 'done', source: 'observed' }),
+    /only the assigner/,
+  );
+
+  const assignee = storeAt(root, COLONY_AGENT);
+  assert.throws(
+    () => assignee.report({ assignmentId: receipt.id, state: 'done', source: 'observed' }),
+    /only the assigner/,
+  );
+
+  const current = orchestrator.getAssignment(receipt.id);
+  assert.equal(current.state, 'assigned');
+  assert.equal(current.reports.length, 0);
+});
