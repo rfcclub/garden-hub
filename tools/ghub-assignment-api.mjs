@@ -147,8 +147,17 @@ export function createAssignmentApi({ stateRoot, identities, staleAfterSeconds, 
     return entry;
   }
 
+  // A state root that cannot be read is not the same as an empty one: it is
+  // unavailable, and answering 400 would hide a real fault behind a client
+  // error. Reads and writes both surface it as 503.
+  function isUnavailableError(error) {
+    const message = error instanceof Error ? error.message : '';
+    return /corrupt state|expected version/.test(message);
+  }
+
   function mapStoreError(error) {
     const message = error instanceof Error ? error.message : '';
+    if (isUnavailableError(error)) return new AssignmentApiError(503, 'Assignments unavailable');
     if (/only the assigner|only the assignee/.test(message)) return new AssignmentApiError(403, 'Forbidden');
     if (/not found/.test(message)) return new AssignmentApiError(404, 'Not found');
     return new AssignmentApiError(400, 'Invalid request');
@@ -188,6 +197,7 @@ export function createAssignmentApi({ stateRoot, identities, staleAfterSeconds, 
       return { source: 'available', observed_at: new Date().toISOString(), assignments };
     } catch (error) {
       if (error instanceof AssignmentApiError) throw error;
+      if (isUnavailableError(error)) return { source: 'unavailable', assignments: [] };
       throw new AssignmentApiError(400, 'Invalid request');
     }
   }
@@ -344,7 +354,10 @@ export function createAssignmentApi({ stateRoot, identities, staleAfterSeconds, 
       else send(res, 200, { source: 'available', ...getAssignment(route.assignmentId) });
     } catch (error) {
       if (error instanceof AssignmentApiError) send(res, error.status, { error: error.message });
-      else send(res, 400, { error: 'Invalid request' });
+      else {
+        const mapped = mapStoreError(error);
+        send(res, mapped.status, { error: mapped.message });
+      }
     }
     return true;
   }

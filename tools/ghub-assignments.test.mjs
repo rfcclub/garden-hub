@@ -3,7 +3,7 @@
 // Run: node --test tools/ghub-assignments.test.mjs
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -420,4 +420,65 @@ test('ASSIGN-23: only the assigner can report as observed; unrelated agents and 
   const current = orchestrator.getAssignment(receipt.id);
   assert.equal(current.state, 'assigned');
   assert.equal(current.reports.length, 0);
+});
+
+// --- review finding 1: corrupt/version-mismatched state is not silently reset ---
+
+test('ASSIGN-24: corrupt state is reported, not silently reset to empty', () => {
+  const root = tmpdirFor('corrupt');
+  writeFileSync(join(root, 'assignments.json'), 'not json');
+  assert.throws(
+    () => createAssignments({ stateRoot: root, identity: ORCHESTRATOR }),
+    /corrupt state/,
+  );
+});
+
+test('ASSIGN-25: version-mismatched state is reported, not silently reset', () => {
+  const root = tmpdirFor('version');
+  writeFileSync(join(root, 'assignments.json'), JSON.stringify({ version: 999, assignments: {}, reports: {}, registry: {} }));
+  assert.throws(
+    () => createAssignments({ stateRoot: root, identity: ORCHESTRATOR }),
+    /expected version 1/,
+  );
+});
+
+// --- review finding 2: prototype-polluting ids are rejected ---
+
+test('ASSIGN-26: prototype-polluting assignment ids are refused', () => {
+  const root = tmpdirFor('proto-id');
+  const store = storeAt(root, ORCHESTRATOR);
+  for (const id of ['constructor', '__proto__', 'toString']) {
+    assert.throws(
+      () => store.createAssignment({ idempotentId: id, assignee: COLONY_AGENT, taskDescription: 'Task' }),
+      /idempotentId/,
+    );
+  }
+});
+
+test('ASSIGN-27: prototype-polluting report ids are refused', () => {
+  const root = tmpdirFor('proto-rpt');
+  const store = storeAt(root, ORCHESTRATOR);
+  const receipt = store.createAssignment({ assignee: COLONY_AGENT, taskDescription: 'Task' });
+  for (const id of ['constructor', '__proto__', 'toString']) {
+    assert.throws(
+      () => store.report({ idempotentId: id, assignmentId: receipt.id, state: 'working', source: 'observed' }),
+      /idempotentId/,
+    );
+  }
+});
+
+test('ASSIGN-28: a future observedAt beyond skew is refused', () => {
+  const root = tmpdirFor('future');
+  const orchestrator = storeAt(root, ORCHESTRATOR, clock('2026-12-01T10:00:00.000Z'));
+  const receipt = orchestrator.createAssignment({ assignee: COLONY_AGENT, taskDescription: 'Task' });
+  assert.throws(
+    () =>
+      orchestrator.report({
+        assignmentId: receipt.id,
+        state: 'working',
+        source: 'observed',
+        observedAt: '2026-12-01T11:00:00.000Z',
+      }),
+    /observedAt/,
+  );
 });

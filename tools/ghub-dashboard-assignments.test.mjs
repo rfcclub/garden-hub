@@ -7,7 +7,7 @@
 // server exchanges for an identity; nothing here dispatches work.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync } from 'node:fs';
+import { mkdtempSync, writeFileSync } from 'node:fs';
 import { request } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -391,4 +391,27 @@ test('ASSIGN-API-15: a malformed write body is refused without changing state', 
     const list = await send(socketPath, '/api/assignments');
     assert.deepEqual(list.body.assignments, []);
   });
+});
+
+test('ASSIGN-API-16: a corrupt store is unavailable, never an empty success', async () => {
+  const assignmentsDir = tmpdirFor('corrupt');
+  writeFileSync(join(assignmentsDir, 'assignments.json'), 'not json');
+  const server = await start({ assignmentsDir, assignmentIdentities: IDENTITIES });
+  try {
+    const roster = await send(server.socketPath, '/api/roster');
+    assert.equal(roster.status, 200);
+    assert.equal(roster.body.source, 'unavailable');
+    assert.deepEqual(roster.body.agents, []);
+    const list = await send(server.socketPath, '/api/assignments');
+    assert.equal(list.status, 200);
+    assert.equal(list.body.source, 'unavailable');
+    assert.deepEqual(list.body.assignments, []);
+    const write = await assign(server.socketPath, ORCHESTRATOR_TOKEN, {
+      assignee: { meshId: 'mesh-alex', harness: 'colony' },
+      taskDescription: 't',
+    });
+    assert.equal(write.status, 503);
+  } finally {
+    await server.close();
+  }
 });

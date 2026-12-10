@@ -38,6 +38,15 @@ function assertString(value, name) {
   }
 }
 
+// An id is stored in a Map, so it can never reach Object.prototype. Ids that
+// name an inherited property are still refused: a receipt or a read that
+// echoed such a key back through a plain object would be ambiguous.
+function assertSafeId(value, name) {
+  if (Object.prototype.hasOwnProperty.call(Object.prototype, value)) {
+    throw new Error(`${name} must not be an object-prototype key`);
+  }
+}
+
 function writeJsonAtomically(path, value) {
   const temporary = `${path}.${randomUUID()}.tmp`;
   writeFileSync(temporary, `${JSON.stringify(value)}\n`, { encoding: 'utf8', flag: 'wx', mode: 0o600 });
@@ -48,15 +57,28 @@ function ensureDir(dir) {
   mkdirSync(dir, { recursive: true, mode: 0o700 });
 }
 
+// The result of reading the state root: the parsed state, { missing: true }
+// when there is no file yet, or { corrupt: true, error } when the file exists
+// but cannot be trusted. The three cases are kept apart on purpose: a missing
+// file is a fresh root, while a corrupt or version-mismatched one must make
+// every read unavailable instead of looking like an empty, healthy store.
 function readState(path) {
-  if (!existsSync(path)) return null;
+  if (!existsSync(path)) return { missing: true };
   try {
-    const stored = JSON.parse(readFileSync(path, 'utf8'));
-    if (!stored || stored.version !== STATE_VERSION) return null;
-    if (!stored.assignments || !stored.reports || !stored.registry) return null;
+    const raw = readFileSync(path, 'utf8');
+    const stored = JSON.parse(raw);
+    if (!stored || typeof stored !== 'object') {
+      return { corrupt: true, error: 'corrupt state: root is not an object' };
+    }
+    if (stored.version !== STATE_VERSION) {
+      return { corrupt: true, error: `corrupt state: expected version ${STATE_VERSION}, got ${stored.version}` };
+    }
+    if (!stored.assignments || !stored.reports || !stored.registry) {
+      return { corrupt: true, error: 'corrupt state: missing required top-level keys' };
+    }
     return stored;
-  } catch {
-    return null;
+  } catch (error) {
+    return { corrupt: true, error: `corrupt state: ${error.message}` };
   }
 }
 
@@ -82,9 +104,18 @@ export function sameIdentity(left, right) {
 // An observation time is accepted only as a parseable instant. A caller that
 // sends an unparseable value is refused rather than silently timed as now,
 // because a wrong observation time would reorder honest reports.
-function validateObservedAt(value) {
+function validateObservedAt(value, now) {
   if (typeof value !== 'string' || !Number.isFinite(Date.parse(value))) {
     throw new Error('observedAt must be a parseable ISO-8601 timestamp');
+  }
+  const observedMs = Date.parse(value);
+  const nowMs = now.getTime();
+  // Reject observation times that are significantly in the future. A small
+  // positive skew keeps honest reports from a slightly-fast clock while
+  // preventing a caller from backfilling a future time that would keep the
+  // roster stale=false far beyond the window.
+  if (observedMs > nowMs + 5000) {
+    throw new Error('observedAt must not be in the future');
   }
 }
 
@@ -135,21 +166,53 @@ export function createAssignments({
   const statePath = join(stateRoot, STATE_FILE);
   ensureDir(stateRoot);
 
+  // Read the state root once up front: a corrupt or version-mismatched file
+  // must fail the store instead of being silently replaced by an empty one,
+  // which would make every read look like an empty, healthy store.
+  load();
+
   function load() {
     const stored = readState(statePath);
-    if (stored) return stored;
-    const initial = { version: STATE_VERSION, assignments: {}, reports: {}, registry: {}, sequences: {} };
-    writeJsonAtomically(statePath, initial);
-    return initial;
+    if (stored && !stored.corrupt && !stored.missing) {
+      return {
+        ...stored,
+        assignments: new Map(Object.entries(stored.assignments || {})),
+        reports: new Map(Object.entries(stored.reports || {})),
+        registry: new Map(Object.entries(stored.registry || {})),
+        sequences: new Map(Object.entries(stored.sequences || {})),
+      };
+    }
+    if (stored && stored.missing) {
+      const initial = {
+        version: STATE_VERSION,
+        assignments: new Map(),
+        reports: new Map(),
+        registry: new Map(),
+        sequences: new Map(),
+      };
+      writeJsonAtomically(statePath, toPlain(initial));
+      return initial;
+    }
+    throw new Error(stored?.error || 'corrupt state');
   }
 
   function save(state) {
-    writeJsonAtomically(statePath, state);
+    writeJsonAtomically(statePath, toPlain(state));
+  }
+
+  function toPlain(state) {
+    return {
+      version: state.version,
+      assignments: Object.fromEntries(state.assignments),
+      reports: Object.fromEntries(state.reports),
+      registry: Object.fromEntries(state.registry),
+      sequences: Object.fromEntries(state.sequences),
+    };
   }
 
   function requireAssignment(state, assignmentId, permission) {
     assertString(assignmentId, 'assignmentId');
-    const assignment = state.assignments[assignmentId];
+    const assignment = state.assignments.get(assignmentId);
     if (!assignment) throw new Error('assignment was not found');
     if (permission === 'assigner' && !sameIdentity(assignment.assigner, actor)) {
       throw new Error('only the assigner can write this assignment');
@@ -161,7 +224,7 @@ export function createAssignments({
   }
 
   function orderedReports(state, assignmentId) {
-    return Object.values(state.reports)
+    return Array.from(state.reports.values())
       .filter((report) => report.assignment_id === assignmentId)
       .sort(
         (left, right) =>
@@ -205,11 +268,12 @@ export function createAssignments({
       id = `asgn-${randomUUID()}`;
     } else {
       assertString(idempotentId, 'idempotentId');
+      assertSafeId(idempotentId, 'idempotentId');
       id = idempotentId;
     }
 
     const state = load();
-    const existing = state.assignments[id];
+    const existing = state.assignments.get(id);
     if (existing) return { ...view(state, existing), receipt: { id, duplicate: true } };
 
     const assignment = {
@@ -220,8 +284,8 @@ export function createAssignments({
       reference: reference ? reference : null,
       created_at: now().toISOString(),
     };
-    state.assignments[id] = assignment;
-    state.sequences[id] = 0;
+    state.assignments.set(id, assignment);
+    state.sequences.set(id, 0);
     save(state);
     return { ...view(state, assignment), receipt: { id, duplicate: false } };
   }
@@ -232,16 +296,17 @@ export function createAssignments({
       id = `rpt-${randomUUID()}`;
     } else {
       assertString(idempotentId, 'idempotentId');
+      assertSafeId(idempotentId, 'idempotentId');
       id = idempotentId;
     }
-    const existing = state.reports[id];
+    const existing = state.reports.get(id);
     if (existing) {
       if (existing.assignment_id !== assignment.id) {
         throw new Error('idempotentId already used for another assignment');
       }
       return { ...existing, receipt: { id, duplicate: true }, current: view(state, assignment) };
     }
-    const sequence = (state.sequences[assignment.id] ?? 0) + 1;
+    const sequence = (state.sequences.get(assignment.id) ?? 0) + 1;
     const record = {
       id,
       assignment_id: assignment.id,
@@ -255,8 +320,8 @@ export function createAssignments({
       observed_at: observedAt === undefined ? now().toISOString() : observedAt,
       sequence,
     };
-    state.reports[id] = record;
-    state.sequences[assignment.id] = sequence;
+    state.reports.set(id, record);
+    state.sequences.set(assignment.id, sequence);
     save(state);
     return { ...record, receipt: { id, duplicate: false }, current: view(state, assignment) };
   }
@@ -286,7 +351,7 @@ export function createAssignments({
       throw new Error('reason must be a string');
     }
     if (observedAt !== undefined) {
-      validateObservedAt(observedAt);
+      validateObservedAt(observedAt, now());
     }
     return appendReport(state, assignment, {
       idempotentId,
@@ -327,7 +392,7 @@ export function createAssignments({
     const state = load();
     const key = identityKey(target);
     const at = now().toISOString();
-    const existing = state.registry[key];
+    const existing = state.registry.get(key);
     const entry = {
       mesh_id: target.meshId,
       harness: target.harness,
@@ -335,7 +400,7 @@ export function createAssignments({
       registered_at: existing?.registered_at ?? at,
       last_seen_at: at,
     };
-    state.registry[key] = entry;
+    state.registry.set(key, entry);
     save(state);
     return { ...entry, receipt: { key: `${target.meshId}/${target.harness}`, duplicate: Boolean(existing) } };
   }
@@ -343,7 +408,7 @@ export function createAssignments({
   function touchAgent({ meshId, harness } = {}) {
     const target = normalizeIdentity({ meshId, harness }, 'agent');
     const state = load();
-    const entry = state.registry[identityKey(target)];
+    const entry = state.registry.get(identityKey(target));
     if (!entry) return null;
     entry.last_seen_at = now().toISOString();
     save(state);
@@ -353,7 +418,7 @@ export function createAssignments({
   function getAssignment(assignmentId) {
     assertString(assignmentId, 'assignmentId');
     const state = load();
-    const assignment = state.assignments[assignmentId];
+    const assignment = state.assignments.get(assignmentId);
     if (!assignment) return null;
     return {
       ...view(state, assignment),
@@ -371,7 +436,7 @@ export function createAssignments({
   function listAssignments({ assignee, open } = {}) {
     const target = assignee === undefined ? null : normalizeIdentity(assignee, 'assignee');
     const state = load();
-    const assignments = Object.values(state.assignments)
+    const assignments = Array.from(state.assignments.values())
       .map((assignment) => view(state, assignment))
       .filter((assignment) => target === null || sameIdentity(assignment.assignee, target))
       .filter((assignment) => open === undefined || assignment.open === open);
@@ -394,7 +459,7 @@ export function createAssignments({
     const onlineThreshold = nowMs - window * 1000;
     const state = load();
 
-    const open = Object.values(state.assignments)
+    const open = Array.from(state.assignments.values())
       .map((assignment) => view(state, assignment))
       .filter((assignment) => assignment.open);
 
@@ -405,7 +470,7 @@ export function createAssignments({
       byAgent.get(key).push(assignment);
     }
 
-    const agents = Object.values(state.registry).map((entry) => {
+    const agents = Array.from(state.registry.values()).map((entry) => {
       const key = identityKey({ meshId: entry.mesh_id, harness: entry.harness });
       const openAssignments = (byAgent.get(key) ?? [])
         .sort((left, right) => right.created_at.localeCompare(left.created_at) || left.id.localeCompare(right.id))
