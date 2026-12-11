@@ -8,6 +8,12 @@ import { join } from 'node:path';
 
 const STATE_FILE = 'channel-controls.json';
 const STATE_VERSION = 1;
+const READINESS_LOST = 'channel-readiness-lost';
+const READINESS_FAILURE_CAUSES = new Set(['worker-exited', 'probe-failed', 'transport-unavailable']);
+
+function validateReadiness(state) {
+  if (state !== 'ready' && state !== 'failed') throw new TypeError('readiness must be ready or failed');
+}
 
 function writeJsonAtomically(path, value) {
   const temporary = `${path}.${randomUUID()}.tmp`;
@@ -54,7 +60,10 @@ export function createChannelControls({
   now = () => new Date(),
   deadlineMs = 60_000,
   modelPause = () => false,
+  initialReadiness = 'ready',
+  onDiagnostic = (event) => console.warn(JSON.stringify(event)),
 }) {
+  validateReadiness(initialReadiness);
   if (!stateRoot) throw new Error('stateRoot is required');
   if (typeof operatorId !== 'string' || !operatorId.trim()) throw new Error('operatorId is required');
   if (typeof chatId !== 'string' || !chatId.trim()) throw new Error('chatId is required');
@@ -94,6 +103,8 @@ export function createChannelControls({
   delete current.inflight;
 
   let inflight = null;
+  // Readiness belongs to this adapter connection, not the persisted control state.
+  let channelReadiness = initialReadiness;
 
   function persist() {
     writeJsonAtomically(statePath, { ...current, inflight: inflight ? inflight.command : null });
@@ -130,6 +141,52 @@ export function createChannelControls({
     inflight = null;
     persist();
     operation.settle(response);
+  }
+
+  // Trusted adapter observation, not an incoming-message command. The adapter
+  // supplies only current readiness facts; this controller never starts a worker.
+  function observeChannelReadiness(next, { cause } = {}) {
+    validateReadiness(next);
+    if (next === channelReadiness) return;
+    const previous = channelReadiness;
+    channelReadiness = next;
+
+    const active = inflight;
+    let persistence = 'not-needed';
+    if (next === 'failed' && active) {
+      const pending = { command: active.command, status: 'uncertain', reason: READINESS_LOST };
+      current.pending = pending;
+      const response = {
+        kind: 'control',
+        command: active.command,
+        status: 'uncertain',
+        detail: { conversationId: active.conversationId, reason: READINESS_LOST },
+        pending: { ...pending },
+      };
+      try {
+        finish(active, response);
+        persistence = 'recorded';
+      } catch {
+        // finish fenced the old operation before attempting the write. Settle
+        // even if the disk still holds the original in-flight marker.
+        persistence = 'write-failed';
+        active.settle({ ...response, detail: { ...response.detail, persistence } });
+      }
+    }
+
+    // Deliberately no raw exceptions, text, model arguments, paths or identities.
+    // Diagnostic sink failures must not undo the already-recorded transition.
+    try {
+      onDiagnostic({
+        event: next === 'failed' ? READINESS_LOST : 'channel-readiness-restored',
+        from: previous,
+        to: next,
+        cause: next === 'ready' ? 'ready-observed' : READINESS_FAILURE_CAUSES.has(cause) ? cause : 'unknown',
+        activeControl: active?.command ?? null,
+        persistence,
+        inputStatus: current.pending?.status === 'uncertain' ? 'uncertain' : 'no-active-control',
+      });
+    } catch { /* The adapter may use another diagnostics sink. */ }
   }
 
   // A runtime that answers after its deadline is not evidence of success, even
@@ -189,11 +246,14 @@ export function createChannelControls({
       started = Promise.reject(error);
     }
     started
-      .then((result) => finish(operation, lateOutcome(operation) || report(operation, result)))
-      .catch((error) => finish(
-        operation,
-        lateOutcome(operation) || report(operation, { status: 'failed', error: errorText(error) }),
-      ));
+      .then((result) => {
+        if (inflight !== operation) return;
+        finish(operation, lateOutcome(operation) || report(operation, result));
+      })
+      .catch((error) => {
+        if (inflight !== operation) return;
+        finish(operation, lateOutcome(operation) || report(operation, { status: 'failed', error: errorText(error) }));
+      });
     return operation.promise;
   }
 
@@ -252,6 +312,7 @@ export function createChannelControls({
 
     const operation = begin('model', current.activeConversationId);
     const settle = (result) => {
+      if (inflight !== operation) return;
       const late = lateOutcome(operation);
       if (late) {
         finish(operation, late);
@@ -283,6 +344,7 @@ export function createChannelControls({
     started
       .then(settle)
       .catch((error) => {
+        if (inflight !== operation) return;
         const late = lateOutcome(operation);
         if (late) {
           finish(operation, late);
@@ -336,12 +398,14 @@ export function createChannelControls({
 
     Promise.resolve()
       .then(() => {
+        if (inflight !== operation) return;
         if (typeof runtime.wrapUp !== 'function') {
           return { status: 'failed', error: 'wrapup-unavailable', step: 'wrapup' };
         }
         return runtime.wrapUp({ conversationId });
       })
       .then(async (wrapped) => {
+        if (inflight !== operation) return;
         // The wrap-up step must be verified within the deadline. An overdue
         // step is uncertain, and compaction never starts on top of it.
         const lateWrapUp = lateOutcome(operation);
@@ -383,6 +447,7 @@ export function createChannelControls({
           compacted = { status: 'failed', error: errorText(error) };
         }
 
+        if (inflight !== operation) return;
         const late = lateOutcome(operation);
         if (late) {
           finish(operation, late);
@@ -422,6 +487,7 @@ export function createChannelControls({
         finish(operation, { kind: 'control', command: 'summary', status: 'partial', detail, pending: null });
       })
       .catch((error) => {
+        if (inflight !== operation) return;
         // A rejection that arrives after the deadline is uncertain, exactly
         // like a late completion: the runtime may already have done the work.
         const late = lateOutcome(operation);
@@ -457,6 +523,10 @@ export function createChannelControls({
     const [head, ...rest] = trimmed.split(' ');
     const command = head.slice(1);
     const argument = rest.join(' ').trim();
+
+    if (channelReadiness === 'failed') {
+      return { kind: 'control', command, status: 'unavailable', detail: { reason: 'channel-not-ready' } };
+    }
 
     const overdue = expireOverdue();
     if (overdue && overdue.command === command) {
@@ -530,5 +600,5 @@ export function createChannelControls({
     };
   }
 
-  return { handleIncoming, state, pending };
+  return { handleIncoming, observeChannelReadiness, state, pending };
 }

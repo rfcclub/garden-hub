@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, readFileSync, readdirSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, readdirSync, renameSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -69,6 +69,7 @@ function controls({
   deadlineMs = 60_000,
   pause = () => false,
   end = fakeEndpoint(),
+  channel = {},
 } = {}) {
   const controller = createChannelControls({
     stateRoot: root,
@@ -79,6 +80,7 @@ function controls({
     now: time.now,
     deadlineMs,
     modelPause: pause,
+    ...channel,
   });
   return { controller, run, time, root, end };
 }
@@ -565,4 +567,107 @@ test('CTRL-022: /summary settles as uncertain at the wrap-up boundary when wrap-
     status: 'uncertain',
     reason: 'deadline-exceeded',
   });
+});
+
+test('an active control becomes uncertain on readiness loss and is not replayed after recovery', async () => {
+  const diagnostics = [];
+  let settle;
+  const runtime = scriptedRuntime({ compact: () => new Promise((resolve) => { settle = resolve; }) });
+  const { controller, root } = controls({ run: runtime, channel: { onDiagnostic: (event) => diagnostics.push(event) } });
+  const active = ask(controller, '/compact');
+  assert.equal(runtime.calls.length, 1);
+
+  controller.observeChannelReadiness('failed', { cause: 'worker-exited', detail: 'sensitive fixture text' });
+  controller.observeChannelReadiness('failed', { cause: 'worker-exited' });
+  const interrupted = await active;
+  assert.equal(interrupted.status, 'uncertain');
+  assert.deepEqual(interrupted.pending, { command: 'compact', status: 'uncertain', reason: 'channel-readiness-lost' });
+  assert.deepEqual(JSON.parse(readFileSync(join(root, 'channel-controls.json'), 'utf8')).pending, interrupted.pending);
+  const reopened = controls({ root, run: runtime, channel: { initialReadiness: 'failed' } }).controller;
+  assert.deepEqual(reopened.pending(), interrupted.pending);
+  assert.equal((await ask(controller, '/new')).status, 'unavailable');
+  assert.equal((await ask(controller, '/wrapup')).status, 'unavailable');
+  assert.equal(runtime.calls.length, 1);
+
+  // Recovery is a positive observation from the adapter, not merely an ACK.
+  controller.observeChannelReadiness('ready');
+  settle({ status: 'completed' });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(controller.pending(), interrupted.pending);
+  assert.equal(runtime.calls.length, 1, 'no replay after readiness returns');
+  assert.deepEqual(diagnostics.map(({ event, cause, inputStatus, activeControl }) => ({
+    event, cause, inputStatus, activeControl,
+  })), [
+    { event: 'channel-readiness-lost', cause: 'worker-exited', inputStatus: 'uncertain', activeControl: 'compact' },
+    { event: 'channel-readiness-restored', cause: 'ready-observed', inputStatus: 'uncertain', activeControl: null },
+  ]);
+  assert.doesNotMatch(JSON.stringify(diagnostics), /sensitive fixture text|operator-1|private-chat-1|conv-1/);
+  assert.equal((await ask(controller, '/wrapup')).status, 'completed');
+  assert.deepEqual(runtime.calls.map(([command]) => command), ['compact', 'wrapup']);
+});
+
+test('late results cannot change the selected model or start a summary follow-up after readiness loss', async () => {
+  let finishModel;
+  let finishWrapUp;
+  const run = scriptedRuntime({
+    applyModel: () => new Promise((resolve) => { finishModel = resolve; }),
+    wrapUp: () => new Promise((resolve) => { finishWrapUp = resolve; }),
+  });
+  const { controller } = controls({ run, channel: { onDiagnostic: () => {} } });
+
+  const select = ask(controller, '/model garden-pro');
+  controller.observeChannelReadiness('failed');
+  assert.equal((await select).status, 'uncertain');
+  controller.observeChannelReadiness('ready');
+
+  const summary = ask(controller, '/summary');
+  await Promise.resolve(); // the first summary step has entered the runtime
+  finishModel({ status: 'completed' });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(controller.state().model, 'garden-mini');
+  controller.observeChannelReadiness('failed');
+  assert.equal((await summary).status, 'uncertain');
+
+  controller.observeChannelReadiness('ready');
+  finishWrapUp({ status: 'completed' });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(run.calls.map(([command]) => command), ['applyModel', 'wrapup']);
+  assert.equal(controller.pending().command, 'summary');
+});
+
+test('initially unavailable adapters wait for a positive readiness observation and do not replay', async () => {
+  const { controller, run } = controls({ channel: { initialReadiness: 'failed', onDiagnostic: () => {} } });
+  assert.equal((await ask(controller, '/wrapup')).status, 'unavailable');
+  assert.deepEqual(run.calls, []);
+  assert.equal(controller.pending(), null);
+  assert.deepEqual(await ask(controller, 'normal adapter-owned text'), { kind: 'message', text: 'normal adapter-owned text' });
+  assert.throws(() => controller.observeChannelReadiness('starting'), /ready or failed/);
+  controller.observeChannelReadiness('ready');
+  assert.deepEqual(run.calls, []);
+  assert.equal((await ask(controller, '/wrapup')).status, 'completed');
+});
+
+test('readiness loss still settles uncertain and reports a bounded diagnostic if persistence fails', async () => {
+  const diagnostics = [];
+  const run = scriptedRuntime({ compact: () => new Promise(() => {}) });
+  const { controller, root } = controls({ run, channel: { onDiagnostic: (event) => diagnostics.push(event) } });
+  const active = ask(controller, '/compact');
+  const displaced = `${root}.displaced`;
+  renameSync(root, displaced);
+  try {
+    controller.observeChannelReadiness('failed', { cause: 'untrusted fixture cause' });
+    const result = await active;
+    assert.equal(result.status, 'uncertain');
+    assert.equal(result.detail.persistence, 'write-failed');
+    assert.equal(diagnostics[0].persistence, 'write-failed');
+    assert.equal(diagnostics[0].cause, 'unknown');
+    assert.doesNotMatch(JSON.stringify(diagnostics), /untrusted fixture cause|displaced|ENOENT/);
+  } finally {
+    renameSync(displaced, root);
+  }
+  // The last persisted record is still the original in-flight marker, not a success.
+  assert.equal(JSON.parse(readFileSync(join(root, 'channel-controls.json'), 'utf8')).inflight, 'compact');
+  const reopened = controls({ root, run, channel: { initialReadiness: 'failed' } }).controller;
+  assert.equal(reopened.pending().status, 'uncertain');
+  assert.equal(reopened.pending().reason, 'interrupted-restart');
 });
