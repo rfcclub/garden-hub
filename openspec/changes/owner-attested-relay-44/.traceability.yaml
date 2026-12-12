@@ -1,0 +1,4 @@
+scenarios:
+  - scenario: fail-closed-and-protect-evidence-ordinary-message-stays-ordinary
+    test: tests/owner-attested-relay-44/orca.test.ts
+    assertion: ordinary message without a token stays unverified
