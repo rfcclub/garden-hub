@@ -21,10 +21,17 @@ It does **not** install an HTTP service, daemon, or hosted endpoint.
 Do not assume these files have been published to npm.
 
 The optional read-only dashboard is configured separately as described in the
-[dashboard guide](README.md#dashboard). Its GitHub views do **not** use the
-`gh` credential store used by the MCP's read-only PR tools. For non-public
-repositories, the dashboard process needs an operator-managed, read-only token
-provided through its environment; the service installer does not add one.
+[dashboard guide](README.md#dashboard). Its first run is a single `node` command
+against a permanent checkout with no `npm install` or build; its
+[first-run section](README.md#first-run-on-a-clean-install) names the
+prerequisites, the ready line, the health check, and how to recover from a
+failed start. The launchd service installer is **macOS only**; on Linux run the
+dashboard as a foreground process.
+
+Its GitHub views do **not** use the `gh` credential store used by the MCP's
+read-only PR tools. For non-public repositories, the dashboard process needs an
+operator-managed, read-only token provided through its environment; the service
+installer does not add one.
 
 ## 1. Prepare
 

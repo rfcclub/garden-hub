@@ -68,30 +68,155 @@ node tools/ghub-dashboard.mjs
 
 Then open `http://127.0.0.1:47820/`. `GHUB_DASHBOARD_PORT` and `GHUB_DASHBOARD_CONFIG` are optional; the configuration file is optional too. There is **no default database path**: without `GHUB_WORK_DB`, `/api/works` reports `source: "unavailable"` and no error text, exactly as it does for a database it cannot read.
 
-### Starting it, and what the two error lines mean
+### First run on a clean install
 
-The process prints exactly one line when it is ready:
+This is the shortest path from a permanent checkout to the dashboard open in a
+browser. It needs no build and no `npm install`.
+
+Prerequisites:
+
+- **Node.js 24 or newer.** The dashboard uses the built-in `node:sqlite` module,
+  which is stable from Node 24. Node 26.5.0 is what the tests here are run on.
+- **A permanent, absolute directory** for the checkout. Do not run it from a
+  temporary extraction directory that will be cleaned; a `git clone` or an
+  extracted kit both work.
+- **No network listener beyond loopback.** The dashboard binds `127.0.0.1` only
+  and is read-only; it needs no token, port forwarding, or firewall change.
+
+Run it in the foreground:
+
+```sh
+cd /absolute/path/to/garden-hub
+GHUB_DASHBOARD_CONFIG=/absolute/path/to/dashboard.json \
+  node tools/ghub-dashboard.mjs
+```
+
+Omit `GHUB_DASHBOARD_CONFIG` for a neutral first look, and add
+`GHUB_WORK_DB=/absolute/path/to/works.db` once a read-only work database exists
+(schema under [Work database schema](#work-database-schema)). The process prints
+one ready line; open the URL it names:
 
 ```
 Garden Hub dashboard: http://127.0.0.1:47820/
 ```
 
-The port in that line is the port actually bound, so with `GHUB_DASHBOARD_PORT=0` the OS picks a free one and the printed URL is the one to open.
-
-Two start-up failures are reported on stderr, each with exit status 1 and no URL printed:
-
-| Line | Meaning |
-| --- | --- |
-| `Garden Hub dashboard: invalid port` | `GHUB_DASHBOARD_PORT` is not an integer in 0-65535. |
-| `Garden Hub dashboard could not start on loopback` | The port is valid but could not be bound on `127.0.0.1`, typically because another process already holds it. |
-
-To confirm a running dashboard, request `/api/events` and expect HTTP 200:
+Health check (expect `200`):
 
 ```sh
 curl -sS -o /dev/null -w '%{http_code}\n' http://127.0.0.1:47820/api/events
 ```
 
-`tools/service/ghub-service.sh status` performs that same request for the installed service and prints the code it observed. The dashboard installs no signal handler: it is a foreground process, so stop it with Ctrl-C, or with a signal when it runs as a launchd agent. `tools/ghub-dashboard-startup.test.mjs` covers these three start-up paths by spawning the entry point with an isolated environment and a port the OS hands out.
+If the ready line never appears or the check fails, read the one-line stderr
+message against the [start-up failures](#start-up-failures-and-how-to-recover)
+table, fix that cause, and run the same command again. A rejected port or
+configuration exits before binding, so nothing is left half-serving.
+
+**Unavailable is not empty.** On a fresh install the blocked-work and queue
+sections have no database and say so; they do not show an empty healthy list.
+The events section is available as soon as the event-log directory exists
+(this checkout's `events/` directory, or `GHUB_EVENTS_DIR`).
+
+#### Browser check with controlled data
+
+Two different checks live here, and they prove different things:
+
+- **Manual browser check (this subsection).** A real browser loads the page over
+  TCP from a fixture you create in one command. This is the check to run when
+  you want to see the rendered sections yourself.
+- **Automated render check.** `tools/ghub-dashboard-firstrun.test.mjs` renders
+  the *served* page in a DOM: `FIRST-RUN-4` runs the served `dashboard/app.js`
+  against the fixture and asserts the rendered table cells, `FIRST-RUN-5`
+  asserts the rendered page says a missing source is unavailable rather than
+  showing an empty table, `FIRST-RUN-6` through `FIRST-RUN-9` cover the fixture
+  script itself: the printed commands, their shell quoting, and the refusal to
+  overwrite existing files. Those two render tests need the `jsdom` development
+  dependency (`npm ci`) and are skipped with a visible reason without it.
+  `FIRST-RUN-1` through `FIRST-RUN-3` are **API** tests: they reach the server
+  over a Unix socket and assert payloads, not rendered HTML.
+
+Manual recipe. Write the deterministic fixture (one config file, one event
+file, one blocked row) somewhere permanent, then start the dashboard with the
+commands the script prints:
+
+```sh
+cd /absolute/path/to/garden-hub
+node tools/ghub-dashboard-firstrun-demo.mjs /absolute/path/to/garden-hub-demo
+# prints the four GHUB_* settings and the node command; run them, e.g.
+GHUB_DASHBOARD_CONFIG='/absolute/path/to/garden-hub-demo/dashboard.json' \
+GHUB_WORK_DB='/absolute/path/to/garden-hub-demo/works.db' \
+GHUB_EVENTS_DIR='/absolute/path/to/garden-hub-demo/events' \
+GHUB_DASHBOARD_PORT='47820' \
+  node tools/ghub-dashboard.mjs
+```
+
+The script writes only `dashboard.json`, `events/events-2026-12.jsonl` and the
+one documented row in `works.db`. It prints every value single-quoted, so a
+directory with spaces works and a path containing `$(...)` stays data instead
+of running a command — copy the block exactly as printed.
+
+The script refuses to run if any of those three files already exists, so
+pointing it at a directory that holds your real config or event log cannot
+truncate it. To refresh the fixture files in place, pass `--overwrite`; even
+then only the one documented row in `works.db` is replaced and every other row
+is kept, so the database is safe to reuse. The dashboard still binds loopback
+only and stays read-only.
+
+Open `http://127.0.0.1:47820/` in a browser and check the Floor view:
+
+1. **Recent activity** shows two rows, newest first: `BLOCKER_REPORTED` /
+   `agent-2` / `project-1`, then `TASK_CLAIMED` / `agent-1` / `project-1`, above
+   the line "Events shown newest first." The names are the configured
+   allowlist spellings, not `Other agent` / `Other project`.
+2. **Blocked work** shows one row: `example-org/example-repo`, issue `7`,
+   reason `Needs an owner`, above "Blocked work shown newest first."
+3. **Needs the owner** lists one item titled `Needs an owner` with
+   `example-org/example-repo - #7 ...`, and its status line confirms the queue
+   is ordered for triage. The item's age is stated relative to the row's
+   source update, never as live worker presence.
+4. **Working lane** lists the blocked row read from the fixture database, and
+   **Milestone progress** lists the configured repository but reports the
+   milestones as unavailable: the fixture authorizes no `gh` call, so the panel
+   states the source is unavailable instead of showing an empty healthy list.
+
+Then stop the server (Ctrl-C), start it **again without** `GHUB_WORK_DB`, and
+reload. The events table still renders; **Blocked work** says "Blocked work is
+unavailable." and **Needs the owner** says "The queue source is unavailable.
+This is not an empty queue." with no items. That is the difference between an
+empty result and an unavailable source, and it is what `FIRST-RUN-5` asserts
+automatically.
+
+#### Supported platforms and limitations
+
+- **Supported and tested:** macOS and Linux with Node 24+. The launchd service
+  (`tools/service/ghub-service.sh`) is **macOS only**; on Linux run the dashboard
+  as a foreground process or under your own supervisor.
+- **Windows is not tested.** The code uses only Node built-ins and would likely
+  run in a foreground console, but no path here is verified on Windows.
+- **Node 24+ is required** for `node:sqlite`; older Node cannot start the server.
+- GitHub Project, Review, and milestone views need a network egress and, for
+  non-public repositories, an operator-provided read-only token. The dashboard
+  never writes to GitHub and enables no public network exposure.
+
+### Start-up failures and how to recover
+
+Start-up failures are reported on stderr, each with exit status 1 and no URL
+printed. The configuration lines name the offending field but never echo a
+configured value or the file path, so the terminal output is safe to share:
+
+| Line | Meaning | Recovery |
+| --- | --- | --- |
+| `Garden Hub dashboard: invalid port` | `GHUB_DASHBOARD_PORT` is not an integer in 0-65535. | Fix or unset the variable; the default is `47820`. |
+| `Garden Hub dashboard could not start on loopback` | The port is valid but could not be bound on `127.0.0.1`, typically because another process already holds it. | Stop the other listener, or set `GHUB_DASHBOARD_PORT` to a free port (or `0` to let the OS pick one). |
+| `Garden Hub dashboard: the configuration file cannot be read` | `GHUB_DASHBOARD_CONFIG` names a path that is missing or unreadable. | Correct the path, or unset the variable to run with neutral labels. |
+| `Garden Hub dashboard: the configuration file is not valid JSON` | The file exists but does not parse. | Fix the JSON syntax. |
+| `Garden Hub dashboard: the configuration file is invalid: <field> ...` | A value has the wrong type or shape, an invalid regular expression, or a repository that is not `owner/name`. | Fix the named field in the configuration file. |
+
+A rejected configuration is reported before the port is bound, so a bad file
+never leaves a half-serving process behind. The dashboard installs no signal
+handler: it is a foreground process, so stop it with Ctrl-C, or with a signal
+when it runs as a launchd agent. `tools/ghub-dashboard-startup.test.mjs` spawns
+the entry point with an isolated environment and covers each line above,
+including the no-URL and no-stack-trace guarantees.
 
 ### Configuration file
 
@@ -286,23 +411,41 @@ unless the database is configured elsewhere), listens only on `127.0.0.1` at
 `~/Library/Logs/anima/garden-hub-dashboard.log`. It holds no secret. A missing
 node or repository path is an error; nothing is guessed.
 
-If bootstrap fails, `install` restores the previous plist bytes and mode, or
-removes a newly created plist. If it cannot safely restore the path, it reports
-the retained private backup for manual recovery; after a partial write, the
-destination may still be incomplete. Restoring the plist does not restart a
-previously stopped job. Rollback is not atomic against crashes or concurrent
-writers. The no-`--force` content check is repeated on the opened plist, but a
-writer can still change it after the check.
+`install` never opens the installed plist for writing. It writes the whole
+rendered plist to a temporary file in the same directory, flushes it, and
+renames it over the destination, so a failed or short write can only damage
+the temporary file: the installed plist keeps its bytes, mode and inode and no
+recovery copy is needed. A destination that is a symbolic link, is not a
+regular file, or has more than one link is refused before anything is written.
+
+If bootstrap fails, `install` restores the previous plist bytes and mode by the
+same rename, or removes a plist this run created. It restores only after
+checking that the path still is the file it wrote; if anything about the path
+changed it reports the retained private backup under `TMPDIR` for manual
+recovery instead. Restoring the plist does not restart a previously stopped
+job. The rename is atomic per file, but a crash between the rename and the
+bootstrap leaves the new plist loaded by nobody; the next `install` repairs
+that.
+
+`install` and `uninstall` take an advisory lock, a `.ghub-service.lock`
+directory beside the plist holding the holder's pid, for the interval in which
+they read the destination and replace or remove it. A second run fails closed
+naming the holder instead of interleaving with the first; a lock whose process
+is gone is taken over. The lock excludes another run of this script only, not
+an editor or an unrelated tool, so the destination is still checked immediately
+before the rename. A writer can still change the path after that check.
 
 `uninstall` unloads a loaded job before removing its plist. It also removes a
-leftover plist if `launchctl` reports that this exact job is absent using a
-specific response observed on macOS. `launchctl` output is not a stable API:
-other errors or responses leave any existing plist in place and report an
-error. An operator who has independently verified that the job is absent may
-remove a leftover plist manually. Concurrent changes to the job between the
-status check and removal are not coordinated by this command.
-`status` reports `job: unknown` if launchctl cannot establish whether the job
-is loaded.
+leftover plist when `launchctl` exits 113 and its message says that this exact
+job cannot be found in this user's gui domain. The wording is read for what it
+asserts rather than compared to one recorded string, so a change of prefix or
+spacing does not require a patch; a message naming another job or another user,
+any other exit status, or no `launchctl` at all leaves any existing plist in
+place and reports an error. An operator who has independently verified that the
+job is absent may remove a leftover plist manually. The launchd job can still
+change between the state query and the removal; that window is narrowed by the
+lock but not closed. `status` takes no lock and reports `job: unknown` if
+launchctl cannot establish whether the job is loaded.
 
 ## Channel conversation controls
 
@@ -327,6 +470,28 @@ Controls are accepted only from the configured operator in the configured chat; 
 | `/think [effort]` | Lists or selects a reasoning effort the selected model advertises; unadvertised values are rejected. |
 
 One operation runs at a time: a second compact/wrapup/summary reports `busy` without queueing, while normal messages keep flowing. An operation that outlives `deadlineMs` settles as `uncertain` with `deadline-exceeded`, and one interrupted by a restart surfaces as `uncertain` with `interrupted-restart`; neither is retried automatically.
+
+An adapter with a readiness probe can create controls with
+`initialReadiness: 'failed'`, then call `controls.observeChannelReadiness('ready')`
+only after it has evidence the channel is ready for new work. On loss, call
+`controls.observeChannelReadiness('failed', { cause: 'worker-exited' })`
+(use `probe-failed` or `transport-unavailable` when applicable). Without an
+observer, controls keep their previous behaviour. While failed the controller
+does not admit new control commands; ordinary messages stay adapter-owned.
+An admitted operation becomes `uncertain` with `channel-readiness-lost`.
+The controller persists this outcome; if the write fails, it still settles the
+caller as uncertain and reports `persistence: 'write-failed'`. A late result does not overwrite that outcome, change
+local control state, or advance a multi-step control. Readiness returning
+permits a fresh command; it never replays the interrupted one. An adapter
+must supply current observations in order, and must establish that new work is
+safe before reporting ready; the controller cannot cancel or verify remote
+effects.
+
+Each readiness transition emits one content-free diagnostic (JSON on stderr by
+default, or the injected `onDiagnostic` sink): from/to readiness, bounded
+cause, active control type, persistence result, and whether an outcome remains uncertain. This
+adapter boundary does not diagnose the original incident or supervise an
+external worker.
 
 ## Tests
 

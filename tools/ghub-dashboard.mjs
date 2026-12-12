@@ -26,6 +26,7 @@ import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import { pageEvents, storeDir } from './ghub-log.mjs';
 import { createEventLogSessionSource, readSessions, unsupportedCapabilities } from './ghub-sessions.mjs';
+import { createAssignmentApi } from './ghub-assignment-api.mjs';
 
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
 const DASHBOARD_DIR = join(ROOT, 'dashboard');
@@ -68,8 +69,19 @@ const MAX_QUEUE_REFRESH_SECONDS = 2147483;
 
 // --- configuration --------------------------------------------------------
 
+// A configuration error's message is printed verbatim on stderr before the
+// process exits, so it names the offending field but never echoes the
+// configured value: those are allowlist entries the operator may not want in
+// a log or terminal scrollback.
+class DashboardConfigError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = 'DashboardConfigError';
+  }
+}
+
 function fail(message) {
-  throw new Error(`dashboard configuration: ${message}`);
+  throw new DashboardConfigError(message);
 }
 
 function stringList(value, field) {
@@ -102,7 +114,7 @@ function blockedReasonList(value) {
       // Keep the compiled expression reachable for the server.
       new RegExp(pattern); // eslint-disable-line no-new
     } catch {
-      fail(`blockedReasons pattern is not a valid regular expression: ${pattern}`);
+      fail('blockedReasons pattern is not a valid regular expression');
     }
     return { pattern, label };
   });
@@ -169,19 +181,27 @@ export function loadConfigFile(path) {
   try {
     text = readFileSync(path, 'utf8');
   } catch {
-    throw new Error('dashboard configuration: cannot read configuration file');
+    throw new DashboardConfigError('the configuration file cannot be read');
   }
   let raw;
   try {
     raw = JSON.parse(text);
   } catch {
-    throw new Error('dashboard configuration: configuration file is not valid JSON');
+    throw new DashboardConfigError('the configuration file is not valid JSON');
   }
-  const config = normalizeConfig(raw);
-  for (const repository of config.repositories) {
-    if (!REPOSITORY_PATTERN.test(repository)) {
-      fail(`repositories entries must look like "owner/name": ${repository}`);
+  let config;
+  try {
+    config = normalizeConfig(raw);
+    for (const repository of config.repositories) {
+      if (!REPOSITORY_PATTERN.test(repository)) {
+        fail('repositories entries must look like "owner/name"');
+      }
     }
+  } catch (error) {
+    if (error instanceof DashboardConfigError) {
+      throw new DashboardConfigError(`the configuration file is invalid: ${error.message}`);
+    }
+    throw error;
   }
   return config;
 }
@@ -190,7 +210,7 @@ function compileConfig(raw) {
   const config = normalizeConfig(raw);
   for (const repository of config.repositories) {
     if (!REPOSITORY_PATTERN.test(repository)) {
-      fail(`repositories entries must look like "owner/name": ${repository}`);
+      fail('repositories entries must look like "owner/name"');
     }
   }
   const lower = (list) => new Map(list.map((value) => [value.toLowerCase(), value]));
@@ -565,9 +585,18 @@ function tokenMatches(header, token) {
 
 export function createDashboardServer(options = {}) {
   const {
-    config: rawConfig, configPath, dbPath, eventsDir, githubRunner,
+    config: rawConfig,
+    configPath,
+    dbPath,
+    eventsDir,
+    githubRunner,
+    assignmentsDir,
+    assignmentIdentities,
+    staleAfterSeconds,
     sessionToken = process.env.GHUB_DASHBOARD_TOKEN || undefined,
-    sessionSource: injectedSource, sessionStaleAfterSeconds: injectedStale, now,
+    sessionSource: injectedSource,
+    sessionStaleAfterSeconds: injectedStale,
+    now,
   } = options;
   const config = compileConfig(configPath ? loadConfigFile(configPath) : rawConfig);
   const store = eventsDir ?? storeDir();
@@ -575,6 +604,12 @@ export function createDashboardServer(options = {}) {
   const clock = typeof now === 'function' ? now : () => new Date();
   const sessionSource = injectedSource ?? createEventLogSessionSource({ dir: store });
   const sessionStale = injectedStale ?? config.sessionStaleAfterSeconds;
+  const assignments = createAssignmentApi({
+    stateRoot: assignmentsDir,
+    identities: assignmentIdentities,
+    ...(staleAfterSeconds === undefined ? {} : { staleAfterSeconds }),
+    ...(now === undefined ? {} : { now }),
+  });
 
   return createServer((req, res) => {
     const host = req.headers.host;
@@ -585,15 +620,21 @@ export function createDashboardServer(options = {}) {
     if (origin !== undefined && !ORIGIN_PATTERN.test(origin)) {
       return json(res, 403, { error: 'Forbidden' });
     }
-    if (req.method !== 'GET') {
-      return json(res, 405, { error: 'Method not allowed' }, { Allow: 'GET' });
-    }
 
     let url;
     try {
       url = new URL(req.url, 'http://127.0.0.1');
     } catch {
       return json(res, 400, { error: 'Invalid request' });
+    }
+
+    // Assignment writes are the only non-GET routes. They authenticate their
+    // own identity and exact loopback origin before touching the store.
+    if (req.method !== 'GET') {
+      if (assignments.matchWrite(url) && assignments.handleWrite(req, res, url, json)) return;
+      return json(res, 405, { error: 'Method not allowed' }, { Allow: 'GET' });
+    } else if (assignments.handleRead(url, json, res)) {
+      return;
     }
 
     const asset = ASSETS.get(url.pathname);
@@ -753,16 +794,32 @@ if (main) {
     console.error('Garden Hub dashboard: invalid port');
     process.exitCode = 1;
   } else {
-    createDashboardServer({
-      configPath: process.env.GHUB_DASHBOARD_CONFIG || undefined,
-      dbPath: process.env.GHUB_WORK_DB || undefined,
-    })
-      .listen(port, '127.0.0.1', function ready() {
-        console.log(`Garden Hub dashboard: http://127.0.0.1:${this.address().port}/`);
-      })
-      .on('error', () => {
-        console.error('Garden Hub dashboard could not start on loopback');
-        process.exitCode = 1;
+    let server;
+    let configError = null;
+    try {
+      server = createDashboardServer({
+        configPath: process.env.GHUB_DASHBOARD_CONFIG || undefined,
+        dbPath: process.env.GHUB_WORK_DB || undefined,
       });
+    } catch (error) {
+      // A first run fails here when the configuration file is missing,
+      // unparseable or invalid. Report the one-line cause instead of an
+      // uncaught throw and a module stack trace, and never print a URL.
+      if (!(error instanceof DashboardConfigError)) throw error;
+      configError = error;
+    }
+    if (configError) {
+      console.error(`Garden Hub dashboard: ${configError.message}`);
+      process.exitCode = 1;
+    } else {
+      server
+        .listen(port, '127.0.0.1', function ready() {
+          console.log(`Garden Hub dashboard: http://127.0.0.1:${this.address().port}/`);
+        })
+        .on('error', () => {
+          console.error('Garden Hub dashboard could not start on loopback');
+          process.exitCode = 1;
+        });
+    }
   }
 }

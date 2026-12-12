@@ -593,7 +593,13 @@ for (const failure of ['before', 'partial']) test(`SVC-BOOTSTRAP-5: ${failure} b
   } finally { f.cleanup(); }
 });
 
-test('SVC-BOOTSTRAP-6: partial write failure preserves the private preimage for recovery', () => {
+// Before the rename-based replacement this case was the defect: a partial
+// write left the installed plist truncated and the run had to retain a private
+// preimage for the operator to restore by hand. The write can now only damage
+// a temporary file, so the destination is already correct and no recovery
+// copy is needed; SVC-ATOMIC-1 is the same failure with the stronger
+// assertions (bytes, mode and inode of the destination).
+test('SVC-BOOTSTRAP-6: partial write failure leaves the installed plist whole', () => {
   const f = makeInstallFixture({ bootstrapStatus: 7 });
   try {
     const original = Buffer.from([0, 255, 10, 65, 66]);
@@ -605,14 +611,11 @@ test('SVC-BOOTSTRAP-6: partial write failure preserves the private preimage for 
     const result = f.install('--force');
     assert.notEqual(result.status, 0);
     assert.match(result.stderr, /cannot safely write/);
-    assert.match(result.stderr, /rollback failed/i);
     assert.equal(existsSync(f.log), false, 'launchctl must not run after a partial write');
-    const backups = readdirSync(f.temp).filter((name) => name.startsWith('ghub-service-rollback.'));
-    assert.equal(backups.length, 1);
-    const backup = join(f.temp, backups[0]);
-    assert.deepEqual(readFileSync(join(backup, 'previous')), original);
-    assert.equal(statSync(join(backup, 'previous')).mode & 0o777, 0o600);
-    assert.ok(result.stderr.includes(backup));
+    assert.deepEqual(readFileSync(f.agent), original, 'the installed plist keeps every byte');
+    assert.equal(statSync(f.agent).mode & 0o777, 0o600, 'the installed plist keeps its mode');
+    assert.equal(readdirSync(f.temp).length, 0, 'no recovery copy is needed and none is retained');
+    assert.deepEqual(readdirSync(dirname(f.agent)).filter((n) => n !== `${LABEL}.plist`), []);
   } finally { f.cleanup(); }
 });
 
@@ -873,3 +876,229 @@ for (const port of ['09123', '00080', '065535']) {
     }
   });
 }
+
+// ---------------------------------------------------------------------------
+// Item 1 of #37: the plist is replaced by renaming a fully written, synced
+// temporary file over it, so an I/O error can no longer leave the destination
+// truncated or half written. Item 2: cooperating invocations of this script
+// take an exclusive lock, so the checks and the replacement are not split by
+// another ghub-service run. Both are only visible through the filesystem, so
+// the tests read the destination and the directory rather than the script.
+const LOCK_NAME = '.ghub-service.lock';
+
+for (const failure of ['partial', 'immediate']) {
+  test(`SVC-ATOMIC-1: ${failure} write failure leaves the installed plist intact`, () => {
+    const f = makeInstallFixture();
+    try {
+      const original = Buffer.from('operator plist before the failed install\n');
+      writeFileSync(f.agent, original);
+      chmodSync(f.agent, 0o600);
+      const before = statSync(f.agent);
+      const hook = join(f.root, 'partial-write.cjs');
+      writeFileSync(hook, [
+        "const fs = require('node:fs');",
+        'const write = fs.writeSync;',
+        'fs.writeSync = function(fd, data, ...args) {',
+        "  if (Buffer.isBuffer(data) && data.toString('utf8', 0, 5) === '<?xml') {",
+        "    if (process.env.GHUB_TEST_PARTIAL_WRITE === 'partial') write.call(this, fd, data, 0, 10, 0);",
+        "    throw new Error('injected write failure');",
+        '  }',
+        '  return write.call(this, fd, data, ...args);',
+        '};',
+        '',
+      ].join('\n'));
+      f.env.NODE_OPTIONS = `--require=${hook}`;
+      f.env.GHUB_TEST_PARTIAL_WRITE = failure === 'partial' ? 'partial' : 'none';
+      const result = f.install('--force');
+      assert.notEqual(result.status, 0, 'install must report the failed write');
+      assert.match(result.stderr, /cannot safely write/);
+      assert.deepEqual(readFileSync(f.agent), original, 'the destination must keep its old bytes');
+      assert.equal(statSync(f.agent).mode & 0o777, 0o600, 'the destination must keep its mode');
+      assert.equal(statSync(f.agent).ino, before.ino, 'the destination inode must be untouched');
+      assert.equal(existsSync(f.log), false, 'launchctl must not run after a failed write');
+      assert.deepEqual(readdirSync(dirname(f.agent)).filter((n) => n !== `${LABEL}.plist`), [], 'no temporary or backup file may be left beside the plist');
+      assert.equal(readdirSync(f.temp).length, 0, 'the state directory must be cleaned up');
+    } finally { f.cleanup(); }
+  });
+}
+
+test('SVC-ATOMIC-2: a failed fresh install leaves no destination behind', () => {
+  const f = makeInstallFixture();
+  try {
+    const hook = join(f.root, 'partial-write.cjs');
+    writeFileSync(hook, [
+      "const fs = require('node:fs');",
+      'const write = fs.writeSync;',
+      'fs.writeSync = function(fd, data, ...args) {',
+      "  if (Buffer.isBuffer(data) && data.toString('utf8', 0, 5) === '<?xml') write.call(this, fd, data, 0, 10, 0);",
+      '  throw new Error(\'injected write failure\');',
+      '};',
+      '',
+    ].join('\n'));
+    f.env.NODE_OPTIONS = `--require=${hook}`;
+    const result = f.install();
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /cannot safely write/);
+    assert.equal(existsSync(f.agent), false, 'a partial plist must never appear');
+    assert.deepEqual(readdirSync(dirname(f.agent)), [], 'the agent directory must hold no leftovers');
+    assert.equal(existsSync(f.log), false, 'launchctl must not run');
+  } finally { f.cleanup(); }
+});
+
+test('SVC-ATOMIC-3: replacing a plist swaps the whole file in one step', () => {
+  const f = makeInstallFixture();
+  try {
+    writeFileSync(f.agent, 'operator plist\n');
+    chmodSync(f.agent, 0o600);
+    const before = statSync(f.agent);
+    const result = f.install('--force');
+    assert.equal(result.status, 0, result.stderr);
+    const after = statSync(f.agent);
+    assert.notEqual(after.ino, before.ino, 'the destination must be replaced by rename, not rewritten in place');
+    assert.equal(after.nlink, 1);
+    assert.equal(after.size, Buffer.byteLength(readFileSync(f.agent)));
+    assert.match(readFileSync(f.agent, 'utf8'), /^<\?xml/);
+    assert.equal(after.mode & 0o777, 0o644);
+    assert.deepEqual(readdirSync(dirname(f.agent)).filter((n) => n !== `${LABEL}.plist`), [], 'no temporary or backup file may outlive a successful install');
+    assert.equal(readdirSync(f.temp).length, 0);
+  } finally { f.cleanup(); }
+});
+
+test('SVC-ATOMIC-4: a failed previous-copy write aborts before replacing anything', () => {
+  const f = makeInstallFixture();
+  try {
+    const original = Buffer.from('operator plist before the failed install\n');
+    writeFileSync(f.agent, original);
+    chmodSync(f.agent, 0o600);
+    const hook = join(f.root, 'prev-write.cjs');
+    writeFileSync(hook, [
+      "const fs = require('node:fs');",
+      'const write = fs.writeFileSync;',
+      'fs.writeFileSync = function(p, ...rest) {',
+      "  if (typeof p === 'string' && /ghub-service-rollback\\.[^/]+\\/previous$/.test(p)) throw new Error('injected previous-copy failure');",
+      '  return write.call(this, p, ...rest);',
+      '};',
+      '',
+    ].join('\n'));
+    f.env.NODE_OPTIONS = `--require=${hook}`;
+    const result = f.install('--force');
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /cannot safely write/);
+    assert.deepEqual(readFileSync(f.agent), original);
+    assert.deepEqual(readdirSync(dirname(f.agent)).filter((n) => n !== `${LABEL}.plist`), []);
+    assert.equal(existsSync(f.log), false, 'launchctl must not run');
+  } finally { f.cleanup(); }
+});
+
+test('SVC-LOCK-1: a held lock makes install fail closed without touching the plist', () => {
+  const f = makeInstallFixture();
+  try {
+    const lock = join(dirname(f.agent), LOCK_NAME);
+    mkdirSync(lock);
+    writeFileSync(join(lock, 'pid'), `${process.pid}\n`);
+    const result = f.install();
+    assert.notEqual(result.status, 0, 'a second invocation must not proceed');
+    assert.match(result.stderr, /another|in progress/i);
+    assert.equal(existsSync(f.agent), false, 'no plist may be written');
+    assert.equal(existsSync(f.log), false, 'launchctl must not be called');
+    assert.ok(existsSync(lock), 'a held lock belongs to its holder, not to this run');
+  } finally { f.cleanup(); }
+});
+
+test('SVC-LOCK-2: a lock left by a dead process is taken over', () => {
+  const f = makeInstallFixture();
+  try {
+    const lock = join(dirname(f.agent), LOCK_NAME);
+    mkdirSync(lock);
+    writeFileSync(join(lock, 'pid'), '2147483646\n');
+    const result = f.install();
+    assert.equal(result.status, 0, result.stderr);
+    assert.ok(existsSync(f.agent));
+    assert.equal(existsSync(lock), false, 'the taken-over lock must be released');
+  } finally { f.cleanup(); }
+});
+
+test('SVC-LOCK-3: the lock is released after a successful and after a refused install', () => {
+  const f = makeInstallFixture();
+  try {
+    let result = f.install();
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(existsSync(join(dirname(f.agent), LOCK_NAME)), false, 'a successful install must release the lock');
+    result = f.install('--bogus-option');
+    assert.notEqual(result.status, 0);
+    assert.equal(existsSync(join(dirname(f.agent), LOCK_NAME)), false, 'a refused install must release the lock');
+  } finally { f.cleanup(); }
+});
+
+test('SVC-LOCK-4: uninstall honours a held lock', () => {
+  const f = makeUninstallFixture();
+  try {
+    const lock = join(dirname(f.agent), LOCK_NAME);
+    mkdirSync(lock);
+    writeFileSync(join(lock, 'pid'), `${process.pid}\n`);
+    const result = f.uninstall();
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /another|in progress/i);
+    assert.equal(readFileSync(f.agent, 'utf8'), 'operator plist\n', 'the plist must survive');
+  } finally { f.cleanup(); }
+});
+
+// ---------------------------------------------------------------------------
+// Item 3 of #37: the wording launchctl uses is not an API. What establishes
+// that this job is absent is the exact status and a message that names this
+// label in this uid's gui domain; the prefix and the spacing around it are not
+// load-bearing, so an OS message change must not force a code patch.
+test('SVC-ABSENT-1: an absence message with different wording is still evidence', () => {
+  const uid = process.getuid();
+  for (const message of [
+    `Could not find service "${LABEL}" in domain for user gui: ${uid}`,
+    `Bad request.\nCould not find service "${LABEL}" in domain for user gui: ${uid}\n`,
+  ]) {
+    const f = makeUninstallFixture({ printStatus: 113, printError: message });
+    try {
+      const status = f.status();
+      assert.equal(status.status, 0, status.stderr);
+      assert.ok(status.stdout.includes(`job: not loaded (${LABEL})`), status.stdout);
+      const removed = f.uninstall();
+      assert.equal(removed.status, 0, removed.stderr);
+      assert.equal(existsSync(f.agent), false);
+    } finally { f.cleanup(); }
+  }
+});
+
+test('SVC-ABSENT-2: a message about another domain is not evidence', () => {
+  const f = makeUninstallFixture({
+    printStatus: 113,
+    printError: `Could not find service "${LABEL}" in domain for user gui: 999999999`,
+  });
+  try {
+    const status = f.status();
+    assert.ok(status.stdout.includes(`job: unknown (${LABEL})`), status.stdout);
+    const removed = f.uninstall();
+    assert.notEqual(removed.status, 0);
+    assert.equal(readFileSync(f.agent, 'utf8'), 'operator plist\n');
+  } finally { f.cleanup(); }
+});
+
+test('SVC-ABSENT-3: a message naming another job is not evidence', () => {
+  const uid = process.getuid();
+  const f = makeUninstallFixture({
+    printStatus: 113,
+    printError: `Could not find service "${LABEL}-extra" in domain for user gui: ${uid}`,
+  });
+  try {
+    const status = f.status();
+    assert.ok(status.stdout.includes(`job: unknown (${LABEL})`), status.stdout);
+  } finally { f.cleanup(); }
+});
+
+test('SVC-LOCK-5: a first install on a machine without the agent directory still works', () => {
+  const f = makeInstallFixture();
+  try {
+    rmSync(join(f.root, 'home'), { recursive: true, force: true });
+    const result = f.install();
+    assert.equal(result.status, 0, result.stderr);
+    assert.ok(existsSync(f.agent), 'the plist must be installed');
+    assert.equal(existsSync(join(dirname(f.agent), LOCK_NAME)), false, 'the lock must not survive the run');
+  } finally { f.cleanup(); }
+});

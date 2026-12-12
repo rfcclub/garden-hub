@@ -90,6 +90,93 @@ agent_path() {
   printf '%s/%s.plist\n' "$(agent_dir)" "${LABEL}"
 }
 
+# ---------------------------------------------------------------------------
+# Mutual exclusion between invocations of this script.
+#
+# The checks on the destination and the replacement of it are not one atomic
+# step, so two runs could interleave and one could replace or remove what the
+# other just decided about. A lock directory beside the plist closes that for
+# cooperating runs; it is advisory and cannot exclude an unrelated process.
+# `mkdir` is atomic on every filesystem this script can meet, and bash 3.2 has
+# no portable flock, so the directory is the lock.
+LOCK_NAME=".ghub-service.lock"
+LOCK_DIR=""
+release_lock() {
+  if [ -n "${LOCK_DIR}" ]; then
+    # Only release a lock that is still ours: never let a late trap delete a
+    # successor's lock. The old code removed the pid file and then removed the
+    # directory, so it deleted whatever lock was there at exit.
+    if [ "$(cat "${LOCK_DIR}/pid" 2>/dev/null || true)" = "$$" ]; then
+      rm -f "${LOCK_DIR}/pid" 2>/dev/null || true
+      rmdir "${LOCK_DIR}" 2>/dev/null || true
+    fi
+    LOCK_DIR=""
+  fi
+}
+trap release_lock EXIT
+lock_is_stale() {
+  local dir="$1" pid
+  pid="$(cat "${dir}/pid" 2>/dev/null || true)"
+  case "${pid}" in
+    ''|*[!0-9]*)
+      sleep 0.2
+      pid="$(cat "${dir}/pid" 2>/dev/null || true)"
+      case "${pid}" in
+        ''|*[!0-9]*) return 0 ;;
+        *) kill -0 "${pid}" 2>/dev/null && return 1 || return 0 ;;
+      esac
+      ;;
+    *) kill -0 "${pid}" 2>/dev/null && return 1 || return 0 ;;
+  esac
+}
+_write_own_pid() {  # $1 = dir; fails if the dir is not ours
+  printf '%s\n' "$$" > "$1/pid" ||
+    { rmdir "$1" 2>/dev/null || true; die "cannot write the lock pid in $1"; }
+  if [ "$(cat "$1/pid" 2>/dev/null || true)" != "$$" ]; then
+    die "lost the lock to another run while writing $1/pid; refusing to continue"
+  fi
+  LOCK_DIR="$1"
+}
+acquire_lock() {
+  local dir grave attempt ino
+  require_home
+  dir="$(agent_dir)/${LOCK_NAME}"
+  # The lock lives beside the plist, so the parent must exist first: on a fresh
+  # machine `uninstall` died here with "cannot clear the stale lock" because
+  # `mkdir` could not create the lock inside a directory that did not exist.
+  mkdir -p "$(agent_dir)" 2>/dev/null ||
+    die "cannot create $(agent_dir); refusing to continue"
+  for attempt in 1 2 3 4 5; do
+    if mkdir "${dir}" 2>/dev/null; then _write_own_pid "${dir}"; return 0; fi
+    lock_is_stale "${dir}" || break
+    # Stale takeover is itself a critical section. Two runs that both judged
+    # the lock stale used to race here (rmdir one's lock, then mkdir its own),
+    # and the owner's finding was that both then entered the protected work.
+    # A second mkdir-based token serialises exactly the reclaimers; the winner
+    # clears the stale lock and loops back to an ordinary mkdir, so the lock is
+    # only ever created by one plain atomic mkdir.
+    reclaim="${dir}.reclaim"
+    if mkdir "${reclaim}" 2>/dev/null; then
+      printf '%s\n' "$$" > "${reclaim}/pid" 2>/dev/null || true
+      if lock_is_stale "${dir}"; then   # re-check under the reclaim token
+        ino="$(ls -di "${dir}" 2>/dev/null | awk '{print $1}')"
+        grave="${dir}.stale.$$"
+        if [ -n "${ino}" ] && mv "${dir}" "${grave}" 2>/dev/null; then
+          rm -rf "${grave}" 2>/dev/null || true
+        fi
+      fi
+      rm -f "${reclaim}/pid" 2>/dev/null || true
+      rmdir "${reclaim}" 2>/dev/null || true
+    else
+      # A crashed reclaimer could leave the token behind; clear it only if its
+      # owner is gone.
+      lock_is_stale "${reclaim}" && { rm -rf "${reclaim}" 2>/dev/null || true; }
+      sleep 0.05
+    fi
+  done
+  die "another ghub-service run is in progress $(cat "${dir}/pid" 2>/dev/null || echo "(no pid)"); refusing to continue"
+}
+
 # The port the agent was actually installed with. `status` asks the running
 # dashboard, not the ambient environment: after `GHUB_DASHBOARD_PORT=5000
 # install`, a plain `status` still probed the default and reported no response.
@@ -227,6 +314,13 @@ cmd_install() {
   plist="$(render)" || die "cannot render plist; nothing written"
   agent="$(agent_path)"
 
+  # The lock is a directory beside the plist, so the agent directory must exist
+  # first. This is the first thing install changes on disk; every refusal that
+  # comes before it (a bad port, a missing node, a missing dashboard) has
+  # already happened, so nothing is created for a run that cannot proceed.
+  mkdir -p "$(agent_dir)" || die "cannot create $(agent_dir)"
+  acquire_lock
+
   [ ! -L "${agent}" ] || die "${agent} is a symbolic link; refusing to install"
   if [ -e "${agent}" ] && [ ! -f "${agent}" ]; then
     die "${agent} is not a regular file; refusing to install"
@@ -236,100 +330,135 @@ cmd_install() {
     die "${agent} exists with different contents; re-run with --force to replace it"
   fi
 
-  mkdir -p "$(agent_dir)" "$(log_dir)"
+  mkdir -p "$(log_dir)" || die "cannot create $(log_dir)"
   node="$(resolve_node)"
   rollback_dir="$(mktemp -d "${TMPDIR:-/tmp}/ghub-service-rollback.XXXXXXXX")" ||
     die "cannot create private plist backup"
   chmod 700 "${rollback_dir}" || die "cannot secure plist backup: ${rollback_dir}"
 
-  # A private snapshot is written before truncation; the open descriptor is
-  # checked for links. File writes and path replacement are not atomic with
-  # concurrent writers, so a failed identity check retains the backup.
+  # A private snapshot is written before the destination is touched, so a
+  # bootstrap failure can put back the previous bytes and mode.
   cleanup_plist_backup() {
     rm -f "${rollback_dir}/previous" "${rollback_dir}/state.json" &&
       rmdir "${rollback_dir}"
   }
-  rollback_plist() {
+
+  install_write() {
     "${node}" -e '
-      const fs = require("node:fs"), crypto = require("node:crypto"), flags = fs.constants;
-      const path = process.argv[1], dir = process.argv[2];
-      const state = JSON.parse(fs.readFileSync(dir + "/state.json", "utf8"));
-      const same = st => st.isFile() && st.nlink === 1n && String(st.dev) === state.dev && String(st.ino) === state.ino;
-      const fd = fs.openSync(path, flags.O_RDWR | flags.O_NOFOLLOW);
+      const fs = require("node:fs"), crypto = require("node:crypto"), path = require("node:path");
+      const flags = fs.constants;
+      if (typeof flags.O_NOFOLLOW !== "number") throw new Error("O_NOFOLLOW is unavailable");
+      const data = fs.readFileSync(0);
+      const dest = process.argv[1], dir = process.argv[2], force = process.argv[3] === "1";
+      const sha = (buf) => crypto.createHash("sha256").update(buf).digest("hex");
+
+      // The destination is never opened for writing: a partial write can only
+      // ever land in the temporary file beside it, which is removed on failure.
+      let existed = false, previous = null, previousMode = 0o644;
       try {
-        const current = fs.fstatSync(fd, { bigint: true });
-        if (!same(current) || !same(fs.lstatSync(path, { bigint: true }))) throw new Error("plist identity changed");
-        if ((current.mode & 0o7777n) !== 0o644n) throw new Error("plist mode changed");
-        if (crypto.createHash("sha256").update(fs.readFileSync(fd)).digest("hex") !== state.writtenSha256) throw new Error("plist contents changed");
-        if (state.existed) {
-          const old = fs.readFileSync(dir + "/previous");
-          fs.ftruncateSync(fd, 0);
-          let offset = 0;
-          while (offset < old.length) offset += fs.writeSync(fd, old, offset, old.length - offset, offset);
-          fs.fchmodSync(fd, state.mode);
-          if (!same(fs.lstatSync(path, { bigint: true }))) throw new Error("plist path changed during restore");
-        } else {
-          // No portable unlink-if-inode primitive; a concurrent replacement
-          // between this check and unlink remains an operator-visible risk.
-          fs.unlinkSync(path);
-        }
-      } finally { fs.closeSync(fd); }
+        const link = fs.lstatSync(dest);
+        if (link.isSymbolicLink()) throw new Error("destination is a symbolic link");
+        if (!link.isFile()) throw new Error("destination is not a regular file");
+        const fd = fs.openSync(dest, flags.O_RDONLY | flags.O_NOFOLLOW);
+        try {
+          const st = fs.fstatSync(fd, { bigint: true });
+          if (!st.isFile()) throw new Error("destination is not a regular file");
+          if (st.nlink !== 1n) throw new Error("destination has " + st.nlink + " hard links; refusing to write through them");
+          previousMode = Number(st.mode & 0o7777n);
+          previous = fs.readFileSync(fd);
+          existed = true;
+          if (!force && !previous.equals(data)) throw new Error("destination has different contents; re-run with --force");
+          fs.writeFileSync(path.join(dir, "previous"), previous, { flag: "wx", mode: 0o600 });
+        } finally { fs.closeSync(fd); }
+      } catch (err) {
+        if (err.code !== "ENOENT") throw err;
+      }
+
+      // Write the whole plist to a new file in the same directory, flush it,
+      // then rename it over the destination: one step, or nothing.
+      const tmp = dest + ".new-" + process.pid + "-" + crypto.randomBytes(6).toString("hex");
+      let fd = -1, state = null;
+      try {
+        fd = fs.openSync(tmp, flags.O_WRONLY | flags.O_CREAT | flags.O_EXCL | flags.O_NOFOLLOW, 0o644);
+        let offset = 0;
+        while (offset < data.length) offset += fs.writeSync(fd, data, offset, data.length - offset, offset);
+        fs.fchmodSync(fd, 0o644);
+        fs.fsyncSync(fd);
+        const st = fs.fstatSync(fd, { bigint: true });
+        if (!st.isFile()) throw new Error("temporary plist is not a regular file");
+        if (st.nlink !== 1n) throw new Error("temporary plist has " + st.nlink + " hard links");
+        state = { existed, previousMode, dev: String(st.dev), ino: String(st.ino), mode: 0o644, writtenSha256: sha(data) };
+      } catch (err) {
+        try { if (fd !== -1) fs.closeSync(fd); } catch (_) {}
+        try { fs.unlinkSync(tmp); } catch (_) {}
+        throw err;
+      }
+      try { fs.closeSync(fd); } catch (_) {}
+      try {
+        fs.writeFileSync(path.join(dir, "state.json"), JSON.stringify(state), { flag: "wx", mode: 0o600 });
+        fs.renameSync(tmp, dest);
+      } catch (err) {
+        try { fs.unlinkSync(tmp); } catch (_) {}
+        throw err;
+      }
+    ' "${agent}" "${rollback_dir}" "${force}"
+  }
+
+  # Put the destination back. The path must still be the file this run wrote:
+  # a symlink, a hard link, different bytes or a different mode all mean
+  # somebody else has it now, and overwriting that would be worse than failing.
+  restore_plist() {
+    "${node}" -e '
+      const fs = require("node:fs"), crypto = require("node:crypto"), path = require("node:path");
+      const flags = fs.constants;
+      const dest = process.argv[1], dir = process.argv[2];
+      const state = JSON.parse(fs.readFileSync(path.join(dir, "state.json"), "utf8"));
+      const sha = (buf) => crypto.createHash("sha256").update(buf).digest("hex");
+      const same = (st) => st.isFile() && st.nlink === 1n && String(st.dev) === state.dev && String(st.ino) === state.ino;
+      const link = fs.lstatSync(dest, { bigint: true });
+      if (link.isSymbolicLink()) throw new Error("plist identity changed");
+      if (!same(link)) throw new Error("plist identity changed");
+      if (Number(link.mode & 0o7777n) !== state.mode) throw new Error("plist mode changed");
+      if (sha(fs.readFileSync(dest)) !== state.writtenSha256) throw new Error("plist contents changed");
+      if (!state.existed) {
+        fs.unlinkSync(dest);
+        return;
+      }
+      const old = fs.readFileSync(path.join(dir, "previous"));
+      const tmp = dest + ".restore-" + process.pid + "-" + crypto.randomBytes(6).toString("hex");
+      let fd = -1;
+      try {
+        fd = fs.openSync(tmp, flags.O_WRONLY | flags.O_CREAT | flags.O_EXCL | flags.O_NOFOLLOW, state.mode);
+        let offset = 0;
+        while (offset < old.length) offset += fs.writeSync(fd, old, offset, old.length - offset, offset);
+        fs.fchmodSync(fd, state.previousMode);
+        fs.fsyncSync(fd);
+      } catch (err) {
+        try { if (fd !== -1) fs.closeSync(fd); } catch (_) {}
+        try { fs.unlinkSync(tmp); } catch (_) {}
+        throw err;
+      }
+      try { fs.closeSync(fd); } catch (_) {}
+      try {
+        fs.renameSync(tmp, dest);
+      } catch (err) {
+        try { fs.unlinkSync(tmp); } catch (_) {}
+        throw err;
+      }
     ' "${agent}" "${rollback_dir}"
   }
-  if ! printf '%s\n' "${plist}" | "${node}" -e '
-    const fs = require("node:fs"), crypto = require("node:crypto");
-    const flags = fs.constants;
-    if (typeof flags.O_NOFOLLOW !== "number") throw new Error("O_NOFOLLOW is unavailable");
-    const data = fs.readFileSync(0);
-    const path = process.argv[1], dir = process.argv[2];
-    let fd, existed = false, snapshot = false;
-    try {
-      fd = fs.openSync(path, flags.O_RDWR | flags.O_CREAT | flags.O_EXCL | flags.O_NOFOLLOW, 0o644);
-    } catch (err) {
-      if (err.code !== "EEXIST") throw err;
-      existed = true;
-      fd = fs.openSync(path, flags.O_RDWR | flags.O_NOFOLLOW);
-    }
-    try {
-      const st = fs.fstatSync(fd, { bigint: true });
-      if (!st.isFile()) throw new Error("destination is not a regular file");
-      if (st.nlink !== 1n) throw new Error("destination has " + st.nlink + " hard links; refusing to write through them");
-      if (existed) {
-        const previous = fs.readFileSync(fd);
-        if (process.argv[3] !== "1" && !previous.equals(data)) throw new Error("destination has different contents; re-run with --force");
-        fs.writeFileSync(dir + "/previous", previous, { flag: "wx", mode: 0o600 });
-      }
-      const state = { existed, dev: String(st.dev), ino: String(st.ino), mode: Number(st.mode & 0o7777n), writtenSha256: crypto.createHash("sha256").update(data).digest("hex") };
-      fs.writeFileSync(dir + "/state.json", JSON.stringify(state), { flag: "wx", mode: 0o600 });
-      snapshot = true;
-      const current = fs.lstatSync(path, { bigint: true });
-      if (!current.isFile() || current.nlink !== 1n || current.dev !== st.dev || current.ino !== st.ino) throw new Error("plist identity changed before writing");
-      fs.ftruncateSync(fd, 0);
-      let offset = 0;
-      while (offset < data.length) offset += fs.writeSync(fd, data, offset, data.length - offset, offset);
-      fs.fchmodSync(fd, 0o644);
-    } catch (err) {
-      if (!existed && !snapshot) {
-        try {
-          const opened = fs.fstatSync(fd, { bigint: true }), current = fs.lstatSync(path, { bigint: true });
-          if (current.isFile() && current.nlink === 1n && current.dev === opened.dev && current.ino === opened.ino) fs.unlinkSync(path);
-        } catch (_) { /* Preserve an uncertain path for the operator. */ }
-      }
-      throw err;
-    } finally { fs.closeSync(fd); }
-  ' "${agent}" "${rollback_dir}" "${force}"; then
-    if [ -f "${rollback_dir}/state.json" ] && ! rollback_plist; then
-      echo "ghub-service: automatic plist rollback failed; backup retained at ${rollback_dir}" >&2
-    else
-      cleanup_plist_backup || echo "ghub-service: plist backup retained at ${rollback_dir}" >&2
-    fi
+
+  if ! printf '%s\n' "${plist}" | install_write; then
+    # The destination was never replaced, so there is nothing to undo; the
+    # snapshot is only a recovery aid and is not retained.
+    cleanup_plist_backup || echo "ghub-service: plist backup retained at ${rollback_dir}" >&2
     die "cannot safely write ${agent}"
   fi
 
   # Replace a previously loaded copy so the new one takes effect.
   launchctl bootout "gui/$(id -u)/${LABEL}" >/dev/null 2>&1 || true
   if ! launchctl bootstrap "gui/$(id -u)" "${agent}"; then
-    if rollback_plist; then
+    if restore_plist; then
       cleanup_plist_backup || echo "ghub-service: plist backup retained at ${rollback_dir}" >&2
     else
       echo "ghub-service: automatic plist rollback failed; backup retained at ${rollback_dir}" >&2
@@ -342,26 +471,57 @@ cmd_install() {
   echo "log: $(log_dir)/garden-hub-dashboard.log"
 }
 
+# launchctl's wording is not an API, so it is read for what it asserts rather
+# than compared to one recorded string: the exact status, a "could not find
+# service" statement, and that the quoted job name and the gui domain are this
+# label and this user. A message about another job or another domain is not
+# evidence that this job is absent, and any other status fails closed.
+LAUNCHCTL_ABSENT=113
+
+job_is_confirmed_absent() {
+  local status="$1" output="$2" uid="$3"
+  case "${status}" in ''|*[!0-9]*) return 1 ;; esac
+  [ "${status}" -eq "${LAUNCHCTL_ABSENT}" ] || return 1
+  # Matched through a variable, not a pipeline: under `pipefail` a `grep -q`
+  # that exits early can fail the whole pipeline on SIGPIPE.
+  case "${output}" in
+    *[Cc]ould\ not\ find\ service*) ;;
+    *) return 1 ;;
+  esac
+  case "${output}" in
+    *"\"${LABEL}\""*) ;;
+    *) return 1 ;;
+  esac
+  # The uid must be the whole number after the colon: a message naming a
+  # longer uid such as 12345 for 1234 must not count for this user.
+  local rest="${output##*domain for user gui: }"
+  [ "${rest}" != "${output}" ] || return 1
+  case "${rest}" in
+    "${uid}"|"${uid}"[!0-9]*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
 cmd_uninstall() {
   require_home
-  local agent uid target print_status print_output absent_output
+  local agent uid target print_status print_output
   agent="$(agent_path)"
   command -v launchctl >/dev/null 2>&1 ||
     die "launchctl is unavailable; plist not removed; verify job state before manual removal"
   uid="$(id -u)" || die "cannot determine user id; plist not removed"
   target="gui/${uid}/${LABEL}"
+
+  # The job state and the plist are read and removed under the lock: a second
+  # run must not remove a plist that this one is still deciding about.
+  acquire_lock
+
   print_status=0
   print_output="$(LC_ALL=C launchctl print "${target}" 2>&1)" || print_status=$?
   if [ "${print_status}" -eq 0 ]; then
     launchctl bootout "${target}" >/dev/null 2>&1 ||
       die "launchctl bootout failed; plist not removed; verify job state before manual removal"
-  else
-    # This narrow absence signature was observed on macOS. launchctl output
-    # is not a stable API; any different output or status must fail closed.
-    absent_output="$(printf 'Bad request.\nCould not find service "%s" in domain for user gui: %s' "${LABEL}" "${uid}")"
-    if [ "${print_status}" -ne 113 ] || [ "${print_output}" != "${absent_output}" ]; then
-      die "launchctl could not establish job state; plist not removed; verify before manual removal"
-    fi
+  elif ! job_is_confirmed_absent "${print_status}" "${print_output}" "${uid}"; then
+    die "launchctl could not establish job state; plist not removed; verify before manual removal"
   fi
   if [ -f "${agent}" ]; then
     rm -f "${agent}"
@@ -373,15 +533,14 @@ cmd_uninstall() {
 
 cmd_status() {
   require_home
-  local uid target print_status print_output absent_output
+  local uid target print_status print_output
   uid="$(id -u)" || die "cannot determine user id"
   target="gui/${uid}/${LABEL}"
   print_status=0
   print_output="$(LC_ALL=C launchctl print "${target}" 2>&1)" || print_status=$?
-  absent_output="$(printf 'Bad request.\nCould not find service "%s" in domain for user gui: %s' "${LABEL}" "${uid}")"
   if [ "${print_status}" -eq 0 ]; then
     echo "job: loaded (${LABEL})"
-  elif [ "${print_status}" -eq 113 ] && [ "${print_output}" = "${absent_output}" ]; then
+  elif job_is_confirmed_absent "${print_status}" "${print_output}" "${uid}"; then
     echo "job: not loaded (${LABEL})"
   else
     echo "job: unknown (${LABEL})"
