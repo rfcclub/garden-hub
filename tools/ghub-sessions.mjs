@@ -38,8 +38,10 @@ const REPORTED_STATES = new Map([
   ['BLOCKER_REPORTED', 'waiting'],
   ['SESSION_ENDED', 'done'],
 ]);
-// Types that describe a session without changing its state.
-const NEUTRAL_TYPES = new Set(['INSIGHT_PROPOSED', 'HANDOFF_WRITTEN']);
+// Types that describe a session without changing its state (e.g. a handoff or
+// an insight) are deliberately not listed here: `reduceSession` advances
+// `observedAt` only for the state-reporting types in REPORTED_STATES, so a
+// fresh neutral record can never certify an older state as fresh.
 
 /**
  * The stable, namespaced session identifier. The source's own identifier is
@@ -274,12 +276,31 @@ export function projectSessions({
     sessions.every((session) => session.provenance.complete) &&
     reasons.length === 0;
 
+  // An incomplete page must always say why, at page level. Per-session
+  // incompleteness (a stale confirmation, an observation time that was never
+  // reported) folds into the page reasons here instead of leaving the list
+  // untrusted for no stated reason; an empty source gets a reason of its own
+  // for the same reason. Invariant: complete === false implies
+  // incomplete_reasons is non-empty (pinned by SESSION-21).
+  const incompleteReasons = [...new Set(reasons)];
+  if (!complete) {
+    for (const session of sessions) {
+      const reason = session.provenance.reason;
+      if (typeof reason === 'string' && !incompleteReasons.includes(reason)) {
+        incompleteReasons.push(reason);
+      }
+    }
+    if (sessions.length === 0 && !incompleteReasons.includes('empty-source')) {
+      incompleteReasons.push('empty-source');
+    }
+  }
+
   return {
     source,
     adapter: adapterId,
     observed_at: isoOrNull(observedMs),
     complete,
-    incomplete_reasons: complete ? [] : [...new Set(reasons)],
+    incomplete_reasons: incompleteReasons,
     sessions,
     unsupported: unsupportedCapabilities(),
   };

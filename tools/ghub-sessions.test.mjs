@@ -425,6 +425,48 @@ test('SESSION-19: an empty source is available, and old unidentified records are
   assert.equal(old.sessions[0].stale, true, 'unidentified staleness is computed, not hardcoded fresh');
 });
 
+test('SESSION-21: an incomplete page always names its reasons at page level', async () => {
+  const { projectSessions } = await import('./ghub-sessions.mjs');
+  const cases = [
+    {
+      name: 'F1 shape: stale done certified by a fresh neutral event',
+      page: projectSessions({
+        records: [
+          event({ type: 'SESSION_ENDED', ts: iso(-24 * HOUR_MS), instance_id: 'stale-done' }),
+          event({ type: 'HANDOFF_WRITTEN', ts: iso(-1000), instance_id: 'stale-done' }),
+        ],
+        observedAt: iso(0), now: () => NOW, staleAfterSeconds: 900,
+      }),
+      includes: 'stale',
+    },
+    {
+      name: 'neutral-only session has no observation time',
+      page: projectSessions({
+        records: [event({ type: 'HANDOFF_WRITTEN', ts: iso(-1000), instance_id: 'quiet' })],
+        observedAt: iso(0), now: () => NOW, staleAfterSeconds: 900,
+      }),
+      includes: 'observation-time-unknown',
+    },
+    {
+      name: 'empty source',
+      page: projectSessions({ records: [], observedAt: iso(0), now: () => NOW }),
+      includes: 'empty-source',
+    },
+  ];
+  for (const { name, page, includes } of cases) {
+    assert.equal(page.complete, false, `${name}: the page is incomplete`);
+    assert.ok(page.incomplete_reasons.length > 0, `${name}: page-level reasons explain the incompleteness`);
+    assert.ok(page.incomplete_reasons.includes(includes), `${name}: reasons include ${includes}`);
+  }
+
+  const control = projectSessions({
+    records: [event({ type: 'SESSION_STARTED', ts: iso(-1000), instance_id: 'fresh' })],
+    observedAt: iso(0), now: () => NOW,
+  });
+  assert.equal(control.complete, true);
+  assert.deepEqual(control.incomplete_reasons, []);
+});
+
 test('SESSION-20: a sessions source rejection is 503, not a masked 200', async () => {
   const source = {
     id: 'event-log',
