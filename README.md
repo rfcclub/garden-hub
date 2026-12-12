@@ -376,8 +376,10 @@ The route requires authentication: a bearer token in `Authorization`, compared i
 constant time against `GHUB_DASHBOARD_TOKEN` (or a test-injected token). A
 missing or wrong token is `401`. When no token is configured the route answers
 `503` and serves nothing. The loopback `Host`/`Origin` check is origin
-discipline, **not** authentication. An `Origin`, when present, must be loopback
-and carry the same port as the request `Host`.
+discipline, **not** authentication. An `Origin`, when present, must be
+loopback and exactly the request `Host` origin — scheme, host and port
+compared after normalisation — so a same-port origin on a different loopback
+host is still a different origin and is rejected.
 
 This slice is GET-only and does not implement the shared command-receipt
 contract from #23; it is designed to be re-based on that host when it lands.
