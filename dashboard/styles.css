@@ -168,7 +168,7 @@ td:first-child { color: var(--muted); }
   .footer { padding: 0 17px 85px; }
 }
 
-.queue-panel { margin-bottom: 18px; }
+.queue-panel, .sessions-panel { margin-bottom: 18px; }
 .overview, .overview-milestone-panel { margin-bottom: 18px; }
 .overview-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 26px; margin-top: 24px; }
 .overview-grid section { min-width: 0; }

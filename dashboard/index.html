@@ -56,6 +56,13 @@
             <ul class="queue" id="queue-list"></ul>
             <p class="meta" id="queue-categories"></p>
           </section>
+          <section class="panel sessions-panel" aria-labelledby="sessions-heading">
+            <div class="panel-heading"><div><p class="overline">SESSIONS · READ-ONLY</p><h2 id="sessions-heading">Sessions</h2></div><span class="quiet-badge">Observed</span></div>
+            <p class="meta" id="sessions-status" role="status">Loading sessions.</p>
+            <div class="table-wrap"><table><thead><tr><th scope="col">Session</th><th scope="col">State</th><th scope="col">Harness</th><th scope="col">Workspace</th><th scope="col">Observed</th><th scope="col">Provenance</th></tr></thead><tbody id="sessions-body"></tbody></table></div>
+            <p class="meta" id="sessions-unsupported"></p>
+            <p class="panel-footnote">Session states are observations with provenance, not live control. Answer, interrupt, changes and terminal are unsupported in this slice.</p>
+          </section>
           <div class="floor-grid">
             <section class="panel feed-panel" aria-labelledby="events-heading">
               <div class="panel-heading"><div><p class="overline">EVENT STREAM</p><h2 id="events-heading">Recent activity</h2></div><span class="section-note">Newest first</span></div>

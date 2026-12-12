@@ -45,7 +45,14 @@ calls it from one `GET /api/sessions` route after the existing checks.
   (stale, no usable time, no identifier).
 - **Honest degradation.** A source whose newest applicable record is older than
   the staleness window reports `source: "stale"` and every session state becomes
-  `unknown` — a stale `done` is not a confirmed `done`. A record with no
+  `unknown` — a stale `done` is not a confirmed `done`. An empty source has no
+  newest record and is `available` (still not a trusted completeness claim).
+  Staleness is computed from the record that established the state: a neutral
+  record (handoff, insight) proves activity but does not report a state, so a
+  fresh neutral event never certifies an older `done`. Unreadable log lines are
+  counted by the source and surface as `unreadable-record` incompleteness
+  instead of being silently dropped. Numeric `instance_id` values, which the
+  event schema accepts, are normalised to their stable string form. A record with no
   `instance_id` is never folded into another session; it is surfaced as one
   `unknown`, incomplete session with `id: null`. A read that throws, or an
   answer missing `records`, reports `source: "unavailable"` with an empty list
@@ -66,9 +73,12 @@ a test-injected option). Missing or wrong token is `401`. When no token is
 configured the route answers `503` with the unsupported-capability list, because
 there is no authenticated host yet; it never serves sessions unauthenticated.
 
-An `Origin`, when present, must be loopback **and** carry the same port as the
-request `Host`, so `http://127.0.0.1:9999` against a `Host` on `:7000` is
-rejected. This is origin discipline, not authentication. The shared host and
+An `Origin`, when present, must be loopback **and** be exactly the request
+`Host` origin — scheme, host and port compared after normalisation — so
+`http://127.0.0.1:9999` against a `Host` on `:7000`, and `http://localhost:7000`
+against a `Host` of `127.0.0.1:7000`, are both rejected. This is origin
+discipline, not authentication. A source that cannot be read answers `503`
+with `source: "unavailable"`; it is never masked as a `200`. The shared host and
 receipt contract from #23 remains the intended foundation and is not replaced
 here; this route is designed to be removed or re-based onto it when #23 lands.
 
@@ -89,11 +99,13 @@ configured token, an origin with the wrong port, a non-loopback origin, the
 GET-only rule, and that unrelated routes are unchanged. These were written RED
 first; without the module the suite fails 11 of 13.
 
-The DOM/browser walkthrough acceptance criterion is **not** satisfied by this
-change: this sandbox has neither the `jsdom` dev dependency (no network to
-install it) nor a headless browser that can start (its socket directory cannot
-be created). The browser walkthrough against controlled data must be performed
-where that toolchain is available before slice 1 is called complete.
+The dashboard now consumes the route: the Floor view loads `/api/sessions`
+and renders each session with its state, harness, workspace, observation time
+and provenance, plus the unsupported-capability list. The browser never holds
+the bearer token, so without an authenticated host the panel reports
+"unavailable" rather than an empty list. This is covered by jsdom client tests
+(`SESSIONS-UI-1..3`); a real-browser walkthrough against controlled data is
+still a manual acceptance step and is not claimed by the test suite.
 
 ## Rollback
 

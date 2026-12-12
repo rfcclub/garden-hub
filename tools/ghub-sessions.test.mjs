@@ -114,7 +114,10 @@ function options(dir, extra = {}) {
 
 async function sessions(running, token = TOKEN) {
   const response = await get(running.socketPath, '/api/sessions', { headers: authorized(token) });
-  assert.equal(response.status, 200, `status ${response.status}: ${response.body}`);
+  // An unavailable source is 503 (see SESSION-5/SESSION-20); every other
+  // projection outcome is a 200 with its own provenance.
+  assert.ok(response.status === 200 || response.status === 503,
+    `status ${response.status}: ${response.body}`);
   return JSON.parse(response.body);
 }
 
@@ -206,7 +209,9 @@ test('SESSION-5: a disconnected source is unavailable, never an empty list', asy
     read() { throw new Error('source disconnected'); },
   };
   await withServer(options(eventsDir([]), { sessionSource: source }), async (running) => {
-    const page = await sessions(running);
+    const response = await get(running.socketPath, '/api/sessions', { headers: authorized() });
+    assert.equal(response.status, 503, 'a disconnected source is not masked as a 200');
+    const page = JSON.parse(response.body);
     assert.equal(page.source, 'unavailable');
     assert.equal(page.complete, false);
     assert.deepEqual(page.sessions, []);
@@ -329,5 +334,107 @@ test('SESSION-13: other GET routes keep their existing behaviour without a token
     const response = await get(running.socketPath, '/api/events');
     assert.equal(response.status, 200);
     assert.equal(JSON.parse(response.body).source, 'available');
+  });
+});
+
+// --- review regression tests (PR #60) ---------------------------------------
+
+test('SESSION-14: a fresh neutral event does not certify a stale done', async () => {
+  const dir = eventsDir([
+    event({ type: 'SESSION_ENDED', ts: iso(-24 * HOUR_MS), instance_id: 'stale-done' }),
+    event({ type: 'HANDOFF_WRITTEN', ts: iso(-1000), instance_id: 'stale-done' }),
+  ]);
+  await withServer(options(dir, { sessionStaleAfterSeconds: 900 }), async (running) => {
+    const page = await sessions(running);
+    assert.equal(page.sessions.length, 1);
+    assert.equal(page.sessions[0].state, 'unknown', 'fresh neutral activity must not certify an old done');
+    assert.equal(page.sessions[0].stale, true);
+    assert.equal(page.complete, false);
+    assert.equal(page.sessions[0].observed_at, iso(-24 * HOUR_MS), 'observed_at is the confirming event, not the neutral one');
+  });
+});
+
+test('SESSION-15: numeric instance_id values are distinct sessions', async () => {
+  const dir = eventsDir([
+    event({ type: 'SESSION_STARTED', ts: iso(-2000), instance_id: 101 }),
+    event({ type: 'SESSION_STARTED', ts: iso(-1000), instance_id: 102 }),
+  ]);
+  await withServer(options(dir), async (running) => {
+    const page = await sessions(running);
+    assert.equal(page.sessions.length, 2, '101 and 102 are two sessions, not one unidentified row');
+    assert.equal(new Set(page.sessions.map((s) => s.id)).size, 2);
+    assert.ok(page.sessions.every((s) => typeof s.id === 'string'));
+    assert.equal(page.complete, true);
+    assert.equal(page.incomplete_reasons.includes('missing-session-id'), false);
+  });
+});
+
+test('SESSION-16: a corrupt log line surfaces as incomplete, not complete', async () => {
+  const dir = tmpdirFor('corrupt');
+  const stamp = iso(0).slice(0, 7);
+  writeFileSync(join(dir, `events-${stamp}.jsonl`),
+    JSON.stringify(event({ type: 'SESSION_STARTED', ts: iso(-1000), instance_id: 'run-f' })) + '\n{"truncated":\n');
+  await withServer(options(dir), async (running) => {
+    const page = await sessions(running);
+    assert.equal(page.source, 'available');
+    assert.equal(page.complete, false, 'a dropped record cannot certify completeness');
+    assert.ok(page.incomplete_reasons.includes('unreadable-record'));
+    assert.equal(page.sessions.length, 1);
+    assert.equal(page.sessions[0].state, 'working');
+  });
+});
+
+test('SESSION-17: an origin on a different loopback host is a different origin', async () => {
+  const dir = eventsDir(TWO_SESSIONS);
+  await withServer(options(dir), async (running) => {
+    const crossHost = await get(running.socketPath, '/api/sessions', {
+      headers: { ...authorized(), origin: 'http://localhost:7000' },
+    });
+    assert.equal(crossHost.status, 400, 'localhost Origin against a 127.0.0.1 Host must be refused');
+
+    const sameOrigin = await get(running.socketPath, '/api/sessions', {
+      headers: { ...authorized(), origin: 'http://127.0.0.1:7000' },
+    });
+    assert.equal(sameOrigin.status, 200, 'the exact same origin is accepted');
+  });
+});
+
+test('SESSION-18: a large readable history does not fail as unavailable', async () => {
+  const records = Array.from({ length: 140_000 }, () => event({ type: 'HEARTBEAT', ts: iso(-1000), instance_id: 'big' }));
+  const source = { id: 'event-log', read: () => ({ observedAt: iso(0), records }) };
+  await withServer(options(eventsDir([]), { sessionSource: source }), async (running) => {
+    const page = await sessions(running);
+    assert.equal(page.source, 'available');
+    assert.equal(page.complete, true);
+    assert.equal(page.sessions.length, 1);
+    assert.equal(page.sessions[0].state, 'working');
+  });
+});
+
+test('SESSION-19: an empty source is available, and old unidentified records are stale', async () => {
+  const { projectSessions } = await import('./ghub-sessions.mjs');
+  const empty = projectSessions({ records: [], observedAt: iso(0), now: () => NOW });
+  assert.equal(empty.source, 'available', 'no newest record means not stale');
+  assert.equal(empty.complete, false, 'an empty list is still not a trusted completeness claim here');
+  assert.equal(empty.incomplete_reasons.includes('stale'), false);
+
+  const old = projectSessions({
+    records: [event({ type: 'SESSION_STARTED', ts: iso(-24 * HOUR_MS) })],
+    observedAt: iso(0), now: () => NOW, staleAfterSeconds: 900,
+  });
+  assert.equal(old.sessions[0].stale, true, 'unidentified staleness is computed, not hardcoded fresh');
+});
+
+test('SESSION-20: a sessions source rejection is 503, not a masked 200', async () => {
+  const source = {
+    id: 'event-log',
+    read() { return Promise.reject(new Error('boom')); },
+  };
+  await withServer(options(eventsDir([]), { sessionSource: source }), async (running) => {
+    const response = await get(running.socketPath, '/api/sessions', { headers: authorized() });
+    assert.equal(response.status, 503);
+    const body = JSON.parse(response.body);
+    assert.equal(body.source, 'unavailable');
+    assert.equal(body.complete, false);
   });
 });

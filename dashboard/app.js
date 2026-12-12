@@ -18,6 +18,7 @@
   };
   const eventsBody = $('#events-body'), eventsStatus = $('#events-status'), eventsMore = $('#events-more');
   const worksBody = $('#works-body'), worksStatus = $('#works-status'), worksMore = $('#works-more');
+  const sessionsBody = $('#sessions-body'), sessionsStatus = $('#sessions-status'), sessionsUnsupported = $('#sessions-unsupported');
   const repoSelect = $('#githubRepo'), projectStatus = $('#githubProjectStatus'), projectItems = $('#githubProjectItems');
   const reviewStatus = $('#githubReviewStatus'), reviewContent = $('#githubReviewContent');
   let refreshTimer = null;
@@ -543,6 +544,71 @@
       eventsMore.hidden = true;
     } finally { eventsMore.disabled = false; }
   }
+  // The session list is an authenticated read. The browser never holds the
+  // bearer token: without an authenticated host the route answers 401/503 and
+  // the panel says so, instead of showing an empty or trusted list.
+  let sessionsRequest = null;
+  async function loadSessions() {
+    if (sessionsRequest) return;
+    const request = { controller: new AbortController(), timeout: null };
+    sessionsRequest = request;
+    request.timeout = window.setTimeout(() => {
+      if (sessionsRequest === request) request.controller.abort();
+    }, 10000);
+    try {
+      const response = await fetch(new URL('/api/sessions', window.location.origin), {
+        headers: { accept: 'application/json' }, signal: request.controller.signal,
+      });
+      if (sessionsRequest !== request) return;
+      if (!response.ok) throw new Error('sessions unavailable');
+      const page = await response.json();
+      if (sessionsRequest !== request) return;
+      if (!page || typeof page !== 'object' || !Array.isArray(page.sessions) ||
+          page.sessions.some((session) => !session || typeof session !== 'object' ||
+            !['working', 'waiting', 'done', 'stopped', 'unknown'].includes(session.state))) {
+        throw new Error('invalid sessions response');
+      }
+      sessionsBody.replaceChildren();
+      for (const session of page.sessions) {
+        const row = element('tr');
+        const provenance = session.provenance && typeof session.provenance === 'object' ? session.provenance : {};
+        row.append(
+          cell(typeof session.id === 'string' && session.id ? session.id : 'unidentified'),
+          cell(session.state + (session.stale === true ? ' (stale)' : '')),
+          cell(typeof session.harness === 'string' ? session.harness : 'Other harness'),
+          cell(session.workspace == null ? '—' : String(session.workspace)),
+          cell(formatTime(session.observed_at) || 'observation time unknown'),
+          cell([
+            typeof provenance.source === 'string' ? provenance.source : 'unknown source',
+            provenance.complete === true ? 'complete' : 'incomplete',
+            typeof provenance.reason === 'string' ? provenance.reason : '',
+          ].filter(Boolean).join(' · ')),
+        );
+        sessionsBody.append(row);
+      }
+      const reasons = Array.isArray(page.incomplete_reasons) ? page.incomplete_reasons.filter((r) => typeof r === 'string') : [];
+      sessionsStatus.textContent =
+        (page.source === 'available' ? 'Sessions observed.' : `Session source is ${String(page.source || 'unknown')}; this list may be incomplete.`) +
+        (page.complete === true ? '' : ' Incomplete' + (reasons.length ? ` (${reasons.join(', ')})` : '') + '.') +
+        (page.sessions.length ? '' : ' No sessions in this result.');
+      sessionsUnsupported.textContent = Array.isArray(page.unsupported) && page.unsupported.length
+        ? 'Unsupported: ' + page.unsupported
+          .filter((entry) => entry && typeof entry.label === 'string')
+          .map((entry) => entry.label).join('; ') + '.'
+        : '';
+    } catch {
+      if (sessionsRequest !== request) return;
+      sessionsStatus.textContent = 'Sessions are unavailable. An authenticated host is required; this is not an empty session list.';
+      sessionsUnsupported.textContent = '';
+    } finally {
+      window.clearTimeout(request.timeout);
+      if (sessionsRequest === request) sessionsRequest = null;
+    }
+  }
+  window.addEventListener('pagehide', () => {
+    if (sessionsRequest) { const request = sessionsRequest; sessionsRequest = null; window.clearTimeout(request.timeout); request.controller.abort(); }
+  });
+
   async function loadWorks(cursor) {
     worksMore.disabled = true;
     try {
@@ -776,6 +842,7 @@
   showView('floor');
   clear(queueList);
   void loadQueue();
+  void loadSessions();
   loadEvents(null);
   loadWorks(null);
 })();

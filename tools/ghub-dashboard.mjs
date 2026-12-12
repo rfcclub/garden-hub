@@ -539,11 +539,18 @@ function readWorksCursor(cursor) {
   return { instant, issue: decoded.issue, rowid: decoded.rowid };
 }
 
-// The Host header carries the port the browser actually reached; an Origin
-// with a different port is a different origin, even on loopback.
-function portOf(value) {
-  const match = /(?:^|:)([0-9]{1,5})$/.exec(value);
-  return match ? match[1] : null;
+// An Origin is a different origin when scheme, host or port differ, even on
+// loopback: `Host: localhost:7000` with `Origin: http://127.0.0.1:7000` is not
+// the same origin. Compare the normalised scheme+host+port of both sides.
+function originOf(host) {
+  return `http://${host.toLowerCase()}`;
+}
+function normalizedOrigin(value) {
+  try {
+    return new URL(value).origin;
+  } catch {
+    return null;
+  }
 }
 
 function tokenMatches(header, token) {
@@ -648,8 +655,7 @@ export function createDashboardServer(options = {}) {
       if (!tokenMatches(req.headers.authorization, sessionToken)) {
         return json(res, 401, { error: 'Unauthorized' }, { 'WWW-Authenticate': 'Bearer' });
       }
-      const hostPort = portOf(host);
-      if (origin !== undefined && portOf(origin) !== hostPort) {
+      if (origin !== undefined && normalizedOrigin(origin) !== originOf(host)) {
         return json(res, 400, { error: 'Origin does not match this host' });
       }
       return void readSessions({
@@ -658,8 +664,8 @@ export function createDashboardServer(options = {}) {
         staleAfterSeconds: sessionStale,
         harnesses: config.harnesses,
       }).then(
-        result => json(res, 200, result),
-        error => json(res, 200, error && error.sessions ? error : {
+        result => json(res, result.source === 'unavailable' ? 503 : 200, result),
+        () => json(res, 503, {
           source: 'unavailable', adapter: null, observed_at: null, complete: false,
           incomplete_reasons: ['source-unavailable'], sessions: [],
           unsupported: unsupportedCapabilities(),

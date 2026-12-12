@@ -16,7 +16,7 @@
 // the source's own session identifier and neutralises unknown labels.
 
 import { createHash } from 'node:crypto';
-import { readEvents } from './ghub-log.mjs';
+import { readEventsDetailed } from './ghub-log.mjs';
 
 export const SESSION_STATES = ['working', 'waiting', 'done', 'stopped', 'unknown'];
 export const NEUTRAL_HARNESS = 'Other harness';
@@ -55,11 +55,22 @@ export function sessionIdFor(source, sessionId) {
  * see plus the time it looked; a rejection means the source is disconnected.
  * The event log is one implementation of this interface, not the interface.
  */
-export function createEventLogSessionSource({ dir, read = readEvents } = {}) {
+export function createEventLogSessionSource({ dir, read = readEventsDetailed } = {}) {
   return {
     id: SOURCE_ID,
     read() {
-      return { observedAt: new Date().toISOString(), records: read(dir) };
+      const answer = read(dir);
+      // readEvents returns a bare array; readEventsDetailed returns the records
+      // plus how many lines could not be read, so corruption surfaces as an
+      // incomplete list instead of silently certifying completeness.
+      if (Array.isArray(answer)) {
+        return { observedAt: new Date().toISOString(), records: answer };
+      }
+      return {
+        observedAt: new Date().toISOString(),
+        records: Array.isArray(answer?.records) ? answer.records : [],
+        unreadable: Number.isSafeInteger(answer?.unreadable) && answer.unreadable > 0 ? answer.unreadable : 0,
+      };
     },
   };
 }
@@ -96,7 +107,10 @@ function orderedByTime(records) {
 }
 
 // Reduce one session's records to a single state. `observedAt` is the instant
-// of the last record that could be applied.
+// of the record that actually established the state. A neutral record
+// (handoff, insight) proves the session was active, but it does not report a
+// state, so it must never certify an older state as fresh: a one-day-old
+// SESSION_ENDED followed by a fresh HANDOFF_WRITTEN is still a stale done.
 function reduceSession(records, nowMs) {
   let state = 'unknown';
   let kind = 'observed';
@@ -107,11 +121,20 @@ function reduceSession(records, nowMs) {
       state = REPORTED_STATES.get(record.type);
       kind = 'reported';
       observedAt = at;
-    } else if (NEUTRAL_TYPES.has(record.type) && (observedAt === null || at > observedAt)) {
-      observedAt = at;
     }
   }
   return { state, kind, observedAt };
+}
+
+// Bounded maximum: spreading an unbounded instant array into Math.max blows
+// the call stack on large histories, which would mask a readable source as
+// unavailable.
+function maxInstant(instants) {
+  let latest = null;
+  for (const instant of instants) {
+    if (instant !== null && (latest === null || instant > latest)) latest = instant;
+  }
+  return latest;
 }
 
 function harnessLabel(value, harnesses) {
@@ -134,6 +157,7 @@ export function projectSessions({
   staleAfterSeconds = DEFAULT_STALE_SECONDS,
   harnesses = null,
   limit = MAX_SESSIONS,
+  unreadable = 0,
 } = {}) {
   const clock = clockMillis(now);
   const observedMs = typeof observedAt === 'string' ? Date.parse(observedAt) : NaN;
@@ -147,8 +171,15 @@ export function projectSessions({
       unusable += 1;
       continue;
     }
-    const sessionId = record.instance_id;
-    if (typeof sessionId !== 'string' || sessionId.trim() === '') {
+    // The event schema accepts string or number instance_id (validateEvent).
+    // A finite number is a valid identifier: normalise it to its stable string
+    // form so 101 and 102 stay two sessions instead of collapsing into one
+    // unidentified row.
+    const rawId = record.instance_id;
+    const sessionId = typeof rawId === 'string'
+      ? rawId
+      : (typeof rawId === 'number' && Number.isFinite(rawId) ? String(rawId) : null);
+    if (sessionId === null || sessionId.trim() === '') {
       // A record that cannot name its session cannot be attributed to one, so
       // it is never folded into another session's state.
       unidentified.push(record);
@@ -159,6 +190,7 @@ export function projectSessions({
   }
   if (unidentified.length > 0) reasons.push('missing-session-id');
   if (unusable > 0) reasons.push('unusable-record');
+  if (Number.isSafeInteger(unreadable) && unreadable > 0) reasons.push('unreadable-record');
 
   const staleAfterMs = Number.isFinite(staleAfterSeconds) && staleAfterSeconds > 0
     ? staleAfterSeconds * 1000
@@ -196,14 +228,18 @@ export function projectSessions({
   });
 
   if (unidentified.length > 0) {
-    const observed = Math.max(...unidentified.map(recordInstant));
+    const observed = maxInstant(unidentified.map(recordInstant));
+    // An unidentified session is unknown and incomplete, but its staleness is
+    // still computed from its newest record: old unidentified events must not
+    // masquerade as a fresh observation.
+    const unidentifiedStale = observed === null || clock - observed > staleAfterMs;
     sessions.push({
       id: null,
       harness: harnessLabel(orderedByTime(unidentified).at(-1)?.record?.runtime, harnesses),
       workspace: null,
       state: 'unknown',
       observed_at: isoOrNull(observed),
-      stale: false,
+      stale: unidentifiedStale,
       provenance: {
         source: adapterId,
         kind: 'observed',
@@ -215,11 +251,14 @@ export function projectSessions({
   }
 
   // The source as a whole is stale when its newest applicable record is old.
-  const instants = (Array.isArray(records) ? records : [])
-    .map(recordInstant)
-    .filter((instant) => instant !== null && instant <= clock + FUTURE_SKEW_MS);
-  const latestInstant = instants.length > 0 ? Math.max(...instants) : null;
-  const pageStale = latestInstant === null || clock - latestInstant > staleAfterMs;
+  // An empty source has no newest record, so it is available (with whatever
+  // other incompleteness reasons apply), not stale.
+  const latestInstant = maxInstant((Array.isArray(records) ? records : [])
+    .map((record) => {
+      const instant = recordInstant(record);
+      return instant !== null && instant <= clock + FUTURE_SKEW_MS ? instant : null;
+    }));
+  const pageStale = latestInstant !== null && clock - latestInstant > staleAfterMs;
   if (pageStale) reasons.push('stale');
 
   let source = 'available';
@@ -289,6 +328,7 @@ export async function readSessions({ sessionSource, now = new Date(), staleAfter
       now,
       staleAfterSeconds,
       harnesses,
+      unreadable: Number.isSafeInteger(answer.unreadable) ? answer.unreadable : 0,
     });
     return { ...projected, adapter: typeof sessionSource.id === 'string' ? sessionSource.id : SOURCE_ID };
   } catch {
