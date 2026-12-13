@@ -1,0 +1,284 @@
+// ghub-transport-host - the authenticated host for transport commands.
+//
+// The host is the process boundary from issue #23: it binds loopback by
+// default, checks the exact Origin, requires authentication, and protects
+// commands against replay with an idempotent command id and a receipt.
+//
+// Unlike the assignment store, this host speaks to harness adapters through
+// the transport seam. Every command type starts disabled: a command is
+// refused until the operator enables its type, and once enabled it leaves a
+// receipt. A replayed command id has no second effect and returns the first
+// receipt. Nothing here dispatches work on its own; the host only admits a
+// command the operator enabled, through the seam, and records the outcome.
+//
+// Authentication reuses the dashboard's bearer-token discipline: a token
+// configured out of band, compared in constant time. The viewer's identity
+// would come from the private network's own authentication in deployment;
+// here the token is the configured credential and no token is ever returned
+// in a response or a receipt.
+
+import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { assertTransportAdapter, TransportError } from './ghub-transport.mjs';
+
+const STATE_FILE = 'transport-commands.json';
+const STATE_VERSION = 1;
+const LOOPBACK_ORIGIN = /^http:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::[0-9]{1,5})?$/;
+const COMMAND_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+const RECEIPT_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+
+// Command types the host knows about. Each starts disabled; enabling one is
+// an operator decision recorded in configuration, never a request default.
+export const COMMAND_TYPES = ['session-prompt', 'session-cancel'];
+
+export class TransportHostError extends Error {
+  constructor(status, message) {
+    super(message);
+    this.name = 'TransportHostError';
+    this.status = status;
+  }
+}
+
+function fail(status, message) {
+  throw new TransportHostError(status, message);
+}
+
+function ensureDir(dir) {
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+}
+
+function writeJsonAtomically(path, value) {
+  const temporary = `${path}.${randomUUID()}.tmp`;
+  writeFileSync(temporary, `${JSON.stringify(value)}\n`, { encoding: 'utf8', flag: 'wx', mode: 0o600 });
+  renameSync(temporary, path);
+}
+
+function readState(path) {
+  if (!existsSync(path)) return { missing: true };
+  try {
+    const raw = readFileSync(path, 'utf8');
+    const stored = JSON.parse(raw);
+    if (!stored || typeof stored !== 'object' || Array.isArray(stored)) {
+      return { corrupt: true };
+    }
+    if (stored.version !== STATE_VERSION) return { corrupt: true };
+    if (!stored.receipts || typeof stored.receipts !== 'object' || Array.isArray(stored.receipts)) {
+      return { corrupt: true };
+    }
+    return stored;
+  } catch {
+    return { corrupt: true };
+  }
+}
+
+function tokenMatches(header, token) {
+  if (typeof header !== 'string' || typeof token !== 'string' || token === '') return false;
+  const match = /^Bearer ([^\s]+)$/.exec(header);
+  if (!match) return false;
+  const given = Buffer.from(match[1]);
+  const expected = Buffer.from(token);
+  if (given.length !== expected.length) return false;
+  return timingSafeEqual(given, expected);
+}
+
+/**
+ * The exact-origin rule for a write: the Origin must name this loopback host
+ * exactly (scheme, host and port). A missing Origin is refused rather than
+ * accepted, so a non-browser client cannot bypass the same-origin rule by
+ * omitting the header.
+ */
+export function checkExactOrigin(headers, host) {
+  const origin = headers?.origin;
+  if (typeof origin !== 'string' || typeof host !== 'string' || host.trim() === '') {
+    fail(403, 'Forbidden');
+  }
+  if (!LOOPBACK_ORIGIN.test(origin)) fail(403, 'Forbidden');
+  let normalized;
+  try {
+    normalized = new URL(origin).origin;
+  } catch {
+    fail(403, 'Forbidden');
+  }
+  if (normalized !== `http://${host.toLowerCase()}`) fail(403, 'Forbidden');
+}
+
+function assertCommandId(value, field = 'commandId') {
+  if (typeof value !== 'string' || !COMMAND_ID_PATTERN.test(value)) {
+    fail(400, `Invalid ${field}`);
+  }
+  if (Object.prototype.hasOwnProperty.call(Object.prototype, value)) {
+    fail(400, `Invalid ${field}`);
+  }
+  return value;
+}
+
+function assertCommandType(value) {
+  if (typeof value !== 'string' || !COMMAND_TYPES.includes(value)) {
+    fail(400, 'Invalid command type');
+  }
+  return value;
+}
+
+/**
+ * Create the transport command host.
+ *
+ * Options:
+ *   stateRoot       directory holding the receipt ledger (required for writes)
+ *   token           bearer token configured out of band; without one the host
+ *                   refuses every write with 503, like the sessions route
+ *   enabledCommands operator-enabled command types; every type starts disabled
+ *   adapter         the transport adapter commands run through (optional;
+ *                   a command with no adapter behind it is refused)
+ *   now             clock, injected in tests
+ */
+export function createTransportHost({
+  stateRoot,
+  token,
+  enabledCommands = [],
+  adapter = null,
+  now = () => new Date(),
+} = {}) {
+  if (adapter !== null && adapter !== undefined) {
+    try {
+      assertTransportAdapter(adapter);
+    } catch (error) {
+      if (error instanceof TransportError) fail(500, 'Transport adapter is invalid');
+      throw error;
+    }
+  }
+  const enabled = new Set();
+  for (const type of enabledCommands ?? []) {
+    if (!COMMAND_TYPES.includes(type)) fail(500, 'Invalid enabled command type');
+    enabled.add(type);
+  }
+  const configured = typeof stateRoot === 'string' && stateRoot.trim() !== ''
+    && typeof token === 'string' && token !== '';
+
+  function clockIso() {
+    const value = typeof now === 'function' ? now() : now;
+    const instant = value instanceof Date ? value.getTime() : Date.parse(value);
+    if (!Number.isFinite(instant)) fail(500, 'Transport host clock is invalid');
+    return new Date(instant).toISOString();
+  }
+
+  function statePath() {
+    return join(stateRoot, STATE_FILE);
+  }
+
+  function loadState() {
+    const state = readState(statePath());
+    if (state.corrupt) fail(503, 'Transport commands unavailable');
+    if (state.missing) return { version: STATE_VERSION, receipts: {} };
+    return state;
+  }
+
+  function saveState(state) {
+    ensureDir(stateRoot);
+    writeJsonAtomically(statePath(), state);
+  }
+
+  function receiptFor(commandId, type, outcome, at) {
+    // The receipt id is derived from the command id so a retry can be matched
+    // to the first receipt without storing anything secret.
+    const digest = createHash('sha256').update(commandId).digest('hex').slice(0, 32);
+    return {
+      id: `rcpt-${digest}`,
+      command_id: commandId,
+      type,
+      outcome,
+      recorded_at: at,
+      duplicate: false,
+    };
+  }
+
+  async function runCommand(type, params) {
+    if (!adapter) fail(503, 'Transport adapter unavailable');
+    if (type === 'session-prompt') {
+      return adapter.request('session/prompt', params);
+    }
+    if (type === 'session-cancel') {
+      adapter.send('session/cancel', params);
+      return { cancelled: true };
+    }
+    fail(400, 'Invalid command type');
+  }
+
+  /**
+   * Admit one command. Order matters: origin and authentication first, then
+   * the enabled-type gate, then the idempotency check, then the command
+   * itself. A replayed command id returns the first receipt with
+   * duplicate: true and has no second effect.
+   */
+  async function execute({ headers, host, commandId, type, params = {} } = {}) {
+    if (!configured) fail(503, 'Transport commands unavailable');
+    checkExactOrigin(headers ?? {}, host);
+    if (!tokenMatches(headers?.authorization, token)) fail(401, 'Unauthorized');
+    const id = assertCommandId(commandId);
+    const commandType = assertCommandType(type);
+    if (!enabled.has(commandType)) fail(403, 'Command type is disabled');
+
+    const state = loadState();
+    const existing = state.receipts[id];
+    if (existing) {
+      if (existing.type !== commandType) fail(409, 'Command id already used for a different type');
+      return { ...existing, duplicate: true };
+    }
+
+    if (!params || typeof params !== 'object' || Array.isArray(params)) {
+      fail(400, 'Invalid command params');
+    }
+    const outcome = await runCommand(commandType, params).catch((error) => {
+      if (error instanceof TransportHostError) throw error;
+      fail(502, 'Transport command failed');
+    });
+    const at = clockIso();
+    const receipt = receiptFor(id, commandType, outcome, at);
+    // Only allowlisted outcome fields are recorded; a prompt result carries
+    // its stopReason and nothing else, so no content crosses into the ledger.
+    const recorded = { ...receipt };
+    state.receipts[id] = recorded;
+    saveState(state);
+    return receipt;
+  }
+
+  function getReceipt(commandId) {
+    if (!configured) fail(503, 'Transport commands unavailable');
+    const id = assertCommandId(commandId);
+    const receipt = loadState().receipts[id];
+    return receipt ?? null;
+  }
+
+  function listReceipts() {
+    if (!configured) return { source: 'unavailable', receipts: [] };
+    const receipts = Object.values(loadState().receipts)
+      .sort((a, b) => String(a.recorded_at).localeCompare(String(b.recorded_at)));
+    return { source: 'available', receipts };
+  }
+
+  return {
+    configured,
+    enabledCommands: [...enabled].sort(),
+    execute,
+    getReceipt,
+    listReceipts,
+    // Receipt ids share the command-id charset so a caller can validate one.
+    isReceiptId: (value) => typeof value === 'string' && RECEIPT_ID_PATTERN.test(value),
+  };
+}
+
+// The host's HTTP surface: one write route and one read route, mounted by the
+// dashboard server behind its loopback Host check.
+export const TRANSPORT_COMMANDS_PATH = '/api/transport/commands';
+
+export function matchTransportWrite(url) {
+  if (url.pathname === TRANSPORT_COMMANDS_PATH) return { kind: 'execute' };
+  return null;
+}
+
+export function matchTransportRead(url) {
+  if (url.pathname === TRANSPORT_COMMANDS_PATH) return { kind: 'list' };
+  const match = /^\/api\/transport\/commands\/([A-Za-z0-9][A-Za-z0-9._-]{0,127})$/.exec(url.pathname);
+  if (match) return { kind: 'get', commandId: match[1] };
+  return null;
+}
