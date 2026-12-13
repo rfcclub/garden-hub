@@ -118,6 +118,15 @@ test('RELEASE-4: buildReleaseKit produces reproducible artifacts across a second
     // The gzip header MTIME (bytes 4-7) must be zero, not the build time.
     assert.equal(secondTar.subarray(4, 8).readUInt32LE(0), 0, 'gzip header MTIME must be zero');
 
+    // Tar headers must carry a normalized owner/group, never the builder's
+    // identity: uid/gid are zero and the uname/gname fields are empty.
+    const rawTar = execFileSync('gzip', ['-dc'], { input: secondTar, maxBuffer: 1024 * 1024 * 1024 });
+    const field = (start, end) => rawTar.subarray(start, end).toString('utf8').replace(/\0.*$/s, '');
+    assert.equal(parseInt(field(108, 116).trim(), 8), 0, 'tar uid must be 0');
+    assert.equal(parseInt(field(116, 124).trim(), 8), 0, 'tar gid must be 0');
+    assert.equal(field(265, 297), '', 'tar uname must be empty');
+    assert.equal(field(297, 329), '', 'tar gname must be empty');
+
     const firstTarHash = createHash('sha256').update(firstTar).digest('hex');
     const secondTarHash = createHash('sha256').update(secondTar).digest('hex');
     assert.equal(firstTarHash, secondTarHash, 'tar.gz must be byte-reproducible');
