@@ -101,26 +101,33 @@ function writeSyncAll(fd, str) {
 
 // --- read / tail ---
 
-export function readEvents(dir) {
+export function readEventsDetailed(dir) {
   let files = [];
   try {
     files = readdirSync(dir).filter((f) => /^events-\d{4}-\d{2}\.jsonl$/.test(f)).sort();
   } catch {
-    return []; // store does not exist yet
+    return { records: [], unreadable: 0 }; // store does not exist yet
   }
-  const events = [];
+  const records = [];
+  let unreadable = 0;
   for (const f of files) {
     const content = readFileSync(join(dir, f), 'utf8');
     for (const line of content.split('\n')) {
       if (!line) continue;
       try {
-        events.push(JSON.parse(line));
+        records.push(JSON.parse(line));
       } catch {
-        // corrupt line - skipped on read (append-only: it cannot be repaired, only noted)
+        // Corrupt line: skipped on read (append-only: it cannot be repaired),
+        // but counted so callers can surface it instead of claiming completeness.
+        unreadable += 1;
       }
     }
   }
-  return events;
+  return { records, unreadable };
+}
+
+export function readEvents(dir) {
+  return readEventsDetailed(dir).records;
 }
 
 export function tailEvents(dir, { type, agent, since, limit = 20 } = {}) {

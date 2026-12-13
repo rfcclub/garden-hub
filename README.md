@@ -304,6 +304,7 @@ unavailable because uniqueness cannot be established.
 
 ### Endpoints
 
+- `GET /api/sessions` - the read-only session list (slice 1). Requires `Authorization: Bearer <token>`; see "Sessions" below.
 - `GET /api/events?limit=60&cursor=...` - bounded pages of the event log, newest first. Only `ts`, `type`, `agent` and `project` cross the boundary; event payloads are never returned.
 - `GET /api/works?limit=60&cursor=...` - bounded pages of blocked work, newest first. The cursor tracks a position in the ordering, not a snapshot: rows inserted or moved ahead of the cursor can be missed in that walk, and previously returned rows moved behind it can be repeated.
 - `GET /api/queue` - a read-only owner queue. It matches blocked reasons against `ownerActionable` and repositories against the allowlist, ignoring repository case. Unknown or future update times sort first, then the oldest updates, with rowid as a tie-breaker. The first 100 matches are returned; `truncated` marks further matches. The page refreshes every 60 seconds by default.
@@ -340,6 +341,48 @@ Rows are selected with `WHERE state = 'blocked'`, ordered newest first by the in
 Only rows with a `rowid` between -9007199254740991 and 9007199254740991 (inclusive) are shown. Rows outside that range are omitted even when the source is reported as available, so an available page can be empty when all blocked rows were excluded. The needs-the-owner queue uses text row identifiers and can still include qualifying rows outside that range. An out-of-range integer stored in another selected column such as `blocked_reason` or `updated_at` can still cause the source to report unavailable.
 
 For a textual timestamp SQLite can parse, `/api/works` displays the same instant used for ordering, in UTC; SQLite treats an offsetless date-time as UTC. SQLite also recognizes some non-ISO strings, such as time-only or Julian-day values. Text SQLite cannot parse keeps the previous JavaScript parsing fallback, while non-text values still display as `null`.
+
+## Sessions (read-only, slice 1)
+
+`tools/ghub-sessions.mjs` projects agent sessions from the existing append-only
+event log, behind a neutral adapter interface (`{ id, read() }`). The dashboard
+serves them at `GET /api/sessions`; nothing is started, stopped, answered or
+resumed.
+
+Each session reports `id`, `harness`, `workspace`, `state` and `provenance`. A
+session id is `"<source>:<digest>"`, where the digest is derived from the
+source's own identifier so the raw identifier never crosses the boundary. The
+event log carries no workspace label, so `workspace` is `null` rather than a
+guess.
+
+`provenance` carries the `source`, a `kind` of `reported` or `observed`, the
+`observed_at` time and whether the observation is `complete`. Honest degradation
+is the rule:
+
+- a source whose newest record is older than the staleness window (900 seconds
+  by default, `sessionStaleAfterSeconds`) reports `source: "stale"` and every
+  state becomes `unknown`; a stale `done` is not a confirmed `done`;
+- a record with no session identifier is never merged into another session; it
+  appears once as an `unknown`, incomplete session with `id: null`;
+- a source that cannot be read reports `source: "unavailable"` with an empty
+  list and `complete: false` — never a trusted empty list.
+
+Only an allowlisted field set is copied. Event payloads (prompts, transcripts,
+paths) are never read, and an unconfigured harness name becomes
+`Other harness`. Later capabilities (`answer`, `interrupt`, `changes`,
+`terminal`) are returned in an `unsupported` array with `status: "unsupported"`.
+
+The route requires authentication: a bearer token in `Authorization`, compared in
+constant time against `GHUB_DASHBOARD_TOKEN` (or a test-injected token). A
+missing or wrong token is `401`. When no token is configured the route answers
+`503` and serves nothing. The loopback `Host`/`Origin` check is origin
+discipline, **not** authentication. An `Origin`, when present, must be
+loopback and exactly the request `Host` origin — scheme, host and port
+compared after normalisation — so a same-port origin on a different loopback
+host is still a different origin and is rejected.
+
+This slice is GET-only and does not implement the shared command-receipt
+contract from #23; it is designed to be re-based on that host when it lands.
 
 ## Dashboard service
 

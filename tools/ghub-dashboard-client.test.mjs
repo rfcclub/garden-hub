@@ -352,3 +352,77 @@ test('QUEUE-SOURCE-2: an unavailable source is labelled unavailable', async () =
     assert.match(app.document.getElementById('queue-status').textContent, /unavailable/i);
   } finally { app.close(); }
 });
+
+function sessionsPage(overrides = {}) {
+  return {
+    source: 'available', adapter: 'event-log', observed_at: '2026-12-08T12:00:00.000Z',
+    complete: true, incomplete_reasons: [],
+    sessions: [
+      { id: 'event-log:aaa', harness: 'harness-a', workspace: null, state: 'working',
+        observed_at: '2026-12-08T11:40:00.000Z', stale: false,
+        provenance: { source: 'event-log', kind: 'reported', observed_at: '2026-12-08T11:40:00.000Z', complete: true, reason: null } },
+      { id: 'event-log:bbb', harness: 'Other harness', workspace: null, state: 'done',
+        observed_at: '2026-12-08T11:20:00.000Z', stale: false,
+        provenance: { source: 'event-log', kind: 'reported', observed_at: '2026-12-08T11:20:00.000Z', complete: true, reason: null } },
+    ],
+    unsupported: [
+      { id: 'answer', label: 'Answer a question or permission prompt', status: 'unsupported' },
+      { id: 'terminal', label: 'Terminal attach', status: 'unsupported' },
+    ],
+    ...overrides,
+  };
+}
+
+function setupWithSessions(queueResponses, sessionsReply) {
+  const app = setup(queueResponses);
+  const originalFetch = app.window.fetch;
+  app.window.fetch = async (url, options) => {
+    if (new URL(url).pathname === '/api/sessions') {
+      if (sessionsReply instanceof Error) throw sessionsReply;
+      if (typeof sessionsReply === 'function') return sessionsReply();
+      return sessionsReply;
+    }
+    return originalFetch(url, options);
+  };
+  app.window.eval(script);
+  return app;
+}
+
+test('SESSIONS-UI-1: the sessions panel renders rows and unsupported capabilities', async () => {
+  const app = setupWithSessions([queue([])], response(sessionsPage()));
+  try {
+    await flush();
+    const body = app.document.getElementById('sessions-body');
+    assert.equal(body.querySelectorAll('tr').length, 2);
+    assert.match(body.textContent, /working/);
+    assert.match(body.textContent, /done/);
+    assert.match(body.textContent, /harness-a/);
+    assert.match(app.document.getElementById('sessions-status').textContent, /observed/i);
+    assert.match(app.document.getElementById('sessions-unsupported').textContent, /Terminal attach/);
+    assert.equal(app.document.getElementById('sessions-body').querySelector('script'), null);
+  } finally { app.close(); }
+});
+
+test('SESSIONS-UI-2: an unauthenticated sessions route is unavailable, not an empty list', async () => {
+  const app = setupWithSessions([queue([])], { ok: false, status: 401, json: async () => ({ error: 'Unauthorized' }) });
+  try {
+    await flush();
+    const status = app.document.getElementById('sessions-status').textContent;
+    assert.match(status, /unavailable|authenticated/i);
+    assert.doesNotMatch(status, /No sessions in this result/i);
+    assert.equal(app.document.getElementById('sessions-body').querySelectorAll('tr').length, 0);
+  } finally { app.close(); }
+});
+
+test('SESSIONS-UI-3: an incomplete sessions page says so instead of claiming completeness', async () => {
+  const page = sessionsPage({ complete: false, incomplete_reasons: ['stale'], source: 'stale' });
+  page.sessions[0].state = 'unknown';
+  page.sessions[0].stale = true;
+  const app = setupWithSessions([queue([])], response(page));
+  try {
+    await flush();
+    const status = app.document.getElementById('sessions-status').textContent;
+    assert.match(status, /incomplete|stale/i);
+    assert.match(app.document.getElementById('sessions-body').textContent, /unknown \(stale\)/);
+  } finally { app.close(); }
+});
