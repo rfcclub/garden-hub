@@ -310,6 +310,7 @@ test('MCP tools complete initialize and discovery without non-protocol state', (
       'pr_poll',
       'pr_review',
       'pr_merge',
+      'owner_attribution_verify',
     ],
   );
   assert.deepEqual(readdirSync(root), [], 'read-only protocol calls must not create state');

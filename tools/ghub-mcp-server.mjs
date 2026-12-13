@@ -130,6 +130,20 @@ const tools = [
       properties: { prUrl: { type: 'string' } },
     },
   },
+  {
+    name: 'owner_attribution_verify',
+    description:
+      'Check whether a relayed instruction has a verified owner attestation. Missing, invalid, unavailable, or unverifiable proof returns { verified: false }; caller-supplied verification fields are never trusted.',
+    inputSchema: {
+      type: 'object',
+      required: ['instruction'],
+      properties: {
+        instruction: { type: 'string' },
+        token: { type: 'string' },
+        receiverProof: { type: 'object' },
+      },
+    },
+  },
 ];
 
 function result(id, value) {
@@ -165,6 +179,7 @@ export function createMcpServer({
   dropFileOps,
   dropTempToken,
   githubApp,
+  ownerAttributionVerifier,
   github = {
     createPullRequest,
     getPullRequestSnapshot,
@@ -343,6 +358,28 @@ export function createMcpServer({
           store.audit('pr_merge', `${ref.repo}#${ref.number}`, merged.ok);
           return merged;
         });
+      }
+      case 'owner_attribution_verify': {
+        // Fail closed: absent, malformed, forged, unavailable, or unverifiable
+        // proof is an unverified result, never a tool error and never trusted
+        // from caller-supplied fields such as verified/ownerVerified.
+        if (typeof args?.instruction !== 'string') {
+          return { verified: false };
+        }
+        if (typeof ownerAttributionVerifier !== 'function') {
+          return { verified: false };
+        }
+        return Promise.resolve()
+          .then(() => ownerAttributionVerifier({
+            actor,
+            instruction: args.instruction,
+            token: args.token,
+            receiverProof: args.receiverProof,
+          }))
+          .then(
+            (outcome) => ({ verified: outcome?.verified === true }),
+            () => ({ verified: false }),
+          );
       }
       default:
         throw new Error(`unknown tool "${name}"`);
