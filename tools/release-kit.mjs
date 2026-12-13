@@ -1,5 +1,5 @@
 import { execSync, execFileSync } from 'node:child_process';
-import { existsSync, readFileSync, statSync, writeFileSync, unlinkSync, mkdirSync, readdirSync, utimesSync, chmodSync } from 'node:fs';
+import { existsSync, readFileSync, lstatSync, writeFileSync, unlinkSync, mkdirSync, readdirSync, utimesSync, chmodSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { join, dirname } from 'node:path';
 
@@ -25,32 +25,57 @@ export function buildReleaseKit({ workdir, version }) {
 
   // 3. Detect uncommitted changes in the workdir. Only the output directory
   // subtree itself is ignored (prefix match on the porcelain path), never an
-  // unrelated path that merely contains the same substring.
+  // unrelated path that merely contains the same substring. `-z` keeps paths
+  // raw: without it git C-quotes non-ASCII names.
   const outdirRel = '.release-out';
-  const statusRaw = execSync('git status --porcelain', { cwd: workdir, encoding: 'utf8' }).trim();
-  const status = statusRaw
-    .split('\n')
-    .filter((line) => line.length > 0)
-    .filter((line) => {
-      // Porcelain v1: two status columns, a space, then the path.
-      const path = line.slice(3).replace(/^"(.*)"$/, '$1');
-      return path !== outdirRel && !path.startsWith(`${outdirRel}/`);
-    })
-    .join('\n')
-    .trim();
-  if (status.length > 0) {
-    throw new Error(`dirty tree: uncommitted changes detected\n${status}`);
+  const statusRaw = execSync('git status --porcelain -z', { cwd: workdir, encoding: 'utf8' });
+  const statusRecords = statusRaw.split('\0').filter((record) => record.length > 0);
+  const dirtyPaths = [];
+  for (let i = 0; i < statusRecords.length; i += 1) {
+    const record = statusRecords[i];
+    // Porcelain v1 with -z: two status columns, a space, then the path. For
+    // renames/copies the original path follows as its own NUL-terminated record.
+    const path = record.slice(3);
+    if (record[0] === 'R' || record[0] === 'C') i += 1;
+    if (path === outdirRel || path.startsWith(`${outdirRel}/`)) continue;
+    dirtyPaths.push(`${record.slice(0, 2)} ${path}`);
+  }
+  if (dirtyPaths.length > 0) {
+    throw new Error(`dirty tree: uncommitted changes detected\n${dirtyPaths.join('\n')}`);
   }
 
-  // 4. Collect tracked files from the current tree.
-  const trackedRaw = execSync('git ls-files', { cwd: workdir, encoding: 'utf8' });
-  const tracked = trackedRaw.split('\n').filter((path) => path.length > 0);
-  const sorted = [...tracked].sort();
+  // 4. Collect tracked files with their git index modes. Modes come from the
+  // index (100644/100755 only), never from the worktree checkout, whose bits
+  // depend on the builder's umask. `-z` keeps paths raw.
+  const trackedRaw = execSync('git ls-files -s -z', { cwd: workdir, encoding: 'utf8' });
+  const tracked = trackedRaw
+    .split('\0')
+    .filter((record) => record.length > 0)
+    .map((record) => {
+      const match = /^(\d{6}) [0-9a-f]+ \d\t([\s\S]+)$/.exec(record);
+      if (!match) throw new Error(`unexpected git ls-files -s record: ${record}`);
+      const [, gitMode, path] = match;
+      return { gitMode, path, mode: gitMode === '100755' ? 0o755 : 0o644 };
+    })
+    .sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+
+  for (const { gitMode, path } of tracked) {
+    // lstat, not stat: a tracked symlink must be rejected rather than shipped
+    // as a regular file with its (possibly outside-repo) target's bytes.
+    const stats = lstatSync(join(workdir, path));
+    if (!stats.isFile()) {
+      throw new Error(`refusing to ship ${path}: not a regular file (symlinks and special files are not release content)`);
+    }
+    if (gitMode !== '100644' && gitMode !== '100755') {
+      throw new Error(`unsupported tracked mode ${gitMode} for ${path}: only regular files (100644/100755) can go in the kit`);
+    }
+  }
+  const sorted = tracked.map(({ path }) => path);
 
   // 5. Build manifest entries (omit per-build timestamp for reproducibility).
   const manifest = {
     version,
-    files: sorted.map((path) => {
+    files: tracked.map(({ path }) => {
       const full = join(workdir, path);
       const data = readFileSync(full);
       return {
@@ -71,17 +96,19 @@ export function buildReleaseKit({ workdir, version }) {
   // 7. Stage files in a deterministic tree with fixed mtimes, then create tar.gz.
   const staging = join(outdir, 'staging');
   mkdirSync(staging, { recursive: true });
-  for (const path of sorted) {
+  for (const { path, mode } of tracked) {
     const src = join(workdir, path);
     const dest = join(staging, path);
     mkdirSync(dirname(dest), { recursive: true });
     writeFileSync(dest, readFileSync(src));
-    // Preserve the source mode: tracked executables (100755) must ship executable.
-    chmodSync(dest, statSync(src).mode & 0o777);
+    // Apply the index mode, not the worktree mode: tracked executables
+    // (100755) must ship executable, and no other bit may vary by umask.
+    chmodSync(dest, mode);
   }
   // Include the manifest at the root of the tarball as well.
   const stagingManifest = join(staging, manifestRel);
   writeFileSync(stagingManifest, readFileSync(outManifestPath));
+  chmodSync(stagingManifest, 0o644);
 
   // Ship a SHASUMS.txt inside the kit so an operator can verify the extracted
   // contents with the documented `shasum -a 256 -c SHASUMS.txt` command.
@@ -89,14 +116,19 @@ export function buildReleaseKit({ workdir, version }) {
   const kitSums = kitFiles
     .map((path) => `${createHash('sha256').update(readFileSync(join(staging, path))).digest('hex')}  ${path}`)
     .join('\n');
-  writeFileSync(join(staging, 'SHASUMS.txt'), `${kitSums}\n`);
+  const stagingSums = join(staging, 'SHASUMS.txt');
+  writeFileSync(stagingSums, `${kitSums}\n`);
+  chmodSync(stagingSums, 0o644);
 
-  // Set all staged files and directories to epoch 0 for deterministic tar headers.
+  // Set all staged files and directories to epoch 0 for deterministic tar
+  // headers, and normalize directory modes so the umask cannot leak in.
   function setMtimes(dir) {
     for (const entry of readdirSync(dir)) {
       const full = join(dir, entry);
-      if (statSync(full).isDirectory()) {
+      const stats = lstatSync(full);
+      if (stats.isDirectory()) {
         setMtimes(full);
+        chmodSync(full, 0o755);
       }
       utimesSync(full, new Date(0), new Date(0));
     }
@@ -116,6 +148,9 @@ export function buildReleaseKit({ workdir, version }) {
     '--numeric-owner',
     '-C',
     staging,
+    // `--` ends option parsing: a tracked file named like a tar option must be
+    // archived, never interpreted (or, on GNU tar, executed).
+    '--',
     ...kitFiles,
     'SHASUMS.txt',
   ], { maxBuffer: 1024 * 1024 * 1024 });

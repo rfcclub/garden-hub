@@ -230,3 +230,106 @@ test('RELEASE-7: release notes record the version, checks, and limits without cl
   const install = readFileSync(join(process.cwd(), 'INSTALL.md'), 'utf8');
   assert.ok(install.includes('RELEASES.md'), 'INSTALL.md must link the release notes');
 });
+
+test('RELEASE-8: staged modes come from the git index, not the worktree or umask', async () => {
+  const workdir = mkdtempSync(join(tmpdir(), 'ghub-release-umask-'));
+  try {
+    writeFileSync(join(workdir, 'package.json'), '{"version":"0.1.0"}');
+    writeFileSync(join(workdir, 'README.md'), 'ok');
+    writeFileSync(join(workdir, 'plain.txt'), 'plain');
+    writeFileSync(join(workdir, 'run.sh'), '#!/bin/sh\necho ok\n');
+    chmodSync(join(workdir, 'run.sh'), 0o755);
+    chmodSync(join(workdir, 'plain.txt'), 0o600);
+    initGitRepo(workdir);
+
+    // A worktree-only mode change that does not touch the exec bit is not dirty,
+    // so the builder must ignore it and use the indexed 100755.
+    chmodSync(join(workdir, 'run.sh'), 0o700);
+
+    const savedUmask = process.umask(0o022);
+    let first;
+    try {
+      first = buildReleaseKit({ workdir, version: '0.1.0' });
+    } finally {
+      process.umask(savedUmask);
+    }
+    const firstTar = readFileSync(first.tarPath);
+    const firstManifest = JSON.parse(readFileSync(first.manifestPath, 'utf8'));
+
+    const secondUmask = process.umask(0o077);
+    let second;
+    try {
+      second = buildReleaseKit({ workdir, version: '0.1.0' });
+    } finally {
+      process.umask(secondUmask);
+    }
+    const secondTar = readFileSync(second.tarPath);
+
+    assert.equal(
+      createHash('sha256').update(firstTar).digest('hex'),
+      createHash('sha256').update(secondTar).digest('hex'),
+      'the builder umask must not change the archive bytes',
+    );
+    assert.equal(JSON.parse(readFileSync(second.manifestPath, 'utf8')).files.length, firstManifest.files.length);
+
+    const extractDir = join(workdir, '.extract');
+    mkdirSync(extractDir, { recursive: true });
+    execFileSync('tar', ['-xzf', second.tarPath, '-C', extractDir, 'run.sh', 'plain.txt']);
+    assert.equal(statSync(join(extractDir, 'run.sh')).mode & 0o777, 0o755, 'indexed 100755 must extract as 0755');
+    assert.equal(statSync(join(extractDir, 'plain.txt')).mode & 0o777, 0o644, 'indexed 100644 must extract as 0644');
+  } finally {
+    execSync(`rm -rf ${JSON.stringify(workdir)}`, { stdio: 'ignore' });
+  }
+});
+
+test('RELEASE-9: dash-leading and non-ASCII tracked names are archived, not interpreted', async () => {
+  const workdir = mkdtempSync(join(tmpdir(), 'ghub-release-weird-names-'));
+  const extractDir = mkdtempSync(join(tmpdir(), 'ghub-release-weird-extract-'));
+  try {
+    writeFileSync(join(workdir, 'package.json'), '{"version":"0.1.0"}');
+    writeFileSync(join(workdir, 'README.md'), 'ok');
+    // A tracked file whose name looks like a tar option must be a member, never
+    // an option (GNU tar would even run --checkpoint-action at build time).
+    writeFileSync(join(workdir, '--exclude=README.md'), 'dash');
+    writeFileSync(join(workdir, 'unié.txt'), 'unicode');
+    initGitRepo(workdir);
+
+    const result = buildReleaseKit({ workdir, version: '0.1.0' });
+    const manifest = JSON.parse(readFileSync(result.manifestPath, 'utf8'));
+    const paths = manifest.files.map((f) => f.path);
+    assert.ok(paths.includes('--exclude=README.md'), 'dash-leading file must be in the manifest');
+    assert.ok(paths.includes('unié.txt'), 'non-ASCII file must be in the manifest by its real name');
+
+    // Inspect the raw tar bytes: `tar -tzf` escapes non-ASCII names for the
+    // terminal, so a listing-based check would hide a mangled member name.
+    const rawTar = execFileSync('gzip', ['-dc'], { input: readFileSync(result.tarPath), maxBuffer: 1024 * 1024 * 1024 });
+    assert.ok(rawTar.includes(Buffer.from('--exclude=README.md')), 'dash-leading file must be in the archive');
+    assert.ok(rawTar.includes(Buffer.from('unié.txt', 'utf8')), 'non-ASCII file must be in the archive by its real name');
+
+    execFileSync('tar', ['-xzf', result.tarPath, '-C', extractDir, '--', 'README.md', '--exclude=README.md', 'unié.txt']);
+    assert.equal(readFileSync(join(extractDir, 'README.md'), 'utf8'), 'ok', 'README.md must not be excluded');
+    assert.equal(readFileSync(join(extractDir, 'unié.txt'), 'utf8'), 'unicode');
+  } finally {
+    execSync(`rm -rf ${JSON.stringify(workdir)} ${JSON.stringify(extractDir)}`, { stdio: 'ignore' });
+  }
+});
+
+test('RELEASE-10: buildReleaseKit refuses tracked symlinks instead of shipping their target', async () => {
+  const workdir = mkdtempSync(join(tmpdir(), 'ghub-release-symlink-'));
+  const outside = mkdtempSync(join(tmpdir(), 'ghub-release-symlink-outside-'));
+  try {
+    writeFileSync(join(workdir, 'package.json'), '{"version":"0.1.0"}');
+    writeFileSync(join(workdir, 'README.md'), 'ok');
+    writeFileSync(join(outside, 'secret.txt'), 'outside content');
+    execSync(`ln -s ${JSON.stringify(join(outside, 'secret.txt'))} link-secret.txt`, { cwd: workdir });
+    initGitRepo(workdir);
+
+    assert.throws(
+      () => buildReleaseKit({ workdir, version: '0.1.0' }),
+      /not a regular file/,
+      'a tracked symlink must not be shipped',
+    );
+  } finally {
+    execSync(`rm -rf ${JSON.stringify(workdir)} ${JSON.stringify(outside)}`, { stdio: 'ignore' });
+  }
+});

@@ -24,10 +24,16 @@ bytes. It writes into `.release-out/` (untracked) and prints:
 | `garden-hub-0.1.0.manifest.json` | Version, and the size and SHA-256 of every file in the kit |
 | `SHASUMS.txt` | The SHA-256 of the archive itself, for the sender to relay |
 
-The kit is byte-reproducible: member mtimes are pinned to the epoch, tar owner
-and group are normalized to `0`, and the gzip member is written with `gzip -n`
-so it carries no build timestamp. Two builds of the same commit produce the
-same SHA-256; the release action records that digest.
+The kit is byte-reproducible: member mtimes are pinned to the epoch, member
+modes come from the git index (`100644`/`100755`) rather than the worktree, directory
+modes are normalized, tar owner and group are normalized to `0`, and the gzip
+member is written with `gzip -n` so it carries no build timestamp. Two builds of
+the same commit produce the same SHA-256 — on any builder, whatever its umask —
+and the release action records that digest.
+
+Only regular tracked files are shipped. The builder rejects a tracked symlink or
+special file, because extracting such an entry would publish the link target's
+bytes (possibly from outside the repository) as ordinary kit content.
 
 Supported platforms, prerequisites, configuration and installation steps live
 in [INSTALL.md](INSTALL.md) and the dashboard
@@ -38,9 +44,11 @@ not repeat them.
 
 Built and exercised on macOS arm64 with Node 26.5.0.
 
-- `node --test tools/release-kit.test.mjs` — RELEASE-1 through RELEASE-7 pass,
-  including byte-reproducibility across a gzip-second boundary, preservation of
-  the tracked executable bit, the dirty-tree scope, and the shipped
+- `node --test tools/release-kit.test.mjs` — RELEASE-1 through RELEASE-10 pass,
+  including byte-reproducibility across a gzip-second boundary and across build
+  umasks (`022` vs `077`), preservation of the tracked executable bit,
+  dash-leading and non-ASCII tracked names (archived, never parsed as tar
+  options), rejection of tracked symlinks, the dirty-tree scope, and the shipped
   `SHASUMS.txt`.
 - Clean install: the archive was extracted into an empty directory and
   `shasum -a 256 -c SHASUMS.txt` reported `OK` for every file. Tracked
