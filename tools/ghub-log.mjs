@@ -14,7 +14,7 @@
 //   BLOCKER_REPORTED, INSIGHT_PROPOSED, HANDOFF_WRITTEN
 
 import { randomUUID } from 'node:crypto';
-import { openSync, writeSync, readSync, fstatSync, statSync, realpathSync, readdirSync, readFileSync, mkdirSync, closeSync } from 'node:fs';
+import { openSync, writeSync, readSync, fstatSync, statSync, lstatSync, realpathSync, readdirSync, readFileSync, mkdirSync, closeSync, constants as fsConstants } from 'node:fs';
 import { join, basename, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -251,8 +251,14 @@ export function createEventLogTailReader(dir, { maxBytes = 4 * 1024 * 1024, maxL
         const name = names[i];
         const path = join(dir, name);
         let stat;
-        try { stat = statSync(path, { bigint: true }); } catch { continue; }
-        if (!stat.isFile()) continue; // a link or device in the store is not a log
+        // lstat, not stat: stat follows a link, so isFile() would be true for a
+        // planted link to a regular file and the link would be read. A link is
+        // not a log, whether or not its target is one.
+        try { stat = lstatSync(path, { bigint: true }); } catch { continue; }
+        if (!stat.isFile()) {
+          if (cache.delete(name)) structural = true;
+          continue;
+        }
         const size = Number(stat.size);
         const mtimeMs = Number(stat.mtimeNs / 1000000n);
         if (budget <= 0) {
@@ -273,10 +279,21 @@ export function createEventLogTailReader(dir, { maxBytes = 4 * 1024 * 1024, maxL
           continue;
         }
 
-        const fd = openSync(path, 'r');
+        // lstat followed by open is still a race: the name can be swapped for a
+        // link in between. O_NOFOLLOW makes the open itself refuse a link.
+        let fd;
+        try {
+          fd = openSync(path, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
+        } catch {
+          if (cache.delete(name)) structural = true;
+          continue;
+        }
         try {
           const fstat = fstatSync(fd);
-          if (!fstat.isFile()) continue;
+          if (!fstat.isFile()) {
+            if (cache.delete(name)) structural = true;
+            continue;
+          }
 
           let rewritten = !cached || size < cached.consumedTo ||
             (size === cached.size && mtimeMs !== cached.mtimeMs);
@@ -295,6 +312,14 @@ export function createEventLogTailReader(dir, { maxBytes = 4 * 1024 * 1024, maxL
               }
             }
           }
+
+          // An append is read only if it fits the window this file may hold.
+          // readRange allocates the whole delta before trimTo runs, so one
+          // large append would allocate history-sized memory and defeat the
+          // bound. Past the cap the append is not read at all: the file falls
+          // through to the bounded tail path below, which reads the newest cap
+          // bytes and reports windowed.
+          if (!rewritten && size - cached.consumedTo > cap) rewritten = true;
 
           if (rewritten) {
             // First sight, truncation or replacement: read the bounded tail.

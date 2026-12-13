@@ -8,7 +8,7 @@
 // weaken on a fast or a slow machine.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, writeFileSync, appendFileSync, openSync, writeSync, closeSync, symlinkSync } from 'node:fs';
+import { mkdtempSync, writeFileSync, appendFileSync, openSync, writeSync, closeSync, symlinkSync, unlinkSync, statSync, lstatSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
@@ -141,4 +141,64 @@ test('TAIL-8: readSessions carries the window through the adapter', async () => 
   assert.equal(page.complete, false);
   assert.ok(page.incomplete_reasons.includes('windowed-read'));
   assert.ok(page.sessions.length > 0);
+});
+
+test('TAIL-9: a link to a regular file is not read, and dropping it is not silent', () => {
+  // stat() follows the link, so isFile() is true for a link to a regular file;
+  // lstat() is the check that cannot be fooled. A link planted in the store
+  // must not become a read, even when its target is a legitimate log.
+  const outside = store('link-target', [1, 2, 3].map((n) =>
+    event({ ts: `2026-12-0${n}T00:00:00.000Z`, instance_id: `other-${n}` })));
+  const dir = store('link', [event({ ts: '2026-12-01T00:00:00.000Z', instance_id: 'real' })]);
+  symlinkSync(join(outside, 'events-2026-12.jsonl'), join(dir, 'events-2026-11.jsonl'));
+  assert.equal(statSync(join(dir, 'events-2026-11.jsonl')).isFile(), true, 'stat follows the link');
+  assert.equal(lstatSync(join(dir, 'events-2026-11.jsonl')).isFile(), false, 'lstat does not');
+
+  const reader = createEventLogTailReader(dir, { maxBytes: 1024 * 1024 });
+  const first = reader.read();
+  assert.equal(first.records.length, 1);
+  assert.equal(first.records[0].instance_id, 'real');
+
+  // The same must hold when the link replaces a file the reader already read:
+  // the cached entry has to go, and the read must not throw.
+  const dir2 = store('link-cached', [event({ ts: '2026-12-01T00:00:00.000Z', instance_id: 'kept' })]);
+  writeFileSync(join(dir2, 'events-2026-11.jsonl'),
+    [1, 2].map((n) => JSON.stringify(event({ ts: `2026-11-0${n}T00:00:00.000Z`, instance_id: `old-${n}` }))).join('\n') + '\n');
+  const reader2 = createEventLogTailReader(dir2, { maxBytes: 1024 * 1024 });
+  assert.equal(reader2.read().records.length, 3);
+  unlinkSync(join(dir2, 'events-2026-11.jsonl'));
+  symlinkSync(join(outside, 'events-2026-12.jsonl'), join(dir2, 'events-2026-11.jsonl'));
+  const after = reader2.read();
+  assert.deepEqual(after.records.map((r) => r.instance_id), ['kept']);
+});
+
+test('TAIL-10: an append larger than the window is not read whole', () => {
+  // The append path allocates the delta before it trims, so an unbounded delta
+  // is an unbounded allocation. Past the cap the reader must fall back to the
+  // bounded tail: the discriminator is the unreadable counter, which is not
+  // trimmed and therefore reports how many bytes were actually parsed.
+  const cap = 64 * 1024;
+  const dir = store('bigappend', [event({ ts: '2026-12-01T00:00:00.000Z', instance_id: 'warm' })]);
+  const reader = createEventLogTailReader(dir, { maxBytes: cap });
+  assert.equal(reader.read().records.length, 1);
+
+  const garbage = 'x'.repeat(60);
+  const lines = 100000; // ~6 MB, far past the 64 KiB cap
+  appendFileSync(join(dir, 'events-2026-12.jsonl'), (garbage + '\n').repeat(lines));
+  const answer = reader.read();
+  assert.ok(answer.unreadable > 0);
+  assert.ok(answer.unreadable < lines / 10,
+    `parsed ${answer.unreadable} lines: the whole ${lines}-line append was read, not the window`);
+  assert.equal(answer.windowed, true);
+
+  // A control: an append that fits the cap is still read incrementally, so the
+  // bound did not turn the cheap path off.
+  const dir2 = store('smallappend', [event({ ts: '2026-12-01T00:00:00.000Z', instance_id: 'warm' })]);
+  const reader2 = createEventLogTailReader(dir2, { maxBytes: cap });
+  assert.equal(reader2.read().records.length, 1);
+  appendFileSync(join(dir2, 'events-2026-12.jsonl'),
+    JSON.stringify(event({ ts: '2026-12-02T00:00:00.000Z', instance_id: 'appended' })) + '\n');
+  const small = reader2.read();
+  assert.equal(small.records.length, 2);
+  assert.equal(small.windowed, false);
 });
