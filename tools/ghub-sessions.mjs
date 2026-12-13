@@ -16,7 +16,7 @@
 // the source's own session identifier and neutralises unknown labels.
 
 import { createHash } from 'node:crypto';
-import { readEventsDetailed } from './ghub-log.mjs';
+import { createEventLogTailReader } from './ghub-log.mjs';
 
 export const SESSION_STATES = ['working', 'waiting', 'done', 'stopped', 'unknown'];
 export const NEUTRAL_HARNESS = 'Other harness';
@@ -57,11 +57,23 @@ export function sessionIdFor(source, sessionId) {
  * see plus the time it looked; a rejection means the source is disconnected.
  * The event log is one implementation of this interface, not the interface.
  */
-export function createEventLogSessionSource({ dir, read = readEventsDetailed } = {}) {
+export function createEventLogSessionSource({ dir, read = null, windowBytes = 1024 * 1024 } = {}) {
+  // Without an injected read the source reads a bounded window of the newest
+  // records, so a request cannot cost the age of the log. An injected read is
+  // used as given, which keeps a test's synthetic history whole.
+  //
+  // The window is a coverage/cost trade, measured on a 60k-record store:
+  // 512 KiB costs ~13 ms per page and 1 MiB ~31 ms, while 4 MiB costs ~105 ms
+  // because the projection, not the read, then dominates. 1 MiB holds roughly
+  // 7.5k events, about 37 per session at the 200-session cap. A session whose
+  // last record fell outside it is reported unknown, and the page carries
+  // `windowed-read` so the shortfall is never silent.
+  const tail = read ? null : createEventLogTailReader(dir, { maxBytes: windowBytes });
+  const readWindow = read ?? (() => tail.read());
   return {
     id: SOURCE_ID,
     read() {
-      const answer = read(dir);
+      const answer = readWindow(dir);
       // readEvents returns a bare array; readEventsDetailed returns the records
       // plus how many lines could not be read, so corruption surfaces as an
       // incomplete list instead of silently certifying completeness.
@@ -72,6 +84,10 @@ export function createEventLogSessionSource({ dir, read = readEventsDetailed } =
         observedAt: new Date().toISOString(),
         records: Array.isArray(answer?.records) ? answer.records : [],
         unreadable: Number.isSafeInteger(answer?.unreadable) && answer.unreadable > 0 ? answer.unreadable : 0,
+        // A window that left bytes unread is reported, never absorbed: the
+        // page says it is working from a window instead of claiming the whole
+        // history.
+        windowed: answer?.windowed === true,
       };
     },
   };
@@ -160,6 +176,7 @@ export function projectSessions({
   harnesses = null,
   limit = MAX_SESSIONS,
   unreadable = 0,
+  windowed = false,
 } = {}) {
   const clock = clockMillis(now);
   const observedMs = typeof observedAt === 'string' ? Date.parse(observedAt) : NaN;
@@ -193,6 +210,10 @@ export function projectSessions({
   if (unidentified.length > 0) reasons.push('missing-session-id');
   if (unusable > 0) reasons.push('unusable-record');
   if (Number.isSafeInteger(unreadable) && unreadable > 0) reasons.push('unreadable-record');
+  // A bounded read that left bytes of history unread cannot call itself
+  // complete: a session whose last record fell before the window would be
+  // reported unknown (honestly) by a page that never said why.
+  if (windowed === true) reasons.push('windowed-read');
 
   const staleAfterMs = Number.isFinite(staleAfterSeconds) && staleAfterSeconds > 0
     ? staleAfterSeconds * 1000
@@ -350,6 +371,7 @@ export async function readSessions({ sessionSource, now = new Date(), staleAfter
       staleAfterSeconds,
       harnesses,
       unreadable: Number.isSafeInteger(answer.unreadable) ? answer.unreadable : 0,
+      windowed: answer.windowed === true,
     });
     return { ...projected, adapter: typeof sessionSource.id === 'string' ? sessionSource.id : SOURCE_ID };
   } catch {
