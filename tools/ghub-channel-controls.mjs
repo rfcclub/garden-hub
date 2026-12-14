@@ -123,11 +123,17 @@ export function createChannelControls({
     return { kind: 'control', command, status: 'busy', detail: { inflight: inflight.command } };
   }
 
+  // The admission result for scheduled work. It is deliberately not a control
+  // reply: it names what holds the conversation without promising delivery.
+  function heldBy(holder, kind) {
+    return { admitted: false, reason: 'busy', busy: { command: holder, kind } };
+  }
+
   // One in-process operation slot. An overlapping control is reported busy and
   // never queued, so nothing is replayed behind the operator's back.
-  function begin(command, conversationId) {
+  function begin(command, conversationId, { kind = 'control' } = {}) {
     current.pending = null;
-    const operation = { command, conversationId, startTime: now().getTime() };
+    const operation = { command, conversationId, kind, startTime: now().getTime() };
     operation.promise = new Promise((resolve) => {
       operation.settle = resolve;
     });
@@ -600,5 +606,43 @@ export function createChannelControls({
     };
   }
 
-  return { handleIncoming, observeChannelReadiness, state, pending };
+  // Atomic admission for scheduled work. The idle check and the slot claim
+  // happen in one synchronous step, so foreground input cannot slip in between
+  // "the conversation looked idle" and "the work was queued". A refusal names
+  // the work that holds the conversation and changes none of it, and it never
+  // interrupts that work. Admission is claimed, not delivered: `completion`
+  // reports the outcome the scheduled workflow actually observed.
+  function admitScheduled(conversationId, work) {
+    if (typeof conversationId !== 'string' || !conversationId.trim()) {
+      throw new TypeError('conversationId must be a non-empty string');
+    }
+    if (!work || typeof work !== 'object' || typeof work.command !== 'string' || !work.command.trim()) {
+      throw new TypeError('command must be a non-empty string');
+    }
+    if (work.perform !== undefined && typeof work.perform !== 'function') {
+      throw new TypeError('perform must be a function when provided');
+    }
+
+    if (channelReadiness !== 'ready') return { admitted: false, reason: 'not-ready' };
+    if (conversationId !== current.activeConversationId) {
+      return { admitted: false, reason: 'conversation-mismatch' };
+    }
+    if (inflight) return heldBy(inflight.command, inflight.kind);
+    if (current.pending) return heldBy(current.pending.command, 'pending');
+
+    const operation = begin(work.command.trim(), conversationId, { kind: 'scheduled' });
+    return {
+      admitted: true,
+      command: operation.command,
+      conversationId,
+      completion: runOperation(operation, () => {
+        // A workflow that was not supplied is reported as unavailable; a
+        // missing workflow never stands in for a completed one.
+        if (typeof work.perform !== 'function') return { status: 'failed', error: 'scheduled-unavailable' };
+        return work.perform();
+      }),
+    };
+  }
+
+  return { handleIncoming, observeChannelReadiness, state, pending, admitScheduled };
 }

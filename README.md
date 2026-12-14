@@ -495,6 +495,28 @@ cause, active control type, persistence result, and whether an outcome remains u
 adapter boundary does not diagnose the original incident or supervise an
 external worker.
 
+### Scheduled admission
+
+A scheduler can observe an idle conversation and then lose the race to
+foreground input. `admitScheduled(conversationId, { command, perform })` closes
+that gap: the idle check and the claim on the single operation slot happen in one
+synchronous step, so the scheduled work is queued only when the conversation has
+neither an active turn nor pending work. Otherwise it answers
+`{ admitted: false, reason }` — `busy` (with `busy.command` and `busy.kind`
+naming the active control, a `pending` uncertain record, or the first competing
+scheduled request), `conversation-mismatch` for a conversation that is no longer
+active, or `not-ready` while the adapter reports the channel as unavailable. A
+refusal never alters, interrupts or replays the work that holds the slot.
+
+An admitted result carries `completion`, a promise of the outcome the scheduled
+workflow itself observed (`completed`, `failed` or `uncertain`), mapped the same
+way as a control reply. Admission is not delivery: a successful return only
+means the work reached the runtime. An `uncertain` outcome stays visible as
+pending and is never retried automatically, and a process that stops with
+scheduled work in flight surfaces it after restart as `uncertain` with
+`interrupted-restart`. A scheduled request admitted without `perform` reports
+`failed` with `scheduled-unavailable` rather than claiming the work ran.
+
 ## Tests
 
 ```sh

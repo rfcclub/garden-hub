@@ -1,0 +1,49 @@
+scenarios:
+  - scenario: admit-scheduled-work-only-into-an-idle-conversation
+    test: tools/ghub-channel-controls.test.mjs
+    assertion: ADM-001 admits into an idle conversation, claims the slot synchronously and reports the workflow outcome
+    status: passing
+  - scenario: admit-scheduled-work-only-into-an-idle-conversation
+    test: tools/ghub-channel-controls.test.mjs
+    assertion: ADM-002 a foreground input admitted first makes a simultaneous scheduled admission busy without altering it
+    status: passing
+  - scenario: admit-scheduled-work-only-into-an-idle-conversation
+    test: tools/ghub-channel-controls.test.mjs
+    assertion: ADM-003 a scheduled admission made first makes a simultaneous foreground control busy
+    status: passing
+  - scenario: an-already-active-turn-refuses-admission
+    test: tools/ghub-channel-controls.test.mjs
+    assertion: ADM-004 an in-flight turn refuses admission and is never interrupted
+    status: passing
+  - scenario: pending-work-refuses-admission
+    test: tools/ghub-channel-controls.test.mjs
+    assertion: ADM-005 a pending uncertain record refuses admission and nothing is replayed
+    status: passing
+  - scenario: competing-scheduled-requests-admit-exactly-one
+    test: tools/ghub-channel-controls.test.mjs
+    assertion: ADM-006 only the first of two competing scheduled requests is admitted
+    status: passing
+  - scenario: a-refusal-is-explicit-and-side-effect-free
+    test: tools/ghub-channel-controls.test.mjs
+    assertion: ADM-007 a stale conversation id is refused as conversation-mismatch without mutating state
+    status: passing
+  - scenario: a-refusal-is-explicit-and-side-effect-free
+    test: tools/ghub-channel-controls.test.mjs
+    assertion: ADM-011 a channel that is not ready refuses admission without reaching the runtime
+    status: passing
+  - scenario: a-refusal-is-explicit-and-side-effect-free
+    test: tools/ghub-channel-controls.test.mjs
+    assertion: ADM-012 unusable admission arguments throw before any state changes
+    status: passing
+  - scenario: admission-is-not-delivery
+    test: tools/ghub-channel-controls.test.mjs
+    assertion: ADM-009 an uncertain scheduled outcome stays visible and is never replayed
+    status: passing
+  - scenario: admission-is-not-delivery
+    test: tools/ghub-channel-controls.test.mjs
+    assertion: ADM-010 a failed or unavailable workflow frees the slot without claiming completion
+    status: passing
+  - scenario: admission-is-not-delivery
+    test: tools/ghub-channel-controls.test.mjs
+    assertion: ADM-008 scheduled work in flight surfaces as uncertain with interrupted-restart after restart
+    status: passing
