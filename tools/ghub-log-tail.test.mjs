@@ -8,7 +8,7 @@
 // weaken on a fast or a slow machine.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, writeFileSync, appendFileSync, openSync, writeSync, closeSync, symlinkSync, unlinkSync, statSync, lstatSync } from 'node:fs';
+import { mkdtempSync, writeFileSync, appendFileSync, openSync, writeSync, closeSync, symlinkSync, unlinkSync, statSync, lstatSync, mkdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
@@ -170,6 +170,8 @@ test('TAIL-9: a link to a regular file is not read, and dropping it is not silen
   symlinkSync(join(outside, 'events-2026-12.jsonl'), join(dir2, 'events-2026-11.jsonl'));
   const after = reader2.read();
   assert.deepEqual(after.records.map((r) => r.instance_id), ['kept']);
+  // The title promised the drop is not silent; without this assertion it was.
+  assert.equal(after.windowed, true, 'the replaced log was dropped without a word');
 });
 
 test('TAIL-10: an append larger than the window is not read whole', () => {
@@ -201,4 +203,56 @@ test('TAIL-10: an append larger than the window is not read whole', () => {
   const small = reader2.read();
   assert.equal(small.records.length, 2);
   assert.equal(small.windowed, false);
+});
+
+test('TAIL-11: a shrink that keeps the consumed prefix is probed, not served stale', () => {
+  // size < consumedTo is caught, but a file that shrank to a size still at or
+  // past consumedTo is not: that is exactly what truncating a trailing partial
+  // line leaves behind. The prefix the reader holds can have been rewritten in
+  // that same edit, and size alone cannot tell an append from a rewrite.
+  const shortA = JSON.stringify(event({ ts: '2026-12-01T00:00:00.000Z', instance_id: 'AAA' }));
+  const shortB = JSON.stringify(event({ ts: '2026-12-01T00:00:00.000Z', instance_id: 'B' }));
+  assert.equal(shortB.length, shortA.length - 2, 'the replacement record is shorter, as the test assumes');
+
+  const dir = mkdtempSync(join(tmpdir(), 'ght-shrink-'));
+  const file = join(dir, 'events-2026-12.jsonl');
+  // A complete line plus a record in flight: consumedTo < size.
+  writeFileSync(file, shortA + '\n' + '{"x');
+  const reader = createEventLogTailReader(dir, { maxBytes: 1024 * 1024 });
+  const first = reader.read();
+  assert.deepEqual(first.records.map((r) => r.instance_id), ['AAA']);
+
+  // Rewritten in place to a different record of a shorter total size, still at
+  // or past the old consumedTo. Nothing here is an append.
+  // The new total is exactly the old consumedTo: a size the old code treats as
+  // neither growth nor truncation.
+  writeFileSync(file, shortB + '\n' + '{"');
+  assert.equal(Buffer.byteLength(shortB) + 1 + 2, Buffer.byteLength(shortA) + 1);
+  const second = reader.read();
+  assert.deepEqual(second.records.map((r) => r.instance_id), ['B'],
+    'the reader served the record it had cached from the replaced content');
+});
+
+test('TAIL-12: a log skipped because it is not a readable file makes the answer incomplete', () => {
+  // Omitting a log-named entry is allowed; omitting it silently is not. A page
+  // that cannot say it left something out is claiming completeness it lacks.
+  const cold = store('omit-cold', [event({ ts: '2026-12-01T00:00:00.000Z', instance_id: 'only' })]);
+  symlinkSync('/dev/zero', join(cold, 'events-2026-11.jsonl'));
+  const coldReader = createEventLogTailReader(cold, { maxBytes: 1024 * 1024 });
+  const coldAnswer = coldReader.read();
+  assert.deepEqual(coldAnswer.records.map((r) => r.instance_id), ['only']);
+  assert.equal(coldAnswer.windowed, true, 'a skipped non-regular file was not reported');
+
+  // A directory with a log name is skipped too, and has to be reported.
+  const asDir = store('omit-dir', [event({ ts: '2026-12-01T00:00:00.000Z', instance_id: 'only' })]);
+  mkdirSync(join(asDir, 'events-2026-11.jsonl'));
+  assert.equal(createEventLogTailReader(asDir, { maxBytes: 1024 * 1024 }).read().windowed, true);
+
+  // Control: a log that is simply gone is not an omission. If this reports a
+  // window, the flag has stopped meaning anything.
+  const gone = store('omit-gone', [event({ ts: '2026-12-01T00:00:00.000Z', instance_id: 'kept' })]);
+  const goneReader = createEventLogTailReader(gone, { maxBytes: 1024 * 1024 });
+  assert.equal(goneReader.read().windowed, false);
+  unlinkSync(join(gone, 'events-2026-12.jsonl'));
+  assert.equal(goneReader.read().windowed, false, 'a deleted log was reported as omitted');
 });

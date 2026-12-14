@@ -254,8 +254,19 @@ export function createEventLogTailReader(dir, { maxBytes = 4 * 1024 * 1024, maxL
         // lstat, not stat: stat follows a link, so isFile() would be true for a
         // planted link to a regular file and the link would be read. A link is
         // not a log, whether or not its target is one.
-        try { stat = lstatSync(path, { bigint: true }); } catch { continue; }
+        try { stat = lstatSync(path, { bigint: true }); } catch (err) {
+          // A log that vanished between readdir and lstat is gone, not omitted:
+          // nothing was skipped. A log that exists and cannot be inspected is
+          // skipped, and a read that skips a file has to say so.
+          if (err.code !== 'ENOENT') omitted = true;
+          if (cache.delete(name)) structural = true;
+          continue;
+        }
         if (!stat.isFile()) {
+          // A log-named entry that is not a regular file (a planted link, a
+          // device) is deliberately not read. Dropping it without a flag would
+          // let the page present an incomplete list as complete.
+          omitted = true;
           if (cache.delete(name)) structural = true;
           continue;
         }
@@ -284,20 +295,27 @@ export function createEventLogTailReader(dir, { maxBytes = 4 * 1024 * 1024, maxL
         let fd;
         try {
           fd = openSync(path, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
-        } catch {
+        } catch (err) {
+          if (err.code !== 'ENOENT') omitted = true;
           if (cache.delete(name)) structural = true;
           continue;
         }
         try {
           const fstat = fstatSync(fd);
           if (!fstat.isFile()) {
+            omitted = true;
             if (cache.delete(name)) structural = true;
             continue;
           }
 
           let rewritten = !cached || size < cached.consumedTo ||
             (size === cached.size && mtimeMs !== cached.mtimeMs);
-          if (!rewritten && size > cached.size) {
+          // Any size change is probed, not only growth. A file can shrink to a
+          // size still at or past consumedTo when a trailing partial line was
+          // truncated; the prefix the reader already holds may have been
+          // rewritten in that same edit, and size alone cannot tell an append
+          // from a rewrite.
+          if (!rewritten && size !== cached.size) {
             // Append-only is an assumption, so it is checked: the bytes already
             // consumed must still be there. A rewrite that grew is re-read.
             const probe = cached.probe;
