@@ -204,11 +204,27 @@ export function createTransportHost({
     fail(400, 'Invalid command type');
   }
 
+  // Commands run concurrently, so the idempotency check cannot be a plain
+  // check-then-act split across the command's await. Two things make the
+  // ledger safe: `inflight` collapses concurrent retries of one command id
+  // onto a single effect, and `withStateLock` serialises each
+  // read-modify-write of the receipt file so two distinct commands cannot
+  // overwrite each other's receipt.
+  const inflight = new Map();
+  let stateQueue = Promise.resolve();
+
+  function withStateLock(fn) {
+    const run = stateQueue.then(fn);
+    stateQueue = run.then(() => undefined, () => undefined);
+    return run;
+  }
+
   /**
    * Admit one command. Order matters: origin and authentication first, then
    * the enabled-type gate, then the idempotency check, then the command
    * itself. A replayed command id returns the first receipt with
-   * duplicate: true and has no second effect.
+   * duplicate: true and has no second effect — including a replay that
+   * arrives while the first attempt is still running.
    */
   async function execute({ headers, host, commandId, type, params = {} } = {}) {
     if (!configured) fail(503, 'Transport commands unavailable');
@@ -218,28 +234,56 @@ export function createTransportHost({
     const commandType = assertCommandType(type);
     if (!enabled.has(commandType)) fail(403, 'Command type is disabled');
 
-    const state = loadState();
-    const existing = state.receipts[id];
-    if (existing) {
-      if (existing.type !== commandType) fail(409, 'Command id already used for a different type');
-      return { ...existing, duplicate: true };
+    // This lookup happens before the first await, so two calls in the same
+    // turn cannot both miss it: the second joins the first's task instead of
+    // running the command again.
+    const running = inflight.get(id);
+    if (running) {
+      const receipt = await running;
+      if (receipt.type !== commandType) fail(409, 'Command id already used for a different type');
+      return { ...receipt, duplicate: true };
     }
 
-    if (!params || typeof params !== 'object' || Array.isArray(params)) {
-      fail(400, 'Invalid command params');
-    }
-    const outcome = await runCommand(commandType, params).catch((error) => {
-      if (error instanceof TransportHostError) throw error;
-      fail(502, 'Transport command failed');
-    });
-    const at = clockIso();
-    const receipt = receiptFor(id, commandType, outcome, at);
-    // Only allowlisted outcome fields are recorded; a prompt result carries
-    // its stopReason and nothing else, so no content crosses into the ledger.
-    const recorded = { ...receipt };
-    state.receipts[id] = recorded;
-    saveState(state);
-    return receipt;
+    const task = (async () => {
+      const existing = await withStateLock(() => loadState().receipts[id] ?? null);
+      if (existing) {
+        if (existing.type !== commandType) fail(409, 'Command id already used for a different type');
+        return { ...existing, duplicate: true };
+      }
+
+      if (!params || typeof params !== 'object' || Array.isArray(params)) {
+        fail(400, 'Invalid command params');
+      }
+      let outcome;
+      try {
+        outcome = await runCommand(commandType, params);
+      } catch (error) {
+        if (error instanceof TransportHostError) throw error;
+        fail(502, 'Transport command failed');
+      }
+      const at = clockIso();
+      const receipt = receiptFor(id, commandType, outcome, at);
+      // Only allowlisted outcome fields are recorded; a prompt result carries
+      // its stopReason and nothing else, so no content crosses into the ledger.
+      // The ledger is re-read under the lock, so a receipt another command
+      // recorded while this one ran survives this save.
+      return withStateLock(() => {
+        const state = loadState();
+        const already = state.receipts[id];
+        if (already) {
+          if (already.type !== commandType) fail(409, 'Command id already used for a different type');
+          return { ...already, duplicate: true };
+        }
+        state.receipts[id] = { ...receipt };
+        saveState(state);
+        return receipt;
+      });
+    })();
+
+    inflight.set(id, task);
+    const settled = () => { inflight.delete(id); };
+    task.then(settled, settled);
+    return task;
   }
 
   function getReceipt(commandId) {

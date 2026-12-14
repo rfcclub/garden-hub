@@ -650,11 +650,39 @@ export function createDashboardServer(options = {}) {
     return json(res, 502, { error: 'Transport command failed' });
   }
 
+  // Receipts are evidence about commands, so reading one is as privileged as
+  // issuing one. A read requires the same bearer token as a write, and an
+  // Origin, when the client sends one, must name this host exactly. The
+  // dashboard's own same-origin GETs omit Origin, so an absent header is not
+  // refused here; the token is what authenticates the client.
+  // Returns null when the read may proceed, or { status, error, extra } for the
+  // refusal the caller must send.
+  function refuseTransportRead(req, host, originHeader) {
+    if (!transportHost.configured) {
+      return { status: 503, error: 'Transport commands unavailable' };
+    }
+    if (!tokenMatches(req.headers.authorization, transportToken)) {
+      return { status: 401, error: 'Unauthorized', extra: { 'WWW-Authenticate': 'Bearer' } };
+    }
+    if (originHeader !== undefined
+      && (typeof originHeader !== 'string' || normalizedOrigin(originHeader) !== originOf(host))) {
+      return { status: 403, error: 'Forbidden' };
+    }
+    return null;
+  }
+
   async function handleTransportRequest(req, res, url, host, originHeader) {
+    // The route is matched by path first, so a method the route does not
+    // serve is answered with 405 instead of falling through without a reply.
     const writeRoute = req.method === 'POST' ? matchTransportWrite(url) : null;
     const readRoute = req.method === 'GET' ? matchTransportRead(url) : null;
-    if (!writeRoute && !readRoute) return false;
+    if (!writeRoute && !readRoute) {
+      const allow = matchTransportWrite(url) ? 'GET, POST' : 'GET';
+      return json(res, 405, { error: 'Method not allowed' }, { Allow: allow });
+    }
     if (readRoute) {
+      const refusal = refuseTransportRead(req, host, originHeader);
+      if (refusal) return json(res, refusal.status, { error: refusal.error }, refusal.extra);
       try {
         if (readRoute.kind === 'list') {
           return json(res, 200, transportHost.listReceipts());

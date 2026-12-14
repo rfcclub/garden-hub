@@ -313,10 +313,17 @@ function http(socketPath, path, { method = 'GET', headers = {}, body } = {}) {
         let text = '';
         res.setEncoding('utf8');
         res.on('data', (chunk) => { text += chunk; });
-        res.on('end', () => resolve({ status: res.statusCode, body: text ? JSON.parse(text) : null }));
+        res.on('end', () => resolve({
+          status: res.statusCode,
+          allow: res.headers.allow,
+          body: text ? JSON.parse(text) : null,
+        }));
       },
     );
     req.on('error', reject);
+    // A route that matches but writes no response would otherwise hang the
+    // test until the harness timeout; fail with the request named instead.
+    req.setTimeout(3000, () => req.destroy(new Error(`no response to ${method} ${path}`)));
     if (body !== undefined) req.write(body);
     req.end();
   });
@@ -353,7 +360,11 @@ test('TRANSPORT-15: POST /api/transport/commands admits an enabled command and r
     assert.equal(replay.body.receipt.duplicate, true);
     assert.equal(replay.body.receipt.id, response.body.receipt.id);
 
-    const listed = await http(running.socketPath, '/api/transport/commands');
+    // Receipts are evidence about commands, so listing them requires the
+    // same token a write does.
+    const listed = await http(running.socketPath, '/api/transport/commands', {
+      headers: { authorization: `Bearer ${TOKEN}`, origin: ORIGIN },
+    });
     assert.equal(listed.status, 200);
     assert.equal(listed.body.receipts.length, 1);
   } finally {
@@ -398,4 +409,115 @@ test('TRANSPORT-16: the routes refuse unauthenticated, wrong-origin and disabled
     await running.close();
     await adapter.stop();
   }
+});
+
+// --- review findings: concurrency, method gating, read auth, multi-session ---
+
+test('TRANSPORT-17: concurrent requests with one command id have one effect', async () => {
+  const { host, peer } = await hostWithAdapter();
+  const promptsBefore = peer.calls.filter((call) => call.method === 'session/prompt').length;
+  const request = () => host.execute({
+    headers: authorizedHeaders(), host: HOST, commandId: 'cmd-race', type: 'session-prompt',
+    params: { sessionId: 'sess-1' },
+  });
+  const [first, second] = await Promise.all([request(), request()]);
+  const promptsAfter = peer.calls.filter((call) => call.method === 'session/prompt').length;
+  assert.equal(promptsAfter, promptsBefore + 1, 'a concurrent retry must not execute a second time');
+  assert.deepEqual(
+    [first.duplicate, second.duplicate].sort(),
+    [false, true],
+    'exactly one request is the original and one is the duplicate',
+  );
+  assert.equal(first.id, second.id);
+  assert.equal(host.listReceipts().receipts.length, 1);
+});
+
+test('TRANSPORT-18: concurrent requests with distinct command ids keep every receipt', async () => {
+  const { host } = await hostWithAdapter();
+  await Promise.all(['cmd-a', 'cmd-b', 'cmd-c'].map((commandId) => host.execute({
+    headers: authorizedHeaders(), host: HOST, commandId, type: 'session-prompt', params: { sessionId: 'sess-1' },
+  })));
+  const receipts = host.listReceipts().receipts;
+  assert.deepEqual(receipts.map((receipt) => receipt.command_id).sort(), ['cmd-a', 'cmd-b', 'cmd-c']);
+});
+
+test('TRANSPORT-19: a method the transport route does not serve is refused with 405, not left hanging', async () => {
+  const { adapter } = await hostWithAdapter();
+  const running = await startServer({
+    sessionToken: TOKEN,
+    transportAdapter: adapter,
+    transportStateDir: tmpdirFor('state'),
+    transportCommands: ['session-prompt'],
+    now: () => NOW,
+  });
+  try {
+    for (const [method, path, allow] of [
+      ['PUT', '/api/transport/commands', 'GET, POST'],
+      ['DELETE', '/api/transport/commands', 'GET, POST'],
+      ['OPTIONS', '/api/transport/commands', 'GET, POST'],
+      ['POST', '/api/transport/commands/rcpt-abc', 'GET'],
+    ]) {
+      const response = await http(running.socketPath, path, {
+        method,
+        headers: { authorization: `Bearer ${TOKEN}`, origin: ORIGIN },
+        body: method === 'POST' ? '{}' : undefined,
+      });
+      assert.equal(response.status, 405, `${method} ${path} must be 405`);
+      assert.equal(response.allow, allow, `${method} ${path} must name what is allowed`);
+    }
+  } finally {
+    await running.close();
+  }
+});
+
+test('TRANSPORT-20: receipt reads require the token and refuse a foreign origin', async () => {
+  const { adapter } = await hostWithAdapter();
+  const running = await startServer({
+    sessionToken: TOKEN,
+    transportAdapter: adapter,
+    transportStateDir: tmpdirFor('state'),
+    transportCommands: ['session-prompt'],
+    now: () => NOW,
+  });
+  try {
+    for (const path of ['/api/transport/commands', '/api/transport/commands/rcpt-abc']) {
+      const unauthenticated = await http(running.socketPath, path);
+      assert.equal(unauthenticated.status, 401, `GET ${path} must require the token`);
+      const wrongToken = await http(running.socketPath, path, { headers: { authorization: 'Bearer wrong' } });
+      assert.equal(wrongToken.status, 401, `GET ${path} must refuse a wrong token`);
+      const foreignOrigin = await http(running.socketPath, path, {
+        headers: { authorization: `Bearer ${TOKEN}`, origin: 'http://127.0.0.1:9999' },
+      });
+      assert.equal(foreignOrigin.status, 403, `GET ${path} must refuse a foreign origin`);
+    }
+    const authorized = await http(running.socketPath, '/api/transport/commands', {
+      headers: { authorization: `Bearer ${TOKEN}`, origin: ORIGIN },
+    });
+    assert.equal(authorized.status, 200);
+    assert.deepEqual(authorized.body.receipts, []);
+  } finally {
+    await running.close();
+  }
+});
+
+test('TRANSPORT-21: prompting a second session labels provenance with that session', async () => {
+  const peer = createReplayPeer({
+    responses: {
+      initialize: { protocolVersion: 1, agentCapabilities: {} },
+      'session/new': (params) => ({ sessionId: params.sessionId }),
+      'session/prompt': { stopReason: 'end_turn' },
+    },
+  });
+  const adapter = await startedAdapter(peer);
+  await adapter.request('session/new', { sessionId: 'sess-a' });
+  await adapter.request('session/new', { sessionId: 'sess-b' });
+  const events = [];
+  adapter.onEvent((event) => events.push(event));
+
+  await adapter.request('session/prompt', { sessionId: 'sess-a' });
+  const completion = events.find((event) => event.type === 'session/prompt-complete');
+  assert.ok(completion);
+  assert.equal(completion.session_id, 'sess-a', 'the completion belongs to the prompted session');
+  assert.equal(adapter.diagnostics().sessionId, 'sess-b', 'the newest session is still reported as such');
+  await adapter.stop();
 });

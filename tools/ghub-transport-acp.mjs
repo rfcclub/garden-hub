@@ -98,6 +98,10 @@ export function createAcpAdapter({ peer, now = () => new Date() } = {}) {
   let started = false;
   let stopped = false;
   let status = 'unknown';
+  // Every session the harness has reported. `sessionId` stays the newest, for
+  // diagnostics only; provenance for a turn comes from the session the
+  // request names (see session/prompt).
+  const sessions = new Set();
   let sessionId = null;
   let protocolVersion = null;
   let lastEventAt = null;
@@ -129,9 +133,13 @@ export function createAcpAdapter({ peer, now = () => new Date() } = {}) {
     const update = isObject(message.params.update) ? message.params.update : {};
     const updateKind = typeof update.sessionUpdate === 'string' ? update.sessionUpdate : null;
     if (!updateKind) return;
-    const eventSessionId = typeof message.params.sessionId === 'string' && message.params.sessionId.trim() !== ''
+    // An update that names no session can only be attributed when the harness
+    // holds exactly one; with several open, attributing it to the newest would
+    // mislabel provenance, so the session id is left off.
+    const namedSessionId = typeof message.params.sessionId === 'string' && message.params.sessionId.trim() !== ''
       ? message.params.sessionId.trim()
-      : sessionId;
+      : null;
+    const eventSessionId = namedSessionId ?? (sessions.size === 1 ? sessionId : null);
     const mapped = STATUS_BY_UPDATE.get(updateKind);
     const projectedStatus = mapped === undefined ? null : mapped;
     const event = projectTransportEvent({
@@ -194,10 +202,21 @@ export function createAcpAdapter({ peer, now = () => new Date() } = {}) {
           throw new TransportError('invalid-response', 'ACP session/new response must be an object');
         }
         sessionId = requireSessionId(result.sessionId);
+        sessions.add(sessionId);
         emitStatus('working');
         return { sessionId };
       }
       if (method === 'session/prompt') {
+        // The harness can hold several sessions at once, so the turn belongs to
+        // the session this request names, not to the most recently created one.
+        // A prompt that names no session falls back to the only session the
+        // harness has reported; with more than one open that is ambiguous, so
+        // the provenance is left off rather than mislabelled.
+        const requestedSessionId = typeof params?.sessionId === 'string' && params.sessionId.trim() !== ''
+          ? params.sessionId.trim()
+          : null;
+        const turnSessionId = requestedSessionId
+          ?? (sessions.size === 1 ? sessionId : null);
         const result = await peer.request(method, params);
         if (!isObject(result) || typeof result.stopReason !== 'string' || result.stopReason.trim() === '') {
           throw new TransportError('invalid-response', 'ACP session/prompt response is missing stopReason');
@@ -209,7 +228,7 @@ export function createAcpAdapter({ peer, now = () => new Date() } = {}) {
         emitEvent(projectTransportEvent({
           kind: 'authoritative',
           type: 'session/prompt-complete',
-          ...(sessionId ? { sessionId } : {}),
+          ...(turnSessionId ? { sessionId: turnSessionId } : {}),
           status: next === 'unknown' ? 'unknown' : next,
           observedAt: observedAt(),
         }));
@@ -252,7 +271,8 @@ export function createAcpAdapter({ peer, now = () => new Date() } = {}) {
         started,
         stopped,
         protocolVersion,
-        sessionId, // the harness's own id; the hub hashes it before display
+        sessionId, // the newest harness id; the hub hashes it before display
+        sessions: [...sessions],
         eventsSeen,
         lastEventAt,
         capabilities: ACP_CAPABILITIES,
