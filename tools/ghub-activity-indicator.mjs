@@ -101,6 +101,26 @@ export function createActivityTracker({
     } catch { /* The adapter may use another diagnostics sink. */ }
   }
 
+  // In-memory state is authoritative for a live process; a failed write must
+  // never undo a transition, skip the timers that make the record visible, or
+  // escape into the acceptance path. What was actually written is reported as
+  // a bounded diagnostic instead, so the outcome is never claimed durable.
+  function persistOrDiagnose(event, record) {
+    try {
+      persist();
+      return true;
+    } catch (error) {
+      diagnose({
+        event,
+        requestId: record?.requestId ?? null,
+        chatId: record?.chatId ?? null,
+        persistence: 'write-failed',
+        error: errorText(error),
+      });
+      return false;
+    }
+  }
+
   function addValid(record) {
     let set = validByChat.get(record.chatId);
     if (!set) {
@@ -148,9 +168,7 @@ export function createActivityTracker({
     if (record.status === 'unresolved') record.status = 'unconfirmed';
     cancelRefresh(record);
     removeValid(record);
-    try {
-      persist();
-    } catch { /* Persistence is best-effort here; the in-memory state stands. */ }
+    persistOrDiagnose('indicator-persist-failed', record);
     diagnose({
       event: 'indicator-failed',
       requestId: record.requestId,
@@ -202,9 +220,7 @@ export function createActivityTracker({
       record.tracking = 'lost';
       cancelRefresh(record);
       removeValid(record);
-      try {
-        persist();
-      } catch { /* Best-effort; see failIndicator. */ }
+      persistOrDiagnose('alert-skip-persist-failed', record);
       diagnose({ event: 'alert-skipped-no-supervision', requestId: record.requestId, chatId: record.chatId });
       return;
     }
@@ -241,9 +257,7 @@ export function createActivityTracker({
     }
 
     record.alert = outcome;
-    try {
-      persist();
-    } catch { /* The outcome stands in memory even if the write fails. */ }
+    persistOrDiagnose('alert-outcome-persist-failed', record);
     diagnose({ event: `alert-${outcome}`, requestId: record.requestId, chatId: record.chatId });
   }
 
@@ -286,11 +300,7 @@ export function createActivityTracker({
       }
       records.set(record.requestId, record);
     }
-    if (recovered && records.size > 0) {
-      try {
-        persist();
-      } catch { /* Recovery stands in memory even if the write fails. */ }
-    }
+    if (recovered && records.size > 0) persistOrDiagnose('recovery-persist-failed');
   }
 
   loadPersisted();
@@ -314,7 +324,7 @@ export function createActivityTracker({
     };
     records.set(requestId, record);
     addValid(record);
-    persist();
+    persistOrDiagnose('track-persist-failed', record);
     emitIndicator(record);
     scheduleRefresh(record);
     scheduleAlert(record);
@@ -341,7 +351,7 @@ export function createActivityTracker({
     cancelRefresh(record);
     cancelAlertTimer(record);
     removeValid(record);
-    persist();
+    persistOrDiagnose('terminal-persist-failed', record);
     diagnose({ event: 'terminal-confirmed', requestId: record.requestId, chatId: record.chatId, outcome });
     return true;
   }
@@ -358,7 +368,7 @@ export function createActivityTracker({
     record.status = 'unconfirmed';
     cancelRefresh(record);
     removeValid(record);
-    persist();
+    persistOrDiagnose('tracking-lost-persist-failed', record);
     diagnose({ event: 'tracking-lost', requestId: record.requestId, chatId: record.chatId });
     return true;
   }

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, readFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -478,4 +478,42 @@ test('persistence: state file is private and content-free', async () => {
   const raw = readFileSync(path, 'utf8');
   assert.doesNotMatch(raw, /message|body|text/i, 'no message content is persisted');
   instance.dispose();
+});
+
+test('persistence: an unwritable state root never blocks tracking, refresh or alert', async () => {
+  // A regular file where the state directory should be makes every write fail
+  // (ENOTDIR), so persistence is exercised as a best-effort side effect.
+  const stateRoot = join(mkdtempSync(join(tmpdir(), 'ghub-activity-')), 'not-a-directory');
+  writeFileSync(stateRoot, 'not a directory');
+  const { instance, clock, endpoint, diagnostics } = tracker({ stateRoot });
+
+  assert.doesNotThrow(() => instance.track('req-1', 'chat-1'), 'a failed write never escapes track');
+  await flush();
+  assert.equal(endpoint.indicators.length, 1, 'indicator still emitted after a failed write');
+  assert.equal(instance.request('req-1').tracking, 'valid');
+  assert.equal(diagnostics[0].event, 'track-persist-failed');
+  assert.equal(diagnostics[0].persistence, 'write-failed');
+
+  clock.advance(4_000);
+  await flush();
+  assert.equal(endpoint.indicators.length, 2, 'refresh timer scheduled despite the failed write');
+
+  instance.track('req-2', 'chat-1');
+  instance.track('req-3', 'chat-1');
+  assert.doesNotThrow(() => instance.confirm('req-2', 'completed'));
+  assert.doesNotThrow(() => instance.loseTracking('req-3'));
+  assert.equal(instance.request('req-2').status, 'completed');
+  assert.equal(instance.request('req-3').tracking, 'lost');
+
+  clock.advance(600_000);
+  await flush();
+  // The alert latch cannot be written, so no alert is submitted on an
+  // unlatched record (a crash there could duplicate it on restart); the
+  // failure is recorded honestly rather than claimed as sent.
+  assert.equal(endpoint.alerts.length, 0, 'no alert is submitted without a persisted latch');
+  assert.equal(instance.request('req-1').alert, 'failed');
+  assert.notEqual(instance.request('req-1').alert, 'sent');
+  assert.ok(diagnostics.some((event) => event.event === 'alert-latch-failed'));
+  instance.dispose();
+  assert.equal(clock.pending(), 0, 'no timers leak');
 });
