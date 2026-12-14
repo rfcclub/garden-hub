@@ -1,0 +1,11 @@
+{
+  "orca-agent": [
+    {
+      "ts": 1797211150364,
+      "verdict": "PASS_WITH_WARNINGS",
+      "trust_score": 80,
+      "risk_level": "MEDIUM",
+      "blocking_count": 0
+    }
+  ]
+}
