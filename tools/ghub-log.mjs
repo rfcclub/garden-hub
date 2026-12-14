@@ -14,7 +14,7 @@
 //   BLOCKER_REPORTED, INSIGHT_PROPOSED, HANDOFF_WRITTEN
 
 import { randomUUID } from 'node:crypto';
-import { openSync, writeSync, readSync, fstatSync, statSync, realpathSync, readdirSync, readFileSync, mkdirSync, closeSync } from 'node:fs';
+import { openSync, writeSync, readSync, fstatSync, statSync, lstatSync, realpathSync, readdirSync, readFileSync, mkdirSync, closeSync, constants as fsConstants } from 'node:fs';
 import { join, basename, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -128,6 +128,304 @@ export function readEventsDetailed(dir) {
 
 export function readEvents(dir) {
   return readEventsDetailed(dir).records;
+}
+
+// --- bounded tail read ---
+//
+// Reading a whole history inside one request cannot stay cheap: the cost
+// follows the age of the log, not the size of the answer. This reader keeps a
+// bounded window of the newest records per monthly file and, after the first
+// sight of a file, reads only the bytes appended since. The cost of a read
+// then follows the new bytes. When bytes before the window were never read it
+// reports `windowed`, so a caller can say the answer came from a window
+// instead of claiming completeness over the whole store.
+//
+// A file that is rewritten, truncated or replaced is re-read from its window
+// start. Anything that is not a regular file (a link, a device) is not read:
+// the store holds log files, and a planted link must not become a read.
+
+const LOG_NAME = /^events-\d{4}-\d{2}\.jsonl$/;
+const NEWLINE = 0x0a;
+// How many already-consumed bytes are re-read to prove the file was appended
+// to rather than rewritten. A rewrite that happens to be longer is the one
+// case a size alone cannot tell from an append.
+const PROBE_BYTES = 64;
+
+function probeOf(buf, endIndex, absoluteStart) {
+  const from = Math.max(0, endIndex - PROBE_BYTES);
+  return { from: absoluteStart + from, hex: buf.subarray(from, endIndex).toString('hex') };
+}
+
+function readRange(fd, start, end) {
+  const length = end - start;
+  if (length <= 0) return Buffer.alloc(0);
+  const buf = Buffer.allocUnsafe(length);
+  let filled = 0;
+  while (filled < length) {
+    const n = readSync(fd, buf, filled, length - filled, start + filled);
+    if (n <= 0) throw new Error('event file changed while reading');
+    filled += n;
+  }
+  return buf;
+}
+
+// Parse the complete lines in `buf`. A trailing fragment without a newline is
+// not a record yet (a writer may still be appending it) and is left unread.
+function parseLines(buf, { maxLineBytes, from = 0 }) {
+  const records = [];
+  let unreadable = 0;
+  let lineStart = 0;
+  for (let i = 0; i < buf.length; i++) {
+    if (buf[i] !== NEWLINE) continue;
+    const line = buf.subarray(lineStart, i);
+    lineStart = i + 1;
+    if (line.length === 0) continue;
+    if (line.length > maxLineBytes) { unreadable += 1; continue; }
+    try {
+      const parsed = JSON.parse(line.toString('utf8'));
+      if (validateEvent(parsed) === null) records.push({ record: parsed, bytes: line.length + 1 });
+      else unreadable += 1;
+    } catch {
+      unreadable += 1;
+    }
+  }
+  return { records, unreadable, consumed: from + lineStart };
+}
+
+export function createEventLogTailReader(dir, { maxBytes = 4 * 1024 * 1024, maxLineBytes = 4096 } = {}) {
+  if (!Number.isInteger(maxBytes) || maxBytes < 1) throw new Error('invalid maxBytes');
+  if (!Number.isInteger(maxLineBytes) || maxLineBytes < 1) throw new Error('invalid maxLineBytes');
+  // file -> { size, mtimeMs, consumedTo, windowFrom, records: [{record, bytes}], unreadable, dropped, probe }
+  const cache = new Map();
+  // The flattened answer is rebuilt only when an entry changed, so a request
+  // over an unchanged store pays one stat per file and nothing else. Without
+  // this the copy of the window, not the read, becomes the cost of a request.
+  let view = null;
+
+  // Bytes retained per file are kept on the entry, never recomputed: summing
+  // the window on every request would make the reader's own bookkeeping the
+  // cost it was written to remove.
+  const bytesOfRecords = (records) => records.reduce((total, item) => total + item.bytes, 0);
+
+  // Keep at most `cap` bytes of the newest records for one file.
+  const trimTo = (entry, cap) => {
+    if (entry.bytes > cap) {
+      while (entry.bytes > cap && entry.records.length > 0) {
+        entry.bytes -= entry.records.shift().bytes;
+        entry.dropped = true;
+      }
+      return true;
+    }
+    return false;
+  };
+
+  return {
+    read() {
+      const observedAt = new Date().toISOString();
+      let names;
+      try {
+        names = readdirSync(dir).filter((f) => LOG_NAME.test(f));
+      } catch {
+        return { observedAt, records: [], unreadable: 0, windowed: false };
+      }
+      names.sort();
+      // Two kinds of change: a tail append, which the cached view absorbs by
+      // pushing at its end, and a structural change (a new, rewritten, trimmed
+      // or vanished file), which forces a rebuild. An append is the common
+      // case, so it must not cost the window.
+      let structural = view === null;
+      const appended = [];
+      let appendedUnreadable = 0;
+      for (const name of cache.keys()) {
+        if (!names.includes(name)) { cache.delete(name); structural = true; }
+      }
+
+      // The window budget is spent newest first: the newest month file is what
+      // a list of sessions is about, and there is one budget, not one per
+      // file, so the memory a reader holds does not grow with the history.
+      let budget = maxBytes;
+      let windowed = false;
+      let omitted = false;
+      const kept = [];
+      for (let i = names.length - 1; i >= 0; i--) {
+        const name = names[i];
+        const path = join(dir, name);
+        let stat;
+        // lstat, not stat: stat follows a link, so isFile() would be true for a
+        // planted link to a regular file and the link would be read. A link is
+        // not a log, whether or not its target is one.
+        try { stat = lstatSync(path, { bigint: true }); } catch (err) {
+          // A log that vanished between readdir and lstat is gone, not omitted:
+          // nothing was skipped. A log that exists and cannot be inspected is
+          // skipped, and a read that skips a file has to say so.
+          if (err.code !== 'ENOENT') omitted = true;
+          if (cache.delete(name)) structural = true;
+          continue;
+        }
+        if (!stat.isFile()) {
+          // A log-named entry that is not a regular file (a planted link, a
+          // device) is deliberately not read. Dropping it without a flag would
+          // let the page present an incomplete list as complete.
+          omitted = true;
+          if (cache.delete(name)) structural = true;
+          continue;
+        }
+        const size = Number(stat.size);
+        const mtimeMs = Number(stat.mtimeNs / 1000000n);
+        if (budget <= 0) {
+          // No budget left: this file's history is outside the window.
+          if (size > 0) { windowed = true; omitted = true; }
+          if (cache.delete(name)) structural = true;
+          continue;
+        }
+        const cap = Math.min(budget, maxBytes);
+        const cached = cache.get(name);
+
+        // Unchanged since the last read: the entry stands as it is.
+        if (cached && size === cached.size && mtimeMs === cached.mtimeMs) {
+          if (trimTo(cached, cap)) structural = true;
+          if (cached.windowFrom > 0 || cached.dropped) windowed = true;
+          budget -= cached.bytes;
+          kept.push(name);
+          continue;
+        }
+
+        // lstat followed by open is still a race: the name can be swapped for a
+        // link in between. O_NOFOLLOW makes the open itself refuse a link.
+        let fd;
+        try {
+          fd = openSync(path, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
+        } catch (err) {
+          if (err.code !== 'ENOENT') omitted = true;
+          if (cache.delete(name)) structural = true;
+          continue;
+        }
+        try {
+          const fstat = fstatSync(fd);
+          if (!fstat.isFile()) {
+            omitted = true;
+            if (cache.delete(name)) structural = true;
+            continue;
+          }
+
+          let rewritten = !cached || size < cached.consumedTo ||
+            (size === cached.size && mtimeMs !== cached.mtimeMs);
+          // Any size change is probed, not only growth. A file can shrink to a
+          // size still at or past consumedTo when a trailing partial line was
+          // truncated; the prefix the reader already holds may have been
+          // rewritten in that same edit, and size alone cannot tell an append
+          // from a rewrite.
+          if (!rewritten && size !== cached.size) {
+            // Append-only is an assumption, so it is checked: the bytes already
+            // consumed must still be there. A rewrite that grew is re-read.
+            const probe = cached.probe;
+            if (!probe || probe.hex.length === 0) rewritten = true;
+            else {
+              try {
+                const length = probe.hex.length / 2;
+                const seen = readRange(fd, probe.from, probe.from + length);
+                if (seen.toString('hex') !== probe.hex) rewritten = true;
+              } catch {
+                rewritten = true;
+              }
+            }
+          }
+
+          // An append is read only if it fits the window this file may hold.
+          // readRange allocates the whole delta before trimTo runs, so one
+          // large append would allocate history-sized memory and defeat the
+          // bound. Past the cap the append is not read at all: the file falls
+          // through to the bounded tail path below, which reads the newest cap
+          // bytes and reports windowed.
+          if (!rewritten && size - cached.consumedTo > cap) rewritten = true;
+
+          if (rewritten) {
+            // First sight, truncation or replacement: read the bounded tail.
+            const windowFrom = Math.max(0, size - cap);
+            const buf = readRange(fd, windowFrom, size);
+            let body = buf;
+            let skip = 0;
+            if (windowFrom > 0) {
+              // A window that starts mid-line discards the partial first line.
+              const firstNewline = buf.indexOf(NEWLINE);
+              if (firstNewline === -1) {
+                cache.set(name, {
+                  size, mtimeMs, consumedTo: size, windowFrom, records: [],
+                  bytes: 0, unreadable: 0, dropped: false, probe: { from: size, hex: '' },
+                });
+                structural = true;
+                windowed = true;
+                continue;
+              }
+              skip = firstNewline + 1;
+              body = buf.subarray(skip);
+            }
+            const parsed = parseLines(body, { maxLineBytes, from: windowFrom + skip });
+            const bodyStart = windowFrom + skip;
+            const entry = {
+              size, mtimeMs, consumedTo: parsed.consumed, windowFrom,
+              records: parsed.records, unreadable: parsed.unreadable, dropped: false,
+              bytes: bytesOfRecords(parsed.records),
+              probe: probeOf(body, parsed.consumed - bodyStart, bodyStart),
+            };
+            trimTo(entry, cap);
+            cache.set(name, entry);
+            structural = true;
+            if (windowFrom > 0 || entry.dropped) windowed = true;
+            budget -= entry.bytes;
+            kept.push(name);
+            continue;
+          }
+
+          // Append: read only what arrived, from the last consumed line.
+          if (size > cached.consumedTo) {
+            const buf = readRange(fd, cached.consumedTo, size);
+            const parsed = parseLines(buf, { maxLineBytes, from: cached.consumedTo });
+            // Only the newest file can grow in the common case, and its records
+            // sit at the end of the view, so the append is pushed there.
+            if (!structural && i === names.length - 1) {
+              for (const item of parsed.records) appended.push(item.record);
+              appendedUnreadable += parsed.unreadable;
+            } else if (parsed.records.length > 0 || parsed.unreadable > 0) {
+              structural = true;
+            }
+            cached.records.push(...parsed.records);
+            cached.bytes += bytesOfRecords(parsed.records);
+            cached.unreadable += parsed.unreadable;
+            if (parsed.consumed > cached.consumedTo) {
+              cached.probe = probeOf(buf, parsed.consumed - cached.consumedTo, cached.consumedTo);
+            }
+            cached.consumedTo = parsed.consumed;
+          }
+          cached.size = size;
+          cached.mtimeMs = mtimeMs;
+          if (trimTo(cached, cap)) structural = true;
+          if (cached.windowFrom > 0 || cached.dropped) windowed = true;
+          budget -= cached.bytes;
+          kept.push(name);
+        } finally {
+          closeSync(fd);
+        }
+      }
+
+      if (structural || view === null) {
+        const records = [];
+        let unreadable = 0;
+        const byName = kept.slice().sort();
+        for (const name of byName) {
+          const entry = cache.get(name);
+          if (!entry) continue;
+          for (const item of entry.records) records.push(item.record);
+          unreadable += entry.unreadable;
+        }
+        view = { records, unreadable };
+      } else if (appended.length > 0 || appendedUnreadable > 0) {
+        for (const record of appended) view.records.push(record);
+        view.unreadable += appendedUnreadable;
+      }
+      return { observedAt, records: view.records, unreadable: view.unreadable, windowed: windowed || omitted };
+    },
+  };
 }
 
 export function tailEvents(dir, { type, agent, since, limit = 20 } = {}) {
