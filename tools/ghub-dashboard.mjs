@@ -27,6 +27,10 @@ import { DatabaseSync } from 'node:sqlite';
 import { pageEvents, storeDir } from './ghub-log.mjs';
 import { createEventLogSessionSource, readSessions, unsupportedCapabilities } from './ghub-sessions.mjs';
 import { createAssignmentApi } from './ghub-assignment-api.mjs';
+import {
+  COMMAND_TYPES, TransportHostError, createTransportHost, matchTransportRead, matchTransportWrite,
+} from './ghub-transport-host.mjs';
+import { readBody as readTransportBody } from './ghub-assignment-api.mjs';
 
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
 const DASHBOARD_DIR = join(ROOT, 'dashboard');
@@ -143,6 +147,17 @@ function queueStaleAfterSeconds(value) {
   return value;
 }
 
+function transportCommandsList(value) {
+  if (value === undefined) return [];
+  const entries = stringList(value, 'transportCommands');
+  for (const entry of entries) {
+    if (!COMMAND_TYPES.includes(entry)) {
+      fail(`transportCommands entries must be one of: ${COMMAND_TYPES.join(', ')}`);
+    }
+  }
+  return [...new Set(entries)];
+}
+
 function queueRefreshSeconds(value) {
   if (value === undefined) return DEFAULT_QUEUE_REFRESH_SECONDS;
   if (!Number.isSafeInteger(value) || value < 1 || value > MAX_QUEUE_REFRESH_SECONDS) {
@@ -159,6 +174,7 @@ export function normalizeConfig(raw) {
       ownerActionable: [], harnesses: [], sessionStaleAfterSeconds: DEFAULT_SESSION_STALE_SECONDS,
       queueStaleAfterSeconds: DEFAULT_QUEUE_STALE_SECONDS,
       queueRefreshSeconds: DEFAULT_QUEUE_REFRESH_SECONDS,
+      transportCommands: [],
     };
   }
   if (typeof raw !== 'object' || Array.isArray(raw)) fail('configuration must be an object');
@@ -173,6 +189,7 @@ export function normalizeConfig(raw) {
     ownerActionable: ownerActionableList(raw.ownerActionable),
     queueStaleAfterSeconds: queueStaleAfterSeconds(raw.queueStaleAfterSeconds),
     queueRefreshSeconds: queueRefreshSeconds(raw.queueRefreshSeconds),
+    transportCommands: transportCommandsList(raw.transportCommands),
   };
 }
 
@@ -226,6 +243,7 @@ function compileConfig(raw) {
     ownerActionable: config.ownerActionable.map((pattern) => new RegExp(pattern)),
     queueStaleAfterSeconds: config.queueStaleAfterSeconds,
     queueRefreshSeconds: config.queueRefreshSeconds,
+    transportCommands: config.transportCommands,
     // Every accepted pull-request URL is built from the repository allowlist.
     pullRequestPatterns: config.repositories.map(
       (repository) => new RegExp(`^https://github\\.com/${repository.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}/pull/[0-9]+$`, 'i'),
@@ -596,6 +614,10 @@ export function createDashboardServer(options = {}) {
     sessionToken = process.env.GHUB_DASHBOARD_TOKEN || undefined,
     sessionSource: injectedSource,
     sessionStaleAfterSeconds: injectedStale,
+    transportAdapter = null,
+    transportStateDir,
+    transportCommands: injectedTransportCommands,
+    transportToken = sessionToken,
     now,
   } = options;
   const config = compileConfig(configPath ? loadConfigFile(configPath) : rawConfig);
@@ -610,6 +632,98 @@ export function createDashboardServer(options = {}) {
     ...(staleAfterSeconds === undefined ? {} : { staleAfterSeconds }),
     ...(now === undefined ? {} : { now }),
   });
+  // The transport host (issue #23) shares the dashboard bearer token. Without
+  // a state directory, a token, or an adapter it refuses every write; command
+  // types stay disabled until the operator enables them in configuration.
+  const transportHost = createTransportHost({
+    stateRoot: transportStateDir,
+    token: transportToken,
+    enabledCommands: injectedTransportCommands ?? config.transportCommands,
+    adapter: transportAdapter,
+    ...(now === undefined ? {} : { now }),
+  });
+
+  function transportJsonError(res, error) {
+    if (error instanceof TransportHostError) {
+      return json(res, error.status, { error: error.message });
+    }
+    return json(res, 502, { error: 'Transport command failed' });
+  }
+
+  // Receipts are evidence about commands, so reading one is as privileged as
+  // issuing one. A read requires the same bearer token as a write, and an
+  // Origin, when the client sends one, must name this host exactly. The
+  // dashboard's own same-origin GETs omit Origin, so an absent header is not
+  // refused here; the token is what authenticates the client.
+  // Returns null when the read may proceed, or { status, error, extra } for the
+  // refusal the caller must send.
+  function refuseTransportRead(req, host, originHeader) {
+    if (!transportHost.configured) {
+      return { status: 503, error: 'Transport commands unavailable' };
+    }
+    if (!tokenMatches(req.headers.authorization, transportToken)) {
+      return { status: 401, error: 'Unauthorized', extra: { 'WWW-Authenticate': 'Bearer' } };
+    }
+    if (originHeader !== undefined
+      && (typeof originHeader !== 'string' || normalizedOrigin(originHeader) !== originOf(host))) {
+      return { status: 403, error: 'Forbidden' };
+    }
+    return null;
+  }
+
+  async function handleTransportRequest(req, res, url, host, originHeader) {
+    // The route is matched by path first, so a method the route does not
+    // serve is answered with 405 instead of falling through without a reply.
+    const writeRoute = req.method === 'POST' ? matchTransportWrite(url) : null;
+    const readRoute = req.method === 'GET' ? matchTransportRead(url) : null;
+    if (!writeRoute && !readRoute) {
+      const allow = matchTransportWrite(url) ? 'GET, POST' : 'GET';
+      return json(res, 405, { error: 'Method not allowed' }, { Allow: allow });
+    }
+    if (readRoute) {
+      const refusal = refuseTransportRead(req, host, originHeader);
+      if (refusal) return json(res, refusal.status, { error: refusal.error }, refusal.extra);
+      try {
+        if (readRoute.kind === 'list') {
+          return json(res, 200, transportHost.listReceipts());
+        }
+        const receipt = transportHost.getReceipt(readRoute.commandId);
+        if (!receipt) return json(res, 404, { error: 'Not found' });
+        return json(res, 200, { source: 'available', receipt });
+      } catch (error) {
+        return transportJsonError(res, error);
+      }
+    }
+    // A write needs the exact origin, authentication and an enabled command
+    // type before any receipt exists; the host checks them in that order.
+    let bodyText;
+    try {
+      bodyText = await readTransportBody(req);
+    } catch {
+      return json(res, 400, { error: 'Invalid request' });
+    }
+    let input;
+    try {
+      input = bodyText.trim() === '' ? {} : JSON.parse(bodyText);
+    } catch {
+      return json(res, 400, { error: 'Invalid request body' });
+    }
+    if (!input || typeof input !== 'object' || Array.isArray(input)) {
+      return json(res, 400, { error: 'Invalid request body' });
+    }
+    try {
+      const receipt = await transportHost.execute({
+        headers: { authorization: req.headers.authorization, origin: originHeader },
+        host,
+        commandId: input.commandId,
+        type: input.type,
+        params: input.params ?? {},
+      });
+      return json(res, 200, { source: 'available', receipt });
+    } catch (error) {
+      return transportJsonError(res, error);
+    }
+  }
 
   return createServer((req, res) => {
     const host = req.headers.host;
@@ -628,13 +742,19 @@ export function createDashboardServer(options = {}) {
       return json(res, 400, { error: 'Invalid request' });
     }
 
-    // Assignment writes are the only non-GET routes. They authenticate their
-    // own identity and exact loopback origin before touching the store.
+    // Assignment writes and transport commands are the only non-GET routes.
+    // Each authenticates its own identity and exact loopback origin before
+    // touching its store.
     if (req.method !== 'GET') {
       if (assignments.matchWrite(url) && assignments.handleWrite(req, res, url, json)) return;
+      if (matchTransportWrite(url)) {
+        return void handleTransportRequest(req, res, url, host, origin);
+      }
       return json(res, 405, { error: 'Method not allowed' }, { Allow: 'GET' });
     } else if (assignments.handleRead(url, json, res)) {
       return;
+    } else if (matchTransportRead(url)) {
+      return void handleTransportRequest(req, res, url, host, origin);
     }
 
     const asset = ASSETS.get(url.pathname);
@@ -797,9 +917,14 @@ if (main) {
     let server;
     let configError = null;
     try {
+      const transportStateDir = process.env.GHUB_TRANSPORT_STATE_DIR || undefined;
+      const transportCommands = (process.env.GHUB_TRANSPORT_COMMANDS || '')
+        .split(',').map((entry) => entry.trim()).filter(Boolean);
       server = createDashboardServer({
         configPath: process.env.GHUB_DASHBOARD_CONFIG || undefined,
         dbPath: process.env.GHUB_WORK_DB || undefined,
+        ...(transportStateDir ? { transportStateDir } : {}),
+        ...(transportCommands.length > 0 ? { transportCommands } : {}),
       });
     } catch (error) {
       // A first run fails here when the configuration file is missing,
