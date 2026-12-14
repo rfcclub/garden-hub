@@ -1,0 +1,12 @@
+{
+  "kind": "plan",
+  "verdict": "PASS",
+  "trust_score": 100,
+  "artifact": "tasks.md",
+  "bound_artifact_sha256": "b74351e1543729a263d507fb90b777df99db1015e012b44965d69a9c10071f45",
+  "criteria_count": 5,
+  "blocking_issues": [],
+  "next_action": "Proceed",
+  "advisory_notes": [],
+  "intent_approval": "approved"
+}

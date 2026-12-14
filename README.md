@@ -495,6 +495,67 @@ cause, active control type, persistence result, and whether an outcome remains u
 adapter boundary does not diagnose the original incident or supervise an
 external worker.
 
+## Activity indication and delayed-response alerts
+
+`tools/ghub-activity-indicator.mjs` is an isolated coordinator for a
+messaging channel's activity indicator. It talks to injected
+`sendIndicator(chatId, request)` and `sendAlert(chatId, text)` sinks and to
+no live endpoint: wiring it into a real chat is a separate activation
+decision and is not done by this change.
+
+```js
+import { createActivityTracker } from './tools/ghub-activity-indicator.mjs';
+
+const tracker = createActivityTracker({ sendIndicator, sendAlert, supervisionAvailable, stateRoot });
+tracker.track(requestId, chatId);        // on acceptance of that specific request
+tracker.confirm(requestId, 'completed'); // only on evidence bound to requestId
+tracker.loseTracking(requestId);         // ownership/supervision binding lost
+tracker.dispose();                        // shutdown: clears every timer
+```
+
+Behaviour and limits, stated plainly:
+
+- After acceptance the chat's indicator is shown and refreshed about every
+  four seconds while that request is validly tracked. Indicators are scoped
+  to a chat and coordinated per request: one request completing does not
+  stop another in-flight request's indicator, and a late terminal event
+  for one request cannot complete another.
+- **The indicator is not proof.** Neither a refresh nor an acceptance
+  acknowledgement proves the request ran or that a reply was delivered.
+  Tracking stops only on bound terminal evidence for the exact
+  `requestId` (`completed`, `failed`, `cancelled`) supplied by the hosting
+  adapter; a disappearing record, an unrelated event, or terminal-looking
+  text never completes a request. If the adapter cannot supply bound
+  evidence, the honest outcome is `unconfirmed`, not `completed`.
+- Losing ownership stops refreshing for that request and marks it
+  `unconfirmed`. Nothing is ever resubmitted or replayed, automatically
+  or on restart; after a restart, previously tracked unresolved requests
+  are `unconfirmed` and no timer resumes.
+- If a request is still unresolved ten minutes after acceptance and
+  supervision is available, exactly one concise alert is attempted. It
+  states that the status is unconfirmed, contains no original message
+  content (the tracker never receives message bodies), and recommends no
+  recovery command. There is no early or duplicate alert.
+- Alert outcomes are recorded as `sent`, `failed`, or `may-be-missing`. A
+  failed or ambiguous alert is never retried automatically, and a crash
+  after the alert was submitted but before its result was recorded
+  recovers as `may-be-missing`. **No exactly-once delivery is claimed**
+  across crashes or an ambiguous messaging API response. If supervision
+  is unavailable at ten minutes, no alert is attempted and none is
+  claimed sent.
+- Indicator and alert failures are contained: they stop that request's
+  refreshing honestly and are diagnosed, but they never throw into the
+  normal reply path.
+- With `stateRoot` set, records persist in one private file
+  (`activity-indicator.json`, ids and statuses only — no message content)
+  written through an exclusive temp file and a rename, following the
+  channel-controls pattern. Without it, tracking is memory-only and a
+  restart simply loses it.
+- Remaining correlation limit: the tracker cannot cancel remote work or
+  verify execution. `confirm` is the adapter's bound-evidence assertion;
+  when no reliable binding exists, the tracker reports `unconfirmed`
+  rather than a fabricated running/completed state.
+
 ## Tests
 
 ```sh
