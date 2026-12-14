@@ -59,7 +59,10 @@ File: `tools/ghub-channel-controls.mjs`.
 
 - [x] `node --check tools/ghub-channel-controls.mjs`
 - [x] `node --test tools/ghub-channel-controls.test.mjs` — 38 tests, all pass.
-- [ ] `npm test` — blocked in this environment: `tools/ghub-dashboard-client.test.mjs`
-  imports `jsdom`, which is not installed and cannot be fetched offline. The
-  channel-controls file it does include passes. Pre-existing environment
-  limitation, unrelated to this change.
+- [x] `npm test` — 369 tests, 302 pass, 65 fail, identical to the unchanged
+  baseline stashed and re-run for comparison (357 tests, 290 pass, 65 fail; the
+  12 extra tests are the new ADM cases, the 65 failures are unchanged). The
+  failures are environment limits, not regressions: `tools/ghub-dashboard-client.test.mjs`
+  imports `jsdom`, which is absent and cannot be installed offline, and the
+  loopback GitHub/dashboard fixtures fail with `EPERM` on `listen 127.0.0.1`.
+  `tools/ghub-channel-controls.test.mjs` passes in full (38/38).
