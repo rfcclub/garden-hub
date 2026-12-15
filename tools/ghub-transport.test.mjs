@@ -495,6 +495,18 @@ test('TRANSPORT-20: receipt reads require the token and refuse a foreign origin'
     });
     assert.equal(authorized.status, 200);
     assert.deepEqual(authorized.body.receipts, []);
+
+    // A same-origin browser GET omits Origin, so an absent header is not a
+    // refusal: the token authenticates the read and the route still answers.
+    const noOrigin = await http(running.socketPath, '/api/transport/commands', {
+      headers: { authorization: `Bearer ${TOKEN}` },
+    });
+    assert.equal(noOrigin.status, 200, 'a same-origin GET without Origin must be served');
+    assert.deepEqual(noOrigin.body.receipts, []);
+    const noOriginReceipt = await http(running.socketPath, '/api/transport/commands/rcpt-abc', {
+      headers: { authorization: `Bearer ${TOKEN}` },
+    });
+    assert.equal(noOriginReceipt.status, 404, 'the route is reached, so an unknown receipt is 404');
   } finally {
     await running.close();
   }

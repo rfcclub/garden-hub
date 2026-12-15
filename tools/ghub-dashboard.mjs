@@ -687,6 +687,9 @@ export function createDashboardServer(options = {}) {
         if (readRoute.kind === 'list') {
           return json(res, 200, transportHost.listReceipts());
         }
+        if (readRoute.kind === 'questions') {
+          return json(res, 200, transportHost.listQuestions());
+        }
         const receipt = transportHost.getReceipt(readRoute.commandId);
         if (!receipt) return json(res, 404, { error: 'Not found' });
         return json(res, 200, { source: 'available', receipt });

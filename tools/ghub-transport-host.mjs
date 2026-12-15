@@ -30,7 +30,7 @@ const RECEIPT_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 
 // Command types the host knows about. Each starts disabled; enabling one is
 // an operator decision recorded in configuration, never a request default.
-export const COMMAND_TYPES = ['session-prompt', 'session-cancel'];
+export const COMMAND_TYPES = ['session-prompt', 'session-cancel', 'session-answer'];
 
 export class TransportHostError extends Error {
   constructor(status, message) {
@@ -201,6 +201,20 @@ export function createTransportHost({
       adapter.send('session/cancel', params);
       return { cancelled: true };
     }
+    if (type === 'session-answer') {
+      if (typeof adapter.answerQuestion !== 'function') fail(503, 'Transport adapter unavailable');
+      const questionId = typeof params.questionId === 'string' ? params.questionId.trim() : '';
+      const optionId = typeof params.optionId === 'string' ? params.optionId.trim() : '';
+      if (questionId === '' || optionId === '') fail(400, 'Invalid question answer');
+      try {
+        return adapter.answerQuestion(questionId, optionId);
+      } catch (error) {
+        if (error instanceof TransportError && error.code === 'unknown-question') fail(404, 'Question not found');
+        if (error instanceof TransportError && error.code === 'invalid-option') fail(400, 'Invalid question option');
+        if (error instanceof TransportError) fail(409, 'Question is no longer pending');
+        throw error;
+      }
+    }
     fail(400, 'Invalid command type');
   }
 
@@ -300,12 +314,38 @@ export function createTransportHost({
     return { source: 'available', receipts };
   }
 
+  // Pending questions are transient adapter state, not receipt state. The
+  // read surface is explicitly unavailable when no adapter is configured; an
+  // empty list from a live adapter means the adapter knows of no question.
+  function listQuestions() {
+    if (!adapter || typeof adapter.pendingQuestions !== 'function') {
+      return { source: 'unavailable', questions: [] };
+    }
+    const questions = adapter.pendingQuestions().map((question) => {
+      const projected = {
+        id: question.id,
+        kind: 'permission',
+        observed_at: question.observedAt,
+        options: question.options.map((option) => ({
+          option_id: option.optionId,
+          ...(typeof option.name === 'string' ? { name: option.name } : {}),
+          kind: option.kind,
+        })),
+      };
+      if (typeof question.sessionId === 'string') projected.session_id = question.sessionId;
+      if (typeof question.toolCallId === 'string') projected.tool_call_id = question.toolCallId;
+      return projected;
+    });
+    return { source: 'available', questions };
+  }
+
   return {
     configured,
     enabledCommands: [...enabled].sort(),
     execute,
     getReceipt,
     listReceipts,
+    listQuestions,
     // Receipt ids share the command-id charset so a caller can validate one.
     isReceiptId: (value) => typeof value === 'string' && RECEIPT_ID_PATTERN.test(value),
   };
@@ -314,6 +354,7 @@ export function createTransportHost({
 // The host's HTTP surface: one write route and one read route, mounted by the
 // dashboard server behind its loopback Host check.
 export const TRANSPORT_COMMANDS_PATH = '/api/transport/commands';
+export const TRANSPORT_QUESTIONS_PATH = '/api/transport/questions';
 
 export function matchTransportWrite(url) {
   if (url.pathname === TRANSPORT_COMMANDS_PATH) return { kind: 'execute' };
@@ -322,6 +363,7 @@ export function matchTransportWrite(url) {
 
 export function matchTransportRead(url) {
   if (url.pathname === TRANSPORT_COMMANDS_PATH) return { kind: 'list' };
+  if (url.pathname === TRANSPORT_QUESTIONS_PATH) return { kind: 'questions' };
   const match = /^\/api\/transport\/commands\/([A-Za-z0-9][A-Za-z0-9._-]{0,127})$/.exec(url.pathname);
   if (match) return { kind: 'get', commandId: match[1] };
   return null;

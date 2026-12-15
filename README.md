@@ -468,20 +468,27 @@ link count, mode, and SHA-256 digest via `O_NOFOLLOW`), re-verifies both
 immediately before `launchctl bootout`, and re-verifies the on-disk plist
 identity again immediately before unlinking; if the job or plist changed, it
 fails closed without calling `bootout` or removing the plist and directs the
-operator to verify state manually. It also removes a leftover plist when
-`launchctl` exits 113 and its message says that this exact job cannot be found
-in this user's gui domain. The wording is read for what it asserts rather than
-compared to one recorded string, so a change of prefix or spacing does not
-require a patch; a message naming another job or another user, any other exit
-status, or no `launchctl` at all leaves any existing plist in place and reports
-an error. An operator who has independently verified that the job is absent may
-remove a leftover plist manually. Because `launchctl bootout` targets the
-service label (even `launchctl bootout gui/<uid> <service-path>` parses `Label`
-from the plist and unloads any loaded job with that label) and is not atomic
-with `launchctl print`, a concurrent external replacement in the residual gap
+operator to verify state manually. When `bootout` itself fails, `uninstall`
+asks for the job state a second time instead of reporting the failure: the job
+may have stopped on its own between the re-check and the unload, and `bootout`
+then fails with "no such process" for a state the operator already asked for.
+Only a confirmed absence is accepted on that second read; a job that is still
+loaded keeps the plist. It also removes a leftover plist when `launchctl` exits
+113 and its message says that this exact job cannot be found in this user's gui
+domain. The wording is read for what it asserts rather than compared to one
+recorded string, so a change of prefix or spacing does not require a patch; a
+message naming another job or another user, any other exit status, or no
+`launchctl` at all leaves any existing plist in place and reports an error. An
+operator who has independently verified that the job is absent may remove a
+leftover plist manually. Because `launchctl bootout` targets the service label
+(even `launchctl bootout gui/<uid> <service-path>` parses `Label` from the
+plist and unloads any loaded job with that label) and is not atomic with
+`launchctl print`, a concurrent external replacement in the residual gap
 between the final re-check and `bootout` or unlink is narrowed by the lock and
-fingerprint re-verification, but not closed. `status` takes no lock and reports
-`job: unknown` if launchctl cannot establish whether the job is loaded.
+fingerprint re-verification, but not closed. The state can also change between
+the second read after a failed `bootout` and the removal. `status` takes no
+lock and reports `job: unknown` if launchctl cannot establish whether the job
+is loaded.
 
 ## Channel conversation controls
 

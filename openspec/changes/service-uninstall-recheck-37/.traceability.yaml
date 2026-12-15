@@ -1,0 +1,17 @@
+scenarios:
+  - scenario: a-failed-bootout-is-resolved-by-re-reading-the-job-state
+    test: tools/ghub-service.test.mjs
+    assertion: SVC-UNINSTALL-9 a job that vanished before bootout is confirmed absent and the plist is removed
+    status: passing
+  - scenario: a-failed-bootout-is-resolved-by-re-reading-the-job-state
+    test: tools/ghub-service.test.mjs
+    assertion: SVC-UNINSTALL-10 a bootout that fails while the job remains keeps the plist and fails
+    status: passing
+  - scenario: an-unreadable-state-is-not-absence
+    test: tools/ghub-service.test.mjs
+    assertion: SVC-UNINSTALL-11 an unreadable second read is not treated as absence
+    status: passing
+  - scenario: a-failed-bootout-is-resolved-by-re-reading-the-job-state
+    test: tools/ghub-service.test.mjs
+    assertion: SVC-UNINSTALL-1 a failed bootout with a still-loaded job keeps the plist
+    status: passing

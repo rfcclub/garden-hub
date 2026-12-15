@@ -2,7 +2,9 @@
 
 Addresses items 1, 2 and 3 of issue #37. Base: main at `2eb8ec22`.
 
-Items 4 and 5 of #37 are deliberately out of scope: item 4's window is narrowed by the lock but not closed (the launchd job can still change under it), and item 5 needs a real login session that this host does not have. Both stay open in the issue.
+Items 4 and 5 of #37 are deliberately out of scope here: item 4's window is narrowed by the lock but not closed (the launchd job can still change under it), and item 5 needs a real login session that this host does not have.
+
+Item 4 was taken up afterwards in `openspec/changes/service-uninstall-recheck-37`, which re-reads the job state after a failed `bootout` so a job that stopped on its own is not reported as a failure. Item 5 stays open: `launchctl bootstrap` fails closed in this work environment, so no real round trip has been recorded.
 
 ## Tasks
 
