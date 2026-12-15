@@ -565,6 +565,43 @@ test('the events panel names the records the page withheld instead of certifying
   } finally { complete.dom.window.close(); }
 });
 
+test('the events panel keeps the loss of the pages it is still showing', async () => {
+  // The panel appends the pages it loads, so the rows on screen are one range
+  // made of several pages while each response's `dropped` covers only the page
+  // it answered (#72). A later page that dropped nothing must not erase the
+  // records an earlier page withheld: the panel would certify the range it is
+  // showing as complete.
+  const first = {
+    source: 'available',
+    events: [{ ts: TIME, type: 'started', agent: 'Agent', project: 'Project' }],
+    next: 'page-2',
+    dropped: 2,
+    incomplete_reasons: ['oversized-record', 'invalid-record'],
+  };
+  const second = {
+    source: 'available',
+    events: [{ ts: TIME, type: 'finished', agent: 'Agent', project: 'Project' }],
+    next: null,
+    dropped: 0,
+    incomplete_reasons: [],
+  };
+  const { dom, doc, errors } = openDom((url, options) => {
+    const parsed = new URL(String(url), 'http://127.0.0.1');
+    if (parsed.pathname !== '/api/events') return defaultFetch(url, options);
+    return reply(parsed.searchParams.has('cursor') ? second : first);
+  });
+  try {
+    await waitFor(() => doc.querySelectorAll('#events-body tr').length === 1, 'first page');
+    assert.match(text(doc, '#events-status'), /\b2\b/, 'the first page names its loss');
+    click(doc, '#events-more');
+    await waitFor(() => doc.querySelectorAll('#events-body tr').length === 2, 'second page');
+    const status = text(doc, '#events-status');
+    assert.match(status, /\b2\b/, 'the loss of a page still on screen is not forgotten');
+    assert.match(status, /oversized-record/, 'and neither is its reason');
+    assert.equal(errors.length, 0);
+  } finally { dom.window.close(); }
+});
+
 test('Crew and Status show observed events without claiming current presence', async () => {
   const { dom, doc } = openDom();
   try {
