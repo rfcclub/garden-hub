@@ -1,0 +1,53 @@
+scenarios:
+  - scenario: different-text-under-the-same-client-id
+    test: tools/ghub-scheduled-reconcile.test.mjs
+    assertion: REC-002 different text under the same client id is a collision, not a confirmation
+    status: passing
+  - scenario: a-matching-and-a-conflicting-entry-under-one-id
+    test: tools/ghub-scheduled-reconcile.test.mjs
+    assertion: REC-003 a matching entry beside a conflicting one is reported as a collision
+    status: passing
+  - scenario: several-identical-entries-under-one-id
+    test: tools/ghub-scheduled-reconcile.test.mjs
+    assertion: REC-011 several identical entries are a symptom, reported as content-match-only
+    status: passing
+  - scenario: an-authenticated-observation-confirms-the-slot
+    test: tools/ghub-scheduled-reconcile.test.mjs
+    assertion: REC-005 an authenticated server observation of the same id and text resolves the slot as observed
+    status: passing
+  - scenario: an-unauthenticated-or-malformed-observation-does-not-confirm
+    test: tools/ghub-scheduled-reconcile.test.mjs
+    assertion: REC-007 unauthenticated or malformed observations are not positive controls
+    status: passing
+  - scenario: an-observation-with-different-text-is-a-mismatch
+    test: tools/ghub-scheduled-reconcile.test.mjs
+    assertion: REC-006 an observation with different text under the id is a mismatch
+    status: passing
+  - scenario: history-unavailable-or-malformed
+    test: tools/ghub-scheduled-reconcile.test.mjs
+    assertion: REC-008 unavailable and malformed history leaves the slot unresolved
+    status: passing
+  - scenario: incomplete-history-cannot-report-absence
+    test: tools/ghub-scheduled-reconcile.test.mjs
+    assertion: REC-010 an incomplete history cannot report absence
+    status: passing
+  - scenario: absence-from-a-complete-history-is-not-a-resend
+    test: tools/ghub-scheduled-reconcile.test.mjs
+    assertion: REC-009 absence from a complete history is not-observed with resend false
+    status: passing
+  - scenario: the-pending-record-is-unchanged-by-reconciliation
+    test: tools/ghub-scheduled-reconcile.test.mjs
+    assertion: REC-001 the pending slot is not mutated and every decision preserves it
+    status: passing
+  - scenario: a-slot-reloaded-after-a-restart-reconciles-identically
+    test: tools/ghub-scheduled-reconcile.test.mjs
+    assertion: REC-012 a slot round-tripped through JSON reconciles identically
+    status: passing
+  - scenario: a-pending-record-that-cannot-identify-its-input
+    test: tools/ghub-scheduled-reconcile.test.mjs
+    assertion: REC-013 a pending record without conversation id, client id or text throws TypeError
+    status: passing
+  - scenario: a-confirmation-reports-content-seen-and-origin-separately
+    test: tools/ghub-scheduled-reconcile.test.mjs
+    assertion: REC-014 the decision reports contentSeen, origin and evidence separately
+    status: passing
