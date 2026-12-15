@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, readFileSync, readdirSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, readdirSync, renameSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -69,6 +69,7 @@ function controls({
   deadlineMs = 60_000,
   pause = () => false,
   end = fakeEndpoint(),
+  channel = {},
 } = {}) {
   const controller = createChannelControls({
     stateRoot: root,
@@ -79,6 +80,7 @@ function controls({
     now: time.now,
     deadlineMs,
     modelPause: pause,
+    ...channel,
   });
   return { controller, run, time, root, end };
 }
@@ -565,4 +567,395 @@ test('CTRL-022: /summary settles as uncertain at the wrap-up boundary when wrap-
     status: 'uncertain',
     reason: 'deadline-exceeded',
   });
+});
+
+test('an active control becomes uncertain on readiness loss and is not replayed after recovery', async () => {
+  const diagnostics = [];
+  let settle;
+  const runtime = scriptedRuntime({ compact: () => new Promise((resolve) => { settle = resolve; }) });
+  const { controller, root } = controls({ run: runtime, channel: { onDiagnostic: (event) => diagnostics.push(event) } });
+  const active = ask(controller, '/compact');
+  assert.equal(runtime.calls.length, 1);
+
+  controller.observeChannelReadiness('failed', { cause: 'worker-exited', detail: 'sensitive fixture text' });
+  controller.observeChannelReadiness('failed', { cause: 'worker-exited' });
+  const interrupted = await active;
+  assert.equal(interrupted.status, 'uncertain');
+  assert.deepEqual(interrupted.pending, { command: 'compact', status: 'uncertain', reason: 'channel-readiness-lost' });
+  assert.deepEqual(JSON.parse(readFileSync(join(root, 'channel-controls.json'), 'utf8')).pending, interrupted.pending);
+  const reopened = controls({ root, run: runtime, channel: { initialReadiness: 'failed' } }).controller;
+  assert.deepEqual(reopened.pending(), interrupted.pending);
+  assert.equal((await ask(controller, '/new')).status, 'unavailable');
+  assert.equal((await ask(controller, '/wrapup')).status, 'unavailable');
+  assert.equal(runtime.calls.length, 1);
+
+  // Recovery is a positive observation from the adapter, not merely an ACK.
+  controller.observeChannelReadiness('ready');
+  settle({ status: 'completed' });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(controller.pending(), interrupted.pending);
+  assert.equal(runtime.calls.length, 1, 'no replay after readiness returns');
+  assert.deepEqual(diagnostics.map(({ event, cause, inputStatus, activeControl }) => ({
+    event, cause, inputStatus, activeControl,
+  })), [
+    { event: 'channel-readiness-lost', cause: 'worker-exited', inputStatus: 'uncertain', activeControl: 'compact' },
+    { event: 'channel-readiness-restored', cause: 'ready-observed', inputStatus: 'uncertain', activeControl: null },
+  ]);
+  assert.doesNotMatch(JSON.stringify(diagnostics), /sensitive fixture text|operator-1|private-chat-1|conv-1/);
+  assert.equal((await ask(controller, '/wrapup')).status, 'completed');
+  assert.deepEqual(runtime.calls.map(([command]) => command), ['compact', 'wrapup']);
+});
+
+test('late results cannot change the selected model or start a summary follow-up after readiness loss', async () => {
+  let finishModel;
+  let finishWrapUp;
+  const run = scriptedRuntime({
+    applyModel: () => new Promise((resolve) => { finishModel = resolve; }),
+    wrapUp: () => new Promise((resolve) => { finishWrapUp = resolve; }),
+  });
+  const { controller } = controls({ run, channel: { onDiagnostic: () => {} } });
+
+  const select = ask(controller, '/model garden-pro');
+  controller.observeChannelReadiness('failed');
+  assert.equal((await select).status, 'uncertain');
+  controller.observeChannelReadiness('ready');
+
+  const summary = ask(controller, '/summary');
+  await Promise.resolve(); // the first summary step has entered the runtime
+  finishModel({ status: 'completed' });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(controller.state().model, 'garden-mini');
+  controller.observeChannelReadiness('failed');
+  assert.equal((await summary).status, 'uncertain');
+
+  controller.observeChannelReadiness('ready');
+  finishWrapUp({ status: 'completed' });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(run.calls.map(([command]) => command), ['applyModel', 'wrapup']);
+  assert.equal(controller.pending().command, 'summary');
+});
+
+test('initially unavailable adapters wait for a positive readiness observation and do not replay', async () => {
+  const { controller, run } = controls({ channel: { initialReadiness: 'failed', onDiagnostic: () => {} } });
+  assert.equal((await ask(controller, '/wrapup')).status, 'unavailable');
+  assert.deepEqual(run.calls, []);
+  assert.equal(controller.pending(), null);
+  assert.deepEqual(await ask(controller, 'normal adapter-owned text'), { kind: 'message', text: 'normal adapter-owned text' });
+  assert.throws(() => controller.observeChannelReadiness('starting'), /ready or failed/);
+  controller.observeChannelReadiness('ready');
+  assert.deepEqual(run.calls, []);
+  assert.equal((await ask(controller, '/wrapup')).status, 'completed');
+});
+
+test('readiness loss still settles uncertain and reports a bounded diagnostic if persistence fails', async () => {
+  const diagnostics = [];
+  const run = scriptedRuntime({ compact: () => new Promise(() => {}) });
+  const { controller, root } = controls({ run, channel: { onDiagnostic: (event) => diagnostics.push(event) } });
+  const active = ask(controller, '/compact');
+  const displaced = `${root}.displaced`;
+  renameSync(root, displaced);
+  try {
+    controller.observeChannelReadiness('failed', { cause: 'untrusted fixture cause' });
+    const result = await active;
+    assert.equal(result.status, 'uncertain');
+    assert.equal(result.detail.persistence, 'write-failed');
+    assert.equal(diagnostics[0].persistence, 'write-failed');
+    assert.equal(diagnostics[0].cause, 'unknown');
+    assert.doesNotMatch(JSON.stringify(diagnostics), /untrusted fixture cause|displaced|ENOENT/);
+  } finally {
+    renameSync(displaced, root);
+  }
+  // The last persisted record is still the original in-flight marker, not a success.
+  assert.equal(JSON.parse(readFileSync(join(root, 'channel-controls.json'), 'utf8')).inflight, 'compact');
+  const reopened = controls({ root, run, channel: { initialReadiness: 'failed' } }).controller;
+  assert.equal(reopened.pending().status, 'uncertain');
+  assert.equal(reopened.pending().reason, 'interrupted-restart');
+});
+
+// A runtime whose compact/wrapUp calls stay outstanding until the test
+// releases them, so two admissions can be attempted on the same tick.
+function deferredRuntime() {
+  const releases = [];
+  const run = scriptedRuntime({
+    compact: ({ conversationId }) => new Promise((resolve) => {
+      releases.push(() => resolve({ status: 'completed', conversationId }));
+    }),
+    wrapUp: ({ conversationId }) => new Promise((resolve) => {
+      releases.push(() => resolve({ status: 'completed', conversationId }));
+    }),
+  });
+  return { run, release: () => releases.shift()() };
+}
+
+test('ADM-001: scheduled work is admitted only into an idle conversation and holds the slot', async () => {
+  const { run, release } = deferredRuntime();
+  const { controller } = controls({ run });
+  const conversationId = controller.state().activeConversationId;
+
+  const admitted = controller.admitScheduled(conversationId, {
+    command: 'digest',
+    perform: () => run.compact({ conversationId }),
+  });
+  assert.equal(admitted.admitted, true);
+  assert.equal(admitted.command, 'digest');
+  assert.equal(admitted.conversationId, conversationId);
+
+  // The slot is occupied synchronously, before any runtime work is observed.
+  assert.equal((await ask(controller, '/model garden-pro')).status, 'busy');
+
+  release();
+  const outcome = await admitted.completion;
+  assert.equal(outcome.status, 'completed');
+  assert.equal(controller.pending(), null);
+  assert.equal((await ask(controller, '/model garden-pro')).status, 'selected');
+});
+
+test('ADM-002: foreground input admitted first makes a simultaneous scheduled admission busy', async () => {
+  const { run, release } = deferredRuntime();
+  const { controller } = controls({ run });
+  const conversationId = controller.state().activeConversationId;
+
+  const foreground = ask(controller, '/compact');
+  const scheduled = controller.admitScheduled(conversationId, {
+    command: 'digest',
+    perform: () => run.compact({ conversationId }),
+  });
+
+  assert.equal(scheduled.admitted, false);
+  assert.equal(scheduled.reason, 'busy');
+  assert.deepEqual(scheduled.busy, { command: 'compact', kind: 'control' });
+  assert.equal(controller.pending(), null, 'a refused admission leaves no pending record');
+
+  release();
+  assert.equal((await foreground).status, 'completed', 'foreground work is neither altered nor interrupted');
+  assert.equal(run.calls.length, 1, 'the refused scheduled work never reached the runtime');
+
+  const retry = controller.admitScheduled(conversationId, {
+    command: 'digest',
+    perform: () => run.compact({ conversationId }),
+  });
+  assert.equal(retry.admitted, true);
+  release();
+  assert.equal((await retry.completion).status, 'completed');
+});
+
+test('ADM-003: a scheduled admission made first makes simultaneous foreground input busy', async () => {
+  const { run, release } = deferredRuntime();
+  const { controller } = controls({ run });
+  const conversationId = controller.state().activeConversationId;
+
+  const admitted = controller.admitScheduled(conversationId, {
+    command: 'digest',
+    perform: () => run.compact({ conversationId }),
+  });
+  assert.equal(admitted.admitted, true);
+
+  const foreground = await ask(controller, '/compact');
+  assert.equal(foreground.status, 'busy');
+  assert.equal(foreground.detail.inflight, 'digest');
+
+  release();
+  assert.equal((await admitted.completion).status, 'completed');
+  assert.equal(run.calls.length, 1);
+});
+
+test('ADM-004: an already-active turn blocks scheduled admission', async () => {
+  const { run, release } = deferredRuntime();
+  const { controller } = controls({ run });
+  const conversationId = controller.state().activeConversationId;
+
+  const active = ask(controller, '/wrapup');
+  const scheduled = controller.admitScheduled(conversationId, {
+    command: 'digest',
+    perform: () => run.compact({ conversationId }),
+  });
+  assert.equal(scheduled.admitted, false);
+  assert.equal(scheduled.reason, 'busy');
+  assert.deepEqual(scheduled.busy, { command: 'wrapup', kind: 'control' });
+
+  release();
+  assert.equal((await active).status, 'completed');
+  assert.equal(run.calls.length, 1);
+});
+
+test('ADM-005: pending work blocks scheduled admission without reaching the runtime', async () => {
+  const { controller, run } = controls({
+    run: scriptedRuntime({ compact: () => ({ status: 'uncertain', error: 'store busy' }) }),
+  });
+  const conversationId = controller.state().activeConversationId;
+
+  const compact = await ask(controller, '/compact');
+  assert.equal(compact.status, 'uncertain');
+  assert.equal(controller.pending().status, 'uncertain');
+
+  let performed = 0;
+  const scheduled = controller.admitScheduled(conversationId, {
+    command: 'digest',
+    perform: () => {
+      performed += 1;
+      return { status: 'completed' };
+    },
+  });
+  assert.equal(scheduled.admitted, false);
+  assert.equal(scheduled.reason, 'busy');
+  assert.deepEqual(scheduled.busy, { command: 'compact', kind: 'pending' });
+  assert.equal(performed, 0);
+  assert.equal(run.calls.length, 1, 'the uncertain control is not replayed either');
+  assert.equal(controller.pending().status, 'uncertain', 'pending work stays visible and unchanged');
+});
+
+test('ADM-006: competing scheduled requests admit only the first', async () => {
+  const { run, release } = deferredRuntime();
+  const { controller } = controls({ run });
+  const conversationId = controller.state().activeConversationId;
+
+  const first = controller.admitScheduled(conversationId, {
+    command: 'digest',
+    perform: () => run.compact({ conversationId }),
+  });
+  const second = controller.admitScheduled(conversationId, {
+    command: 'digest',
+    perform: () => run.compact({ conversationId }),
+  });
+
+  assert.equal(first.admitted, true);
+  assert.equal(second.admitted, false);
+  assert.equal(second.reason, 'busy');
+  assert.deepEqual(second.busy, { command: 'digest', kind: 'scheduled' });
+
+  release();
+  assert.equal((await first.completion).status, 'completed');
+  const retry = controller.admitScheduled(conversationId, {
+    command: 'digest',
+    perform: () => run.compact({ conversationId }),
+  });
+  assert.equal(retry.admitted, true);
+  release();
+  await retry.completion;
+  assert.equal(run.calls.length, 2, 'only the admitted requests ran');
+});
+
+test('ADM-007: a stale conversation id is refused and changes nothing', async () => {
+  const { controller } = controls();
+  const first = await ask(controller, '/new');
+  const next = await ask(controller, '/new');
+
+  const admitted = controller.admitScheduled(first.detail.conversationId, {
+    command: 'digest',
+    perform: () => assert.fail('the runtime is never reached for a stale conversation'),
+  });
+  assert.equal(admitted.admitted, false);
+  assert.equal(admitted.reason, 'conversation-mismatch');
+  assert.equal(controller.state().activeConversationId, next.detail.conversationId);
+  assert.equal(controller.pending(), null);
+});
+
+test('ADM-008: an admitted scheduled turn persists and surfaces as uncertain after restart', async () => {
+  const root = stateRoot();
+  const { run } = deferredRuntime();
+  const { controller } = controls({ root, run });
+  const conversationId = controller.state().activeConversationId;
+
+  const admitted = controller.admitScheduled(conversationId, {
+    command: 'digest',
+    perform: () => run.compact({ conversationId }),
+  });
+  assert.equal(admitted.admitted, true);
+
+  const freshRun = scriptedRuntime();
+  const restarted = controls({ root, run: freshRun }).controller;
+  assert.deepEqual(freshRun.calls, [], 'restart never resumes the scheduled work');
+  assert.deepEqual(restarted.pending(), {
+    command: 'digest',
+    status: 'uncertain',
+    reason: 'interrupted-restart',
+  });
+
+  const blocked = restarted.admitScheduled(conversationId, { command: 'digest' });
+  assert.equal(blocked.admitted, false);
+  assert.equal(blocked.reason, 'busy');
+  assert.deepEqual(blocked.busy, { command: 'digest', kind: 'pending' });
+  assert.equal((await ask(restarted, '/model')).status, 'listed', 'read-only controls remain interactive');
+});
+
+test('ADM-009: an uncertain scheduled outcome stays visible and is never replayed', async () => {
+  const root = stateRoot();
+  let performed = 0;
+  const { controller, run } = controls({ root });
+  const conversationId = controller.state().activeConversationId;
+
+  const admitted = controller.admitScheduled(conversationId, {
+    command: 'digest',
+    perform: () => {
+      performed += 1;
+      return { status: 'uncertain', error: 'ack not observed' };
+    },
+  });
+  const outcome = await admitted.completion;
+  assert.equal(outcome.status, 'uncertain', 'an acknowledgement is not proof of completion');
+  assert.deepEqual(controller.pending(), {
+    command: 'digest',
+    status: 'uncertain',
+    reason: 'digest-uncertain',
+  });
+
+  const again = controller.admitScheduled(conversationId, {
+    command: 'digest',
+    perform: () => {
+      performed += 1;
+      return { status: 'completed' };
+    },
+  });
+  assert.equal(again.admitted, false);
+  assert.equal(again.reason, 'busy');
+  assert.equal(performed, 1, 'nothing replays the ambiguous work');
+  assert.equal(run.calls.length, 0);
+
+  const restarted = controls({ root }).controller;
+  assert.equal(restarted.pending().reason, 'digest-uncertain');
+});
+
+test('ADM-010: a failed outcome frees the slot without claiming completion', async () => {
+  const { controller, run } = controls({ run: scriptedRuntime() });
+  const conversationId = controller.state().activeConversationId;
+
+  const failing = controller.admitScheduled(conversationId, {
+    command: 'digest',
+    perform: () => ({ status: 'failed', error: 'store read-only' }),
+  });
+  const outcome = await failing.completion;
+  assert.equal(outcome.status, 'failed');
+  assert.match(outcome.detail.error, /read-only/);
+  assert.equal(controller.pending(), null);
+
+  const missing = controller.admitScheduled(conversationId, { command: 'digest' });
+  assert.equal(missing.admitted, true, 'the slot is free again after a terminal outcome');
+  const missingOutcome = await missing.completion;
+  assert.equal(missingOutcome.status, 'failed');
+  assert.equal(missingOutcome.detail.error, 'scheduled-unavailable');
+  assert.equal(controller.pending(), null, 'a missing workflow never leaves the slot stuck');
+  assert.equal(run.calls.length, 0);
+});
+
+test('ADM-011: a channel that is not ready refuses scheduled admission', async () => {
+  const { controller, run } = controls({
+    run: scriptedRuntime(),
+    channel: { initialReadiness: 'failed', onDiagnostic: () => {} },
+  });
+
+  const admitted = controller.admitScheduled(controller.state().activeConversationId, {
+    command: 'digest',
+    perform: () => run.compact({ conversationId: 'conv-1' }),
+  });
+  assert.equal(admitted.admitted, false);
+  assert.equal(admitted.reason, 'not-ready');
+  assert.deepEqual(run.calls, []);
+  assert.equal(controller.pending(), null);
+});
+
+test('ADM-012: unusable admission arguments are rejected before any state changes', () => {
+  const { controller } = controls();
+  assert.throws(() => controller.admitScheduled('', { command: 'digest' }), /conversationId/);
+  assert.throws(() => controller.admitScheduled(controller.state().activeConversationId, {}), /command/);
+  assert.equal(controller.pending(), null);
 });

@@ -19,11 +19,18 @@ import { createGithubReader, GithubInputError } from './ghub-dashboard-github.mj
 // https://github.com/<owner>/<name>/pull/<number> for a configured repository.
 
 import { createServer } from 'node:http';
+import { timingSafeEqual } from 'node:crypto';
 import { readFileSync, realpathSync, statSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import { pageEvents, storeDir } from './ghub-log.mjs';
+import { createEventLogSessionSource, readSessions, unsupportedCapabilities } from './ghub-sessions.mjs';
+import { createAssignmentApi } from './ghub-assignment-api.mjs';
+import {
+  COMMAND_TYPES, TransportHostError, createTransportHost, matchTransportRead, matchTransportWrite,
+} from './ghub-transport-host.mjs';
+import { readBody as readTransportBody } from './ghub-assignment-api.mjs';
 
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
 const DASHBOARD_DIR = join(ROOT, 'dashboard');
@@ -59,14 +66,26 @@ const PAGE_LIMIT_PATTERN = /^(?:[1-9]|[1-9][0-9]|100)$/;
 const CURSOR_PATTERN = /^[A-Za-z0-9_-]+$/;
 const REPOSITORY_PATTERN = /^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/;
 const DEFAULT_QUEUE_STALE_SECONDS = 3600;
+const DEFAULT_SESSION_STALE_SECONDS = 900;
 // Keep seconds * 1000 within the browser timer's signed 32-bit limit.
 const DEFAULT_QUEUE_REFRESH_SECONDS = 60;
 const MAX_QUEUE_REFRESH_SECONDS = 2147483;
 
 // --- configuration --------------------------------------------------------
 
+// A configuration error's message is printed verbatim on stderr before the
+// process exits, so it names the offending field but never echoes the
+// configured value: those are allowlist entries the operator may not want in
+// a log or terminal scrollback.
+class DashboardConfigError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = 'DashboardConfigError';
+  }
+}
+
 function fail(message) {
-  throw new Error(`dashboard configuration: ${message}`);
+  throw new DashboardConfigError(message);
 }
 
 function stringList(value, field) {
@@ -99,7 +118,7 @@ function blockedReasonList(value) {
       // Keep the compiled expression reachable for the server.
       new RegExp(pattern); // eslint-disable-line no-new
     } catch {
-      fail(`blockedReasons pattern is not a valid regular expression: ${pattern}`);
+      fail('blockedReasons pattern is not a valid regular expression');
     }
     return { pattern, label };
   });
@@ -116,10 +135,27 @@ function ownerActionableList(value) {
   });
 }
 
+function sessionStaleAfterSeconds(value) {
+  if (value === undefined) return DEFAULT_SESSION_STALE_SECONDS;
+  if (!Number.isSafeInteger(value) || value <= 0) fail('sessionStaleAfterSeconds must be a positive whole number of seconds');
+  return value;
+}
+
 function queueStaleAfterSeconds(value) {
   if (value === undefined) return DEFAULT_QUEUE_STALE_SECONDS;
   if (!Number.isSafeInteger(value) || value <= 0) fail('queueStaleAfterSeconds must be a positive whole number of seconds');
   return value;
+}
+
+function transportCommandsList(value) {
+  if (value === undefined) return [];
+  const entries = stringList(value, 'transportCommands');
+  for (const entry of entries) {
+    if (!COMMAND_TYPES.includes(entry)) {
+      fail(`transportCommands entries must be one of: ${COMMAND_TYPES.join(', ')}`);
+    }
+  }
+  return [...new Set(entries)];
 }
 
 function queueRefreshSeconds(value) {
@@ -135,8 +171,10 @@ export function normalizeConfig(raw) {
   if (raw === undefined || raw === null) {
     return {
       agents: [], projects: [], repositories: [], eventTypes: [], blockedReasons: [],
-      ownerActionable: [], queueStaleAfterSeconds: DEFAULT_QUEUE_STALE_SECONDS,
+      ownerActionable: [], harnesses: [], sessionStaleAfterSeconds: DEFAULT_SESSION_STALE_SECONDS,
+      queueStaleAfterSeconds: DEFAULT_QUEUE_STALE_SECONDS,
       queueRefreshSeconds: DEFAULT_QUEUE_REFRESH_SECONDS,
+      transportCommands: [],
     };
   }
   if (typeof raw !== 'object' || Array.isArray(raw)) fail('configuration must be an object');
@@ -145,10 +183,13 @@ export function normalizeConfig(raw) {
     projects: stringList(raw.projects, 'projects'),
     repositories: stringList(raw.repositories, 'repositories'),
     eventTypes: stringList(raw.eventTypes, 'eventTypes'),
+    harnesses: stringList(raw.harnesses, 'harnesses'),
+    sessionStaleAfterSeconds: sessionStaleAfterSeconds(raw.sessionStaleAfterSeconds),
     blockedReasons: blockedReasonList(raw.blockedReasons),
     ownerActionable: ownerActionableList(raw.ownerActionable),
     queueStaleAfterSeconds: queueStaleAfterSeconds(raw.queueStaleAfterSeconds),
     queueRefreshSeconds: queueRefreshSeconds(raw.queueRefreshSeconds),
+    transportCommands: transportCommandsList(raw.transportCommands),
   };
 }
 
@@ -157,19 +198,27 @@ export function loadConfigFile(path) {
   try {
     text = readFileSync(path, 'utf8');
   } catch {
-    throw new Error('dashboard configuration: cannot read configuration file');
+    throw new DashboardConfigError('the configuration file cannot be read');
   }
   let raw;
   try {
     raw = JSON.parse(text);
   } catch {
-    throw new Error('dashboard configuration: configuration file is not valid JSON');
+    throw new DashboardConfigError('the configuration file is not valid JSON');
   }
-  const config = normalizeConfig(raw);
-  for (const repository of config.repositories) {
-    if (!REPOSITORY_PATTERN.test(repository)) {
-      fail(`repositories entries must look like "owner/name": ${repository}`);
+  let config;
+  try {
+    config = normalizeConfig(raw);
+    for (const repository of config.repositories) {
+      if (!REPOSITORY_PATTERN.test(repository)) {
+        fail('repositories entries must look like "owner/name"');
+      }
     }
+  } catch (error) {
+    if (error instanceof DashboardConfigError) {
+      throw new DashboardConfigError(`the configuration file is invalid: ${error.message}`);
+    }
+    throw error;
   }
   return config;
 }
@@ -178,7 +227,7 @@ function compileConfig(raw) {
   const config = normalizeConfig(raw);
   for (const repository of config.repositories) {
     if (!REPOSITORY_PATTERN.test(repository)) {
-      fail(`repositories entries must look like "owner/name": ${repository}`);
+      fail('repositories entries must look like "owner/name"');
     }
   }
   const lower = (list) => new Map(list.map((value) => [value.toLowerCase(), value]));
@@ -188,10 +237,13 @@ function compileConfig(raw) {
     repositories: config.repositories,
     repositoryLabels: lower(config.repositories),
     eventTypes: new Set(config.eventTypes),
+    harnesses: lower(config.harnesses),
+    sessionStaleAfterSeconds: config.sessionStaleAfterSeconds,
     blockedReasons: config.blockedReasons.map(({ pattern, label }) => ({ regex: new RegExp(pattern), label })),
     ownerActionable: config.ownerActionable.map((pattern) => new RegExp(pattern)),
     queueStaleAfterSeconds: config.queueStaleAfterSeconds,
     queueRefreshSeconds: config.queueRefreshSeconds,
+    transportCommands: config.transportCommands,
     // Every accepted pull-request URL is built from the repository allowlist.
     pullRequestPatterns: config.repositories.map(
       (repository) => new RegExp(`^https://github\\.com/${repository.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}/pull/[0-9]+$`, 'i'),
@@ -525,11 +577,153 @@ function readWorksCursor(cursor) {
   return { instant, issue: decoded.issue, rowid: decoded.rowid };
 }
 
+// An Origin is a different origin when scheme, host or port differ, even on
+// loopback: `Host: localhost:7000` with `Origin: http://127.0.0.1:7000` is not
+// the same origin. Compare the normalised scheme+host+port of both sides.
+function originOf(host) {
+  return `http://${host.toLowerCase()}`;
+}
+function normalizedOrigin(value) {
+  try {
+    return new URL(value).origin;
+  } catch {
+    return null;
+  }
+}
+
+function tokenMatches(header, token) {
+  if (typeof header !== 'string' || typeof token !== 'string' || token === '') return false;
+  const match = /^Bearer ([^\s]+)$/.exec(header);
+  if (!match) return false;
+  const given = Buffer.from(match[1]);
+  const expected = Buffer.from(token);
+  if (given.length !== expected.length) return false;
+  return timingSafeEqual(given, expected);
+}
+
 export function createDashboardServer(options = {}) {
-  const { config: rawConfig, configPath, dbPath, eventsDir, githubRunner } = options;
+  const {
+    config: rawConfig,
+    configPath,
+    dbPath,
+    eventsDir,
+    githubRunner,
+    assignmentsDir,
+    assignmentIdentities,
+    staleAfterSeconds,
+    sessionToken = process.env.GHUB_DASHBOARD_TOKEN || undefined,
+    sessionSource: injectedSource,
+    sessionStaleAfterSeconds: injectedStale,
+    transportAdapter = null,
+    transportStateDir,
+    transportCommands: injectedTransportCommands,
+    transportToken = sessionToken,
+    now,
+  } = options;
   const config = compileConfig(configPath ? loadConfigFile(configPath) : rawConfig);
   const store = eventsDir ?? storeDir();
   const github = createGithubReader({ repositories: config.repositories, run: githubRunner });
+  const clock = typeof now === 'function' ? now : () => new Date();
+  const sessionSource = injectedSource ?? createEventLogSessionSource({ dir: store });
+  const sessionStale = injectedStale ?? config.sessionStaleAfterSeconds;
+  const assignments = createAssignmentApi({
+    stateRoot: assignmentsDir,
+    identities: assignmentIdentities,
+    ...(staleAfterSeconds === undefined ? {} : { staleAfterSeconds }),
+    ...(now === undefined ? {} : { now }),
+  });
+  // The transport host (issue #23) shares the dashboard bearer token. Without
+  // a state directory, a token, or an adapter it refuses every write; command
+  // types stay disabled until the operator enables them in configuration.
+  const transportHost = createTransportHost({
+    stateRoot: transportStateDir,
+    token: transportToken,
+    enabledCommands: injectedTransportCommands ?? config.transportCommands,
+    adapter: transportAdapter,
+    ...(now === undefined ? {} : { now }),
+  });
+
+  function transportJsonError(res, error) {
+    if (error instanceof TransportHostError) {
+      return json(res, error.status, { error: error.message });
+    }
+    return json(res, 502, { error: 'Transport command failed' });
+  }
+
+  // Receipts are evidence about commands, so reading one is as privileged as
+  // issuing one. A read requires the same bearer token as a write, and an
+  // Origin, when the client sends one, must name this host exactly. The
+  // dashboard's own same-origin GETs omit Origin, so an absent header is not
+  // refused here; the token is what authenticates the client.
+  // Returns null when the read may proceed, or { status, error, extra } for the
+  // refusal the caller must send.
+  function refuseTransportRead(req, host, originHeader) {
+    if (!transportHost.configured) {
+      return { status: 503, error: 'Transport commands unavailable' };
+    }
+    if (!tokenMatches(req.headers.authorization, transportToken)) {
+      return { status: 401, error: 'Unauthorized', extra: { 'WWW-Authenticate': 'Bearer' } };
+    }
+    if (originHeader !== undefined
+      && (typeof originHeader !== 'string' || normalizedOrigin(originHeader) !== originOf(host))) {
+      return { status: 403, error: 'Forbidden' };
+    }
+    return null;
+  }
+
+  async function handleTransportRequest(req, res, url, host, originHeader) {
+    // The route is matched by path first, so a method the route does not
+    // serve is answered with 405 instead of falling through without a reply.
+    const writeRoute = req.method === 'POST' ? matchTransportWrite(url) : null;
+    const readRoute = req.method === 'GET' ? matchTransportRead(url) : null;
+    if (!writeRoute && !readRoute) {
+      const allow = matchTransportWrite(url) ? 'GET, POST' : 'GET';
+      return json(res, 405, { error: 'Method not allowed' }, { Allow: allow });
+    }
+    if (readRoute) {
+      const refusal = refuseTransportRead(req, host, originHeader);
+      if (refusal) return json(res, refusal.status, { error: refusal.error }, refusal.extra);
+      try {
+        if (readRoute.kind === 'list') {
+          return json(res, 200, transportHost.listReceipts());
+        }
+        const receipt = transportHost.getReceipt(readRoute.commandId);
+        if (!receipt) return json(res, 404, { error: 'Not found' });
+        return json(res, 200, { source: 'available', receipt });
+      } catch (error) {
+        return transportJsonError(res, error);
+      }
+    }
+    // A write needs the exact origin, authentication and an enabled command
+    // type before any receipt exists; the host checks them in that order.
+    let bodyText;
+    try {
+      bodyText = await readTransportBody(req);
+    } catch {
+      return json(res, 400, { error: 'Invalid request' });
+    }
+    let input;
+    try {
+      input = bodyText.trim() === '' ? {} : JSON.parse(bodyText);
+    } catch {
+      return json(res, 400, { error: 'Invalid request body' });
+    }
+    if (!input || typeof input !== 'object' || Array.isArray(input)) {
+      return json(res, 400, { error: 'Invalid request body' });
+    }
+    try {
+      const receipt = await transportHost.execute({
+        headers: { authorization: req.headers.authorization, origin: originHeader },
+        host,
+        commandId: input.commandId,
+        type: input.type,
+        params: input.params ?? {},
+      });
+      return json(res, 200, { source: 'available', receipt });
+    } catch (error) {
+      return transportJsonError(res, error);
+    }
+  }
 
   return createServer((req, res) => {
     const host = req.headers.host;
@@ -540,15 +734,27 @@ export function createDashboardServer(options = {}) {
     if (origin !== undefined && !ORIGIN_PATTERN.test(origin)) {
       return json(res, 403, { error: 'Forbidden' });
     }
-    if (req.method !== 'GET') {
-      return json(res, 405, { error: 'Method not allowed' }, { Allow: 'GET' });
-    }
 
     let url;
     try {
       url = new URL(req.url, 'http://127.0.0.1');
     } catch {
       return json(res, 400, { error: 'Invalid request' });
+    }
+
+    // Assignment writes and transport commands are the only non-GET routes.
+    // Each authenticates its own identity and exact loopback origin before
+    // touching its store.
+    if (req.method !== 'GET') {
+      if (assignments.matchWrite(url) && assignments.handleWrite(req, res, url, json)) return;
+      if (matchTransportWrite(url)) {
+        return void handleTransportRequest(req, res, url, host, origin);
+      }
+      return json(res, 405, { error: 'Method not allowed' }, { Allow: 'GET' });
+    } else if (assignments.handleRead(url, json, res)) {
+      return;
+    } else if (matchTransportRead(url)) {
+      return void handleTransportRequest(req, res, url, host, origin);
     }
 
     const asset = ASSETS.get(url.pathname);
@@ -594,6 +800,37 @@ export function createDashboardServer(options = {}) {
         result => json(res, 200, result),
         error => json(res, error instanceof GithubInputError ? error.status : 503,
           { error: error instanceof GithubInputError ? 'Invalid request' : 'GitHub data unavailable' }),
+      );
+    }
+
+    if (url.pathname === '/api/sessions') {
+      // The loopback Host/Origin check above is not authentication. Without a
+      // configured token there is no authenticated host, so the route reports
+      // the capability unsupported instead of serving sessions.
+      if (typeof sessionToken !== 'string' || sessionToken === '') {
+        return json(res, 503, {
+          error: 'Sessions require an authenticated host',
+          unsupported: unsupportedCapabilities(),
+        });
+      }
+      if (!tokenMatches(req.headers.authorization, sessionToken)) {
+        return json(res, 401, { error: 'Unauthorized' }, { 'WWW-Authenticate': 'Bearer' });
+      }
+      if (origin !== undefined && normalizedOrigin(origin) !== originOf(host)) {
+        return json(res, 400, { error: 'Origin does not match this host' });
+      }
+      return void readSessions({
+        sessionSource,
+        now: clock(),
+        staleAfterSeconds: sessionStale,
+        harnesses: config.harnesses,
+      }).then(
+        result => json(res, result.source === 'unavailable' ? 503 : 200, result),
+        () => json(res, 503, {
+          source: 'unavailable', adapter: null, observed_at: null, complete: false,
+          incomplete_reasons: ['source-unavailable'], sessions: [],
+          unsupported: unsupportedCapabilities(),
+        }),
       );
     }
 
@@ -677,16 +914,37 @@ if (main) {
     console.error('Garden Hub dashboard: invalid port');
     process.exitCode = 1;
   } else {
-    createDashboardServer({
-      configPath: process.env.GHUB_DASHBOARD_CONFIG || undefined,
-      dbPath: process.env.GHUB_WORK_DB || undefined,
-    })
-      .listen(port, '127.0.0.1', function ready() {
-        console.log(`Garden Hub dashboard: http://127.0.0.1:${this.address().port}/`);
-      })
-      .on('error', () => {
-        console.error('Garden Hub dashboard could not start on loopback');
-        process.exitCode = 1;
+    let server;
+    let configError = null;
+    try {
+      const transportStateDir = process.env.GHUB_TRANSPORT_STATE_DIR || undefined;
+      const transportCommands = (process.env.GHUB_TRANSPORT_COMMANDS || '')
+        .split(',').map((entry) => entry.trim()).filter(Boolean);
+      server = createDashboardServer({
+        configPath: process.env.GHUB_DASHBOARD_CONFIG || undefined,
+        dbPath: process.env.GHUB_WORK_DB || undefined,
+        ...(transportStateDir ? { transportStateDir } : {}),
+        ...(transportCommands.length > 0 ? { transportCommands } : {}),
       });
+    } catch (error) {
+      // A first run fails here when the configuration file is missing,
+      // unparseable or invalid. Report the one-line cause instead of an
+      // uncaught throw and a module stack trace, and never print a URL.
+      if (!(error instanceof DashboardConfigError)) throw error;
+      configError = error;
+    }
+    if (configError) {
+      console.error(`Garden Hub dashboard: ${configError.message}`);
+      process.exitCode = 1;
+    } else {
+      server
+        .listen(port, '127.0.0.1', function ready() {
+          console.log(`Garden Hub dashboard: http://127.0.0.1:${this.address().port}/`);
+        })
+        .on('error', () => {
+          console.error('Garden Hub dashboard could not start on loopback');
+          process.exitCode = 1;
+        });
+    }
   }
 }
