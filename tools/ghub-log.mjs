@@ -596,8 +596,11 @@ export function createEventLogTailReader(dir, { maxBytes = 4 * 1024 * 1024, maxL
   };
 }
 
-export function tailEvents(dir, { type, agent, since, limit = 20 } = {}) {
-  let events = readEvents(dir);
+// The filters a tail applies to the records a read returned. Kept apart from
+// the read so the CLI can read the detailed result once: the records it prints
+// and the count of what the read withheld then come from the same call, never
+// from a second read that could see a different store.
+function tailOf(events, { type, agent, since, limit = 20 }) {
   if (type) events = events.filter((e) => e.type === type);
   if (agent) events = events.filter((e) => e.agent_id === agent);
   if (since) {
@@ -607,6 +610,39 @@ export function tailEvents(dir, { type, agent, since, limit = 20 } = {}) {
   }
   return events.slice(-limit);
 }
+
+export function tailEvents(dir, options = {}) {
+  return tailOf(readEvents(dir), options);
+}
+
+// A page says what it withheld. `dropped` counts the records of the scanned
+// range it does not return and `incomplete_reasons` names each cause that
+// occurred, in the words the sessions page already uses where the cause is
+// the same:
+//
+//   oversized-record  the line is past MAX_EVENT_LINE_BYTES
+//   invalid-record    the line does not parse, or fails validateEvent
+//   unfinished-write  the last line has no delimiter yet (a write in flight)
+//   page-cut-short    the byte budget could not hold the record, so the rest
+//                     of it is discarded instead of being scanned again
+//
+// A drop is counted once, at the point the record's fate is settled, and the
+// cursor carries the cause of the line it cut in half: a cause on the cursor
+// means that record has already been counted, so a record read across a page
+// boundary counts once over the sequence and not once per page.
+const PAGE_DROP_REASONS = {
+  oversized: 'oversized-record',
+  invalid: 'invalid-record',
+  unfinished: 'unfinished-write',
+  'cut-short': 'page-cut-short',
+};
+// Fixed order, so a page over the same range always names the same reasons in
+// the same sequence.
+const PAGE_DROP_CAUSES = ['oversized', 'invalid', 'unfinished', 'cut-short'];
+// The causes a cursor may carry: exactly the ones a page can be stopped in the
+// middle of. An invalid record is only ever counted once it is complete, so a
+// cursor naming that cause did not come from this reader and is refused.
+const PAGE_SKIP_CAUSES = new Set(['oversized', 'unfinished', 'cut-short']);
 
 // Read bounded pages from recently modified monthly files, newest records
 // first within each file. The cursor is a file/byte position, never content.
@@ -621,15 +657,43 @@ export function pageEvents(dir, { limit = 50, cursor = null, maxBytes = 65536, c
     .sort((a, b) => a.modified === b.modified ? b.file.localeCompare(a.file) : a.modified > b.modified ? -1 : 1)
     .map(({ file }) => file);
   let position = null;
+  // The line the cursor cut in half: `cause` names why it is not a record and
+  // `pending` says whether its count still has to be made. A cause written by
+  // this reader is always already counted; a cursor from an older build
+  // carries `skip: true`, which counted nothing.
+  let carried = null;
   if (cursor) {
     try { position = JSON.parse(Buffer.from(cursor, 'base64url').toString('utf8')); }
     catch { throw new Error('invalid cursor'); }
     if (!position || !files.includes(position.file) || !Number.isSafeInteger(position.offset) ||
-        position.offset < 0 || (position.skip !== undefined && typeof position.skip !== 'boolean')) throw new Error('invalid cursor');
+        position.offset < 0) throw new Error('invalid cursor');
+    if (position.skip !== undefined && position.skip !== false) {
+      // An older cursor only knew a boolean: the page stopped inside a line
+      // and never said why. That is what page-cut-short names, and it counted
+      // nothing, so this page counts the record once.
+      if (position.skip === true) carried = { cause: 'cut-short', pending: true };
+      else if (PAGE_SKIP_CAUSES.has(position.skip)) carried = { cause: position.skip, pending: false };
+      else throw new Error('invalid cursor');
+    }
   }
-  const encode = (file, offset, skip = false) => Buffer.from(JSON.stringify({ file, offset, skip })).toString('base64url');
+  const encode = (file, offset, cause = null) =>
+    Buffer.from(JSON.stringify({ file, offset, skip: cause ?? false })).toString('base64url');
   let scannedBytes = 0;
   const events = [];
+  const dropped = {};
+  for (const cause of PAGE_DROP_CAUSES) dropped[cause] = 0;
+  const drop = (cause) => { dropped[cause] += 1; };
+  // The answer of this page: what it returns, where the next one starts, how
+  // much of the range it read, and what it did not return.
+  const page = (next) => ({
+    events,
+    cursor: next,
+    scannedBytes,
+    dropped: PAGE_DROP_CAUSES.reduce((total, cause) => total + dropped[cause], 0),
+    incomplete_reasons: PAGE_DROP_CAUSES
+      .filter((cause) => dropped[cause] > 0)
+      .map((cause) => PAGE_DROP_REASONS[cause]),
+  });
   const startIndex = position ? files.indexOf(position.file) : 0;
   for (let fi = startIndex; fi < files.length; fi++) {
     const file = files[fi];
@@ -639,22 +703,32 @@ export function pageEvents(dir, { limit = 50, cursor = null, maxBytes = 65536, c
       if (!stat.isFile()) continue;
       let pos = position && fi === startIndex ? position.offset : stat.size;
       if (pos > stat.size) throw new Error('invalid cursor');
-      let skip = Boolean(position && fi === startIndex && position.skip);
+      // `cause` is set while the page discards the bytes of one record it will
+      // not return; `pending` is whether that record still has to be counted.
+      let cause = position && fi === startIndex && carried ? carried.cause : null;
+      let pending = position && fi === startIndex && carried ? carried.pending : false;
       // Every ordinary cursor points just after a line delimiter. At a file
       // boundary it can also point at an unterminated tail, which must be
       // discarded exactly as it would be on the first page.
-      let firstByte = !skip;
+      let firstByte = cause === null;
       let bytes = [];
       let lineEnd = pos;
       const takeLine = () => {
-        if (!skip && bytes.length) {
+        if (cause !== null) {
+          // The record's first byte is reached, so it is settled: it is one
+          // this page does not return, and it counts here unless a page
+          // already counted it.
+          if (pending) drop(cause);
+        } else if (bytes.length) {
           try {
             const parsed = JSON.parse(Buffer.from(bytes.reverse()).toString('utf8'));
-            if (!validateEvent(parsed)) events.push(parsed);
-          } catch { /* A malformed record cannot stop the rest of a page. */ }
+            if (validateEvent(parsed) === null) events.push(parsed);
+            else drop('invalid');
+          } catch { drop('invalid'); /* A malformed record cannot stop the rest of a page. */ }
         }
         bytes = [];
-        skip = false;
+        cause = null;
+        pending = false;
       };
       while (pos > 0 && scannedBytes < maxBytes && events.length < limit) {
         const n = Math.min(pos, chunkBytes, maxBytes - scannedBytes);
@@ -668,15 +742,15 @@ export function pageEvents(dir, { limit = 50, cursor = null, maxBytes = 65536, c
           if (firstByte) {
             firstByte = false;
             // A record not yet terminated by a newline may still be in flight.
-            if (byte !== 10) skip = true;
+            if (byte !== NEWLINE) { cause = 'unfinished'; pending = true; }
           }
-          if (byte === 10) {
-            if (bytes.length || skip) takeLine();
+          if (byte === NEWLINE) {
+            if (bytes.length || cause !== null) takeLine();
             lineEnd = pos + 1;
-            if (events.length >= limit) return { events, cursor: encode(file, pos + 1), scannedBytes };
-          } else if (!skip) {
+            if (events.length >= limit) return page(encode(file, pos + 1));
+          } else if (cause === null) {
             bytes.push(byte);
-            if (bytes.length > maxLineBytes) { bytes = []; skip = true; }
+            if (bytes.length > maxLineBytes) { bytes = []; cause = 'oversized'; pending = true; }
           }
         }
       }
@@ -685,14 +759,21 @@ export function pageEvents(dir, { limit = 50, cursor = null, maxBytes = 65536, c
         if (events.length >= limit && fi + 1 < files.length) {
           const next = files[fi + 1];
           const nextFd = openSync(join(dir, next), 'r');
-          try { return { events, cursor: encode(next, fstatSync(nextFd).size), scannedBytes }; }
+          try { return page(encode(next, fstatSync(nextFd).size)); }
           finally { closeSync(nextFd); }
         }
       } else {
         // Retry a short partial line at its boundary on the next page. If it
-        // cannot fit in the budget, skip it incrementally to guarantee progress.
-        const retry = !skip && lineEnd - pos < maxBytes;
-        return { events, cursor: encode(file, retry ? lineEnd : pos, !retry && (skip || bytes.length > 0)), scannedBytes };
+        // cannot fit in the budget, the next page discards the rest of it, so
+        // the record is dropped here and the cursor carries the cause - which
+        // is also what tells the next page not to count it again.
+        const retry = cause === null && lineEnd - pos < maxBytes;
+        if (!retry) {
+          if (cause === null) { cause = 'cut-short'; pending = true; }
+          if (pending) drop(cause);
+          return page(encode(file, pos, cause));
+        }
+        return page(encode(file, lineEnd));
       }
       position = null;
     } finally {
@@ -701,11 +782,11 @@ export function pageEvents(dir, { limit = 50, cursor = null, maxBytes = 65536, c
     if (scannedBytes >= maxBytes && fi + 1 < files.length) {
       const next = files[fi + 1];
       const nextFd = openSync(join(dir, next), 'r');
-      try { return { events, cursor: encode(next, fstatSync(nextFd).size), scannedBytes }; }
+      try { return page(encode(next, fstatSync(nextFd).size)); }
       finally { closeSync(nextFd); }
     }
   }
-  return { events, cursor: null, scannedBytes };
+  return page(null);
 }
 
 // --- CLI ---
@@ -775,13 +856,26 @@ function main() {
   }
 
   if (cmd === 'tail') {
-    const events = tailEvents(dir, {
+    // Only validated records reach stdout, and what the read withheld is said
+    // on stderr: printing the readable subset and nothing else would certify a
+    // read that dropped part of the range. The warning is not the progress
+    // chatter GHUB_QUIET silences - it reports a fact about the store - and
+    // the exit code stays 0, because a store with a bad record is a fact to
+    // report, not a failure of the command.
+    const detailed = readEventsDetailed(dir);
+    const events = tailOf(detailed.records, {
       type: args.type,
       agent: args.agent,
       since: args.since,
       limit: args.limit ? parseInt(args.limit, 10) : 20,
     });
     for (const e of events) console.log(JSON.stringify(e));
+    if (detailed.unreadable > 0) {
+      console.error(
+        `ghub-log: ${detailed.unreadable} record(s) withheld from the tail: ` +
+        `${detailed.incomplete_reasons.join(', ')}`,
+      );
+    }
     return;
   }
 

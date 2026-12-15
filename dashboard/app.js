@@ -535,7 +535,14 @@
         row.append(cell(formatTime(event.ts)), cell(event.type), cell(event.agent), cell(event.project));
         eventsBody.append(row); state.events.push(event);
       }
-      eventsStatus.textContent = 'Events shown newest first.';
+      // A page says what it withheld. "Events shown newest first." over a range
+      // the reader dropped records from would present a partial answer as the
+      // whole one, so the count and the causes are named in the panel.
+      const withheld = Number(page.dropped) || 0;
+      const reasons = Array.isArray(page.incomplete_reasons) ? page.incomplete_reasons : [];
+      eventsStatus.textContent = withheld > 0
+        ? `Events shown newest first. ${withheld} record${withheld === 1 ? '' : 's'} withheld (${reasons.join(', ')}).`
+        : 'Events shown newest first.';
       eventsMore.hidden = !page.next;
       eventsMore.dataset.cursor = page.next || '';
       renderObservations();

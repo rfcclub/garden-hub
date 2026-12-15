@@ -60,18 +60,35 @@ body is the intent of record.
   `readFileSync` per file. EVL-001 and EVL-007 are only half covered here:
   their reader-side assertions on `pageEvents.dropped` belong to the paged
   group below.
-- [ ] Carry cause and count in the `pageEvents` cursor so a record spanning a page
-  boundary is counted once and an oversized record stays distinguishable from an
-  unfinished trailing write (EVL-001, EVL-007, EVL-009..012).
-- [ ] Surface the loss state in `/api/events` and in the events panel of
-  `dashboard/app.js` (EVL-013).
-- [ ] Make the CLI `tail` warn on stderr when records were withheld instead of
-  printing them (EVL-008); the exit code stays 0, as the design records. The
-  count it should report is already available: `tailEvents` reads
-  `readEventsDetailed`, whose `unreadable` / `incomplete_reasons` now carry it.
-- [ ] Confirm by test that reads leave the source file byte-identical and that a
-  dropped-only session has no row (EVL-016..018). EVL-016 already passes on the
-  detailed reader's side; EVL-017 and EVL-018 hold on the tail reader.
+- [x] GREEN group 3 - carry cause and count in the `pageEvents` cursor so a record
+  spanning a page boundary is counted once and an oversized record stays
+  distinguishable from an unfinished trailing write (EVL-001, EVL-007,
+  EVL-009..012). The result now carries `dropped` (a count) and
+  `incomplete_reasons` (`oversized-record`, `invalid-record`, `unfinished-write`,
+  `page-cut-short`); the cursor's `skip` is the cause of the line the page was
+  cut inside, and a cause on the cursor means that record is already counted, so
+  the continuation cannot count it again. A cursor written before this change
+  carries a boolean and stays decodable; it counted nothing, so the page that
+  follows counts the record once. Two decisions: (a) a record the budget cannot
+  hold is counted in the page that abandons it, not in the page that later
+  discards its remaining bytes; (b) an invalid line is only counted once it is
+  complete, so `invalid` is refused as a cursor cause while `oversized`,
+  `unfinished` and `cut-short` are accepted - a cursor naming a cause this
+  reader cannot produce is an invalid cursor.
+- [x] GREEN group 3 - surface the loss state in `/api/events` and in the events
+  panel of `dashboard/app.js` (EVL-013). The endpoint adds `dropped` and
+  `incomplete_reasons` next to `source`, `events` and `next`, and the
+  unavailable answer carries `dropped: null` with `source-unavailable` rather
+  than a `0` that would read as a complete range. The panel names the count and
+  the causes instead of a bare "newest first".
+- [x] GREEN group 3 - the CLI `tail` warns on stderr when records were withheld
+  (EVL-008); the exit code stays 0, as the design records. `tailEvents` and the
+  CLI share one filter, so the CLI reads `readEventsDetailed` once and the
+  records it prints and the count it reports come from the same call. The
+  warning is not the progress chatter `GHUB_QUIET` silences.
+- [x] Confirm by test that reads leave the source file byte-identical and that a
+  dropped-only session has no row (EVL-016..018): all three hold, EVL-016 now
+  including the CLI `tail` in the same store.
 - [ ] Add `tools/ghub-log-contract.test.mjs` to the `npm test` list in
   `package.json` **with the GREEN commit**: the suite is deliberately red on this
   branch, and adding it earlier would make every other change's `npm test` fail.
@@ -127,6 +144,40 @@ body is the intent of record.
 - `ghub-log tail --limit 3` over a 12000-event store larger than the bound still
   prints the newest three records (payload `n` 11997, 11998, 11999) and exits 0;
   its stderr is still empty, which is EVL-008 and the next CLI group.
+
+## Measured on GREEN group 3 (paged loss channel, `/api/events`, CLI tail)
+
+- `node --test tools/ghub-log-contract.test.mjs` -> 19 tests, 19 pass, 0 fail.
+  The eight new greens are EVL-001, EVL-007, EVL-008, EVL-009, EVL-010, EVL-011,
+  EVL-012 and EVL-013; every scenario of the change now holds. On 2411cc4 the
+  same file measured 19 tests, 11 pass, 8 fail, so this group took the suite from
+  8 red to 0.
+- `npx vitest run tests/event-log-contract-72/orca.test.ts --maxWorkers=1
+  --no-file-parallelism` -> 20 passed of 20, none skipped (previously 16 skipped).
+- Focused regressions, 11 suites, 211 tests, 0 fail: `ghub-log` 8,
+  `ghub-log-tail` 12, `ghub-sessions` 21, `ghub-dashboard` 47,
+  `ghub-dashboard-slice2` 2, `-slice2-boundaries` 14, `-slice2-ui` 34,
+  `-slice2-review` 34, `-dashboard-client` 24, `-dashboard-firstrun` 9,
+  `-dashboard-startup` 6. The same 11 suites measured 210 tests, 0 fail on
+  2411cc4; the one added test is the events panel case below.
+- The events panel case (`tools/ghub-dashboard-slice2-ui.test.mjs`, jsdom) was
+  confirmed RED against the unchanged `dashboard/app.js` before it was made
+  green.
+- Paging invariants over a 20-record store holding 14 valid, 3 invalid and 3
+  oversized records: one page of 1 MiB and page sequences at `maxBytes`
+  2048/4096/300 all return the same 14 events and the same 6 dropped, and the
+  sequence terminates in 1, 9, 6 and 51 pages. A page-capped scan reports
+  `page-cut-short` where the whole-range scan reports `oversized-record`: a
+  record the budget never let the reader see the end of is not a record it can
+  call oversized.
+- `npm test` was not run in this group (the delegated scope is the focused
+  suites); `tools/ghub-log-contract.test.mjs` is not in the `npm test` list yet,
+  which stays with the final GREEN commit.
+- `jsdom` and `vitest` had to be present in `node_modules` to run the two UI
+  suites: this worktree's `node_modules` held only the `.vite`/`.vitest-cache`
+  directory, so the same `package-lock` tree was copied from a sibling worktree
+  of this repository (jsdom 31.0.0, vitest 5.0.4). `node_modules` is ignored by
+  git; nothing in the commit depends on it.
 
 ## Coverage
 

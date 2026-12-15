@@ -839,16 +839,29 @@ export function createDashboardServer(options = {}) {
       if (page.error) return json(res, 400, { error: 'Invalid page' });
       try {
         const result = pageEvents(store, { limit: page.limit, cursor: page.cursor });
+        // `source: 'available'` keeps its meaning - the store could be read -
+        // and the loss the page scanned travels next to it: a range with a
+        // record the reader withheld is not reported as complete.
         return json(res, 200, {
           source: 'available',
           events: result.events.map((event) => safeEvent(event, config)),
           next: result.cursor ?? null,
+          dropped: result.dropped,
+          incomplete_reasons: result.incomplete_reasons,
         });
       } catch (error) {
         if (error instanceof Error && error.message === 'invalid cursor') {
           return json(res, 400, { error: 'Invalid page' });
         }
-        return json(res, 200, { source: 'unavailable', events: [], next: null });
+        // Nothing was read, so no loss was measured: `dropped` is null rather
+        // than 0, which would read as a complete range.
+        return json(res, 200, {
+          source: 'unavailable',
+          events: [],
+          next: null,
+          dropped: null,
+          incomplete_reasons: ['source-unavailable'],
+        });
       }
     }
 

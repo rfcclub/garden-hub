@@ -125,6 +125,21 @@ Proposal:
   incompleteness is carried by the new fields, exactly as the sessions page
   does with `complete` / `incomplete_reasons`.
 
+As implemented (GREEN group 3), the cursor stays `{ file, offset, skip }` and
+`skip` is the cause itself: `false`, or one of `oversized`, `unfinished`,
+`cut-short`. The separate `dropped` object the sketch above proposed is not
+needed, because a cause on the cursor already means that record was counted in
+the page that abandoned it - storing the count as well would create two places
+that could disagree. A page counts a record exactly once: when the line
+completes with a parse or schema failure (`invalid`), when it passes the ceiling
+(`oversized`), when the file's last line has no delimiter yet (`unfinished`), or
+when the byte budget forces the page to abandon a line it cannot hold
+(`cut-short`). A cursor with a boolean `skip` - one a browser may still hold
+from the old build - is read as `cut-short` with the count still pending, so
+that record is counted once by the page that continues it rather than not at
+all. A cursor naming `invalid` is refused: this reader never stops mid-record on
+that cause, so such a cursor did not come from it.
+
 ## Detailed read path
 
 - `readEventsDetailed` currently does one `readFileSync` per monthly file into a

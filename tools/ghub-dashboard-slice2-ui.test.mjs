@@ -533,6 +533,38 @@ test('visible again after the deadline refreshes Project or Review without anoth
   });
 });
 
+test('the events panel names the records the page withheld instead of certifying the range', async () => {
+  // The endpoint reports a loss next to the events it did return (#72): the
+  // panel must not answer "Events shown newest first." over a range the
+  // reader dropped records from.
+  const withheld = {
+    source: 'available',
+    events: [{ ts: TIME, type: 'started', agent: 'Agent', project: 'Project' }],
+    next: null,
+    dropped: 2,
+    incomplete_reasons: ['oversized-record', 'invalid-record'],
+  };
+  const lossy = openDom((url, options) => (
+    new URL(String(url), 'http://127.0.0.1').pathname === '/api/events'
+      ? reply(withheld)
+      : defaultFetch(url, options)
+  ));
+  try {
+    await waitFor(() => lossy.doc.querySelectorAll('#events-body tr').length === 1, 'events');
+    const status = text(lossy.doc, '#events-status');
+    assert.match(status, /\b2\b/, 'the count of records not shown');
+    assert.match(status, /oversized-record/, 'and why they were not shown');
+  } finally { lossy.dom.window.close(); }
+
+  const complete = openDom();
+  try {
+    await waitFor(() => complete.doc.querySelectorAll('#events-body tr').length === 1, 'events');
+    const status = text(complete.doc, '#events-status');
+    assert.match(status, /newest first/i);
+    assert.doesNotMatch(status, /withheld/i, 'a complete range claims no loss');
+  } finally { complete.dom.window.close(); }
+});
+
 test('Crew and Status show observed events without claiming current presence', async () => {
   const { dom, doc } = openDom();
   try {
