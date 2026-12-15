@@ -388,10 +388,13 @@ test('PERMISSION-6: the question route is authenticated and the answer command i
       headers: { authorization: `Bearer ${TOKEN}`, origin: 'http://127.0.0.1:9999' },
     });
     assert.equal(foreign.status, 403);
+    // A same-origin browser GET omits Origin; the bearer token authenticates
+    // the read, so an absent header is served rather than refused.
     const missingOrigin = await http(running.socketPath, '/api/transport/questions', {
       headers: { authorization: `Bearer ${TOKEN}` },
     });
-    assert.equal(missingOrigin.status, 403);
+    assert.equal(missingOrigin.status, 200);
+    assert.deepEqual(missingOrigin.body, { source: 'available', questions: [questionProjection(question.id)] });
 
     const listed = await http(running.socketPath, '/api/transport/questions', {
       headers: { authorization: `Bearer ${TOKEN}`, origin: ORIGIN },
