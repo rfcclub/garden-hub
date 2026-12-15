@@ -35,18 +35,21 @@ body is the intent of record.
   with `.traceability.yaml` mapping every scenario id. Measured on
   `71a4f9a3`: 17 fail with assertion errors, EVL-017 and EVL-018 already hold
   on the tail reader and stay as regression guards.
-- [ ] Add the shared ceiling constant and one serializer in `tools/ghub-log.mjs`;
-  have `appendEvent`, the pre-flight check, `parseLines` and `pageEvents` use
-  them (EVL-001..003, EVL-006).
-- [ ] Reject an over-limit event in `appendEvent` before any directory or file is
-  created, and export the pre-flight check with the same two rules (EVL-004,
-  EVL-005).
+- [x] GREEN group 1 - add the shared ceiling constant and one serializer in
+  `tools/ghub-log.mjs`; have `appendEvent`, the pre-flight check, the tail
+  reader and `pageEvents` measure with them (EVL-002, EVL-003, EVL-006). EVL-001
+  is only half covered by this group: its write-side assertions pass, its
+  reader-side ones (`pageEvents.dropped`, `readEventsDetailed.unreadable` on a
+  record already in the store) belong to the readers group below.
+- [x] GREEN group 1 - reject an over-limit event in `appendEvent` before any
+  directory or file is created, and export the pre-flight check with the same
+  two rules and the same message (EVL-004, EVL-005).
 - [ ] Give `readEventsDetailed` the same validation and ceiling, a dropped count
   broken down by cause, and a total-bytes bound chosen from measurement
-  (EVL-007, EVL-014, EVL-015, EVL-019).
+  (EVL-001, EVL-007, EVL-014, EVL-015, EVL-019).
 - [ ] Carry cause and count in the `pageEvents` cursor so a record spanning a page
   boundary is counted once and an oversized record stays distinguishable from an
-  unfinished trailing write (EVL-009..012).
+  unfinished trailing write (EVL-001, EVL-009..012).
 - [ ] Surface the loss state in `/api/events` and in the events panel of
   `dashboard/app.js` (EVL-013).
 - [ ] Make the CLI `tail` warn on stderr when records were withheld instead of
@@ -61,7 +64,7 @@ body is the intent of record.
 - [ ] Run `orca verify event-log-contract-72` and the repo gates; report their
   real outcome.
 
-## Measured on this commit
+## Measured on the RED commit (17c7e42)
 
 - `node --test tools/ghub-log-contract.test.mjs` -> 19 tests, 2 pass, 17 fail
   (all failures are assertion errors, no crash).
@@ -69,6 +72,19 @@ body is the intent of record.
   --no-file-parallelism` -> 20 tests, 3 pass, 17 fail.
 - `orca verify event-log-contract-72` -> FAIL, 0 of 19 scenarios covered: the
   mapped assertions run red, which is the RED state and not a coverage claim.
+
+## Measured on GREEN group 1 (ceiling, serializer, pre-flight, append)
+
+- `node --test tools/ghub-log-contract.test.mjs` -> 19 tests, 7 pass, 12 fail.
+  The five new greens are EVL-002, EVL-003, EVL-004, EVL-005, EVL-006; EVL-017
+  and EVL-018 still hold. EVL-001 now fails on its reader-side assertion
+  (`pageEvents.dropped`), which is the next group.
+- `vitest run tests/event-log-contract-72/orca.test.ts` filtered to the five
+  bridge cases of this group -> 5 passed, 15 skipped of 20: the mapped
+  assertions of the group are green, the rest of the bridge stays red.
+- Regression: `tools/ghub-log.test.mjs` + `tools/ghub-log-tail.test.mjs`
+  20 tests, 0 fail; `tools/ghub-sessions.test.mjs` 21 tests, 0 fail;
+  `tools/ghub-dashboard.test.mjs` 47 tests, 0 fail.
 
 ## Coverage
 

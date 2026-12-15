@@ -35,6 +35,32 @@ export function storeDir() {
   return process.env.GHUB_EVENTS_DIR || join(dirname(fileURLToPath(import.meta.url)), '..', 'events');
 }
 
+// --- the ceiling on one event line ---
+//
+// One ceiling, defined once here and read by the writer, the pre-flight check
+// and every reader, so that a record one of them accepts is a record all of
+// them accept. It is 4096 bytes of the serialized UTF-8 JSON line, the
+// terminating newline not counted: a 4096-byte line is a record, a 4097-byte
+// line is not. The count is a byte count, never a character count - one
+// character can be three bytes, so a character count would keep lines the
+// readers then drop.
+export const MAX_EVENT_LINE_BYTES = 4096;
+
+// The one serializer the ceiling is measured with. One stringify and one byte
+// count from the same call: the size that is checked cannot differ from the
+// bytes that are written.
+export function serializeEvent(ev) {
+  const line = JSON.stringify(ev);
+  return { line, bytes: Buffer.byteLength(line, 'utf8') };
+}
+
+// The rejection names the serialized size and the limit and never the payload:
+// the payload is what was refused, and an error lands in logs the record never
+// reached.
+function tooLargeMessage(bytes) {
+  return `event too large: serialized line is ${bytes} bytes (limit ${MAX_EVENT_LINE_BYTES})`;
+}
+
 // --- validation ---
 
 // Returns an error string, or null when valid.
@@ -76,15 +102,34 @@ function monthFile(dir, ts) {
   return join(dir, `events-${month}.jsonl`);
 }
 
-export function appendEvent(dir, ev) {
+// The two rules an event has to satisfy to be appended, decided in one place so
+// the pre-flight check and the write cannot give different answers. Returns
+// either { error } or the serialization the writer then puts on the line.
+function prepareEvent(ev) {
   const err = validateEvent(ev);
-  if (err) throw new Error(`invalid event: ${err}`);
+  if (err) return { error: `invalid event: ${err}` };
+  const serialized = serializeEvent(ev);
+  if (serialized.bytes > MAX_EVENT_LINE_BYTES) return { error: tooLargeMessage(serialized.bytes) };
+  return serialized;
+}
+
+// Pre-flight for a caller whose own effect must not be committed first: null
+// when the event may be appended, otherwise the exact message appendEvent
+// throws. It is a convenience, not a guarantee: appendEvent checks on its own,
+// so a skipped pre-flight or a mutation after one is still refused.
+export function preflightEvent(ev) {
+  return prepareEvent(ev).error ?? null;
+}
+
+export function appendEvent(dir, ev) {
+  const prepared = prepareEvent(ev);
+  // Rejected before any directory or file is created: nothing is written.
+  if (prepared.error) throw new Error(prepared.error);
   mkdirSync(dir, { recursive: true });
   const file = monthFile(dir, ev.ts);
-  const line = JSON.stringify(ev) + '\n';
   const fd = openSync(file, 'a'); // O_APPEND: each writeSync is one atomic append
   try {
-    writeSyncAll(fd, line);
+    writeSyncAll(fd, prepared.line + '\n');
   } finally {
     closeSync(fd);
   }
@@ -171,6 +216,7 @@ function readRange(fd, start, end) {
 
 // Parse the complete lines in `buf`. A trailing fragment without a newline is
 // not a record yet (a writer may still be appending it) and is left unread.
+// The line is measured without its delimiter, like the writer measures it.
 function parseLines(buf, { maxLineBytes, from = 0 }) {
   const records = [];
   let unreadable = 0;
@@ -192,7 +238,7 @@ function parseLines(buf, { maxLineBytes, from = 0 }) {
   return { records, unreadable, consumed: from + lineStart };
 }
 
-export function createEventLogTailReader(dir, { maxBytes = 4 * 1024 * 1024, maxLineBytes = 4096 } = {}) {
+export function createEventLogTailReader(dir, { maxBytes = 4 * 1024 * 1024, maxLineBytes = MAX_EVENT_LINE_BYTES } = {}) {
   if (!Number.isInteger(maxBytes) || maxBytes < 1) throw new Error('invalid maxBytes');
   if (!Number.isInteger(maxLineBytes) || maxLineBytes < 1) throw new Error('invalid maxLineBytes');
   // file -> { size, mtimeMs, consumedTo, windowFrom, records: [{record, bytes}], unreadable, dropped, probe }
@@ -442,7 +488,7 @@ export function tailEvents(dir, { type, agent, since, limit = 20 } = {}) {
 
 // Read bounded pages from recently modified monthly files, newest records
 // first within each file. The cursor is a file/byte position, never content.
-export function pageEvents(dir, { limit = 50, cursor = null, maxBytes = 65536, chunkBytes = 4096, maxLineBytes = 4096 } = {}) {
+export function pageEvents(dir, { limit = 50, cursor = null, maxBytes = 65536, chunkBytes = 4096, maxLineBytes = MAX_EVENT_LINE_BYTES } = {}) {
   if (!Number.isInteger(limit) || limit < 1 || limit > 100 ||
       !Number.isInteger(maxBytes) || maxBytes < 1 ||
       !Number.isInteger(chunkBytes) || chunkBytes < 1 ||
@@ -595,8 +641,11 @@ function main() {
       evidence: args.evidence,
       confidence: args.confidence,
     });
-    const err = validateEvent(ev);
-    if (err) die(err);
+    // The pre-flight is the same rule and the same serializer the write uses,
+    // so the CLI refuses an over-limit event here instead of writing a record
+    // no reader will return.
+    const refusal = preflightEvent(ev);
+    if (refusal) die(refusal);
     const file = appendEvent(dir, ev);
     console.log(ev.event_id);
     if (process.env.GHUB_QUIET !== '1') console.error(`→ ${basename(file)}`);
