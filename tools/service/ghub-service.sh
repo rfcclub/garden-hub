@@ -643,7 +643,7 @@ uninstall_fingerprint() {
 
 cmd_uninstall() {
   require_home
-  local agent uid target node print_status print_output
+  local agent uid target node print_status print_output bootout_status
   local initial_agent_fp initial_job_fp recheck_status recheck_output recheck_job_fp current_agent_fp
   agent="$(agent_path)"
   command -v launchctl >/dev/null 2>&1 ||
@@ -687,8 +687,19 @@ cmd_uninstall() {
     # narrows the replacement window, but a concurrent external replacement in
     # the residual gap between the re-check and bootout cannot be closed
     # atomically by launchctl.
-    launchctl bootout "${target}" >/dev/null 2>&1 ||
-      die "launchctl bootout failed; plist not removed; verify job state before manual removal"
+    bootout_status=0
+    launchctl bootout "${target}" >/dev/null 2>&1 || bootout_status=$?
+    if [ "${bootout_status}" -ne 0 ]; then
+      # The job state can also change between the re-check above and the
+      # bootout: the job may have gone on its own, and bootout then reports
+      # "no such process" for a state the operator already asked for. Ask
+      # again rather than call a failure out of a job that is genuinely gone;
+      # a job that is still loaded keeps the plist.
+      recheck_status=0
+      recheck_output="$(LC_ALL=C launchctl print "${target}" 2>&1)" || recheck_status=$?
+      job_is_confirmed_absent "${recheck_status}" "${recheck_output}" "${uid}" ||
+        die "launchctl bootout failed; plist not removed; verify job state before manual removal"
+    fi
   elif ! job_is_confirmed_absent "${print_status}" "${print_output}" "${uid}"; then
     die "launchctl could not establish job state; plist not removed; verify before manual removal"
   fi
