@@ -135,7 +135,7 @@ test('SVC-UNINSTALL-2: successful bootout removes the plist', () => {
     assert.equal(existsSync(f.agent), false);
     assert.match(result.stdout, /removed/);
     const target = `gui/${process.getuid()}/${LABEL}`;
-    assert.deepEqual(readFileSync(f.log, 'utf8').trim().split('\n'), [`print ${target}`, `bootout ${target}`]);
+    assert.deepEqual(readFileSync(f.log, 'utf8').trim().split('\n'), [`print ${target}`, `print ${target}`, `bootout ${target}`]);
   } finally { f.cleanup(); }
 });
 
@@ -1153,5 +1153,307 @@ test('SVC-LOCK-5: a first install on a machine without the agent directory still
     assert.equal(result.status, 0, result.stderr);
     assert.ok(existsSync(f.agent), 'the plist must be installed');
     assert.equal(existsSync(join(dirname(f.agent), LOCK_NAME)), false, 'the lock must not survive the run');
+  } finally { f.cleanup(); }
+});
+
+// ---------------------------------------------------------------------------
+// Issue #66: uninstall must not boot out or unlink a job/plist replaced
+// between launchctl print and bootout/unlink. All tests use an isolated temp
+// HOME and a fake launchctl; no real launchd service is ever contacted.
+function formatLaunchctlPrint({
+  uid = process.getuid(),
+  label = LABEL,
+  path,
+  type = 'LaunchAgent',
+  program = '/opt/homebrew/bin/node',
+  args = ['/opt/homebrew/bin/node', '/repo-a/tools/ghub-dashboard.mjs'],
+  workingDir = '/repo-a',
+  stdoutPath = '/tmp/ghub-a.log',
+  stderrPath = '/tmp/ghub-a.log',
+  envVars = { GHUB_DASHBOARD_PORT: DEFAULT_PORT, GHUB_EVENTS_DIR: '/repo-a/events' },
+  properties = 'keepalive | runstate | inferred program',
+  activeCount = 1,
+  state = 'running',
+  runs = 1,
+  pid = 12345,
+  forks = 0,
+  execs = 1,
+  immediateReason = 'speculative',
+  lastExitCode = '(never exited)',
+} = {}) {
+  const envLines = Object.entries(envVars).map(([k, v]) => `\t\t${k} => ${v}`).join('\n');
+  const argLines = args.map((a) => `\t\t${a}`).join('\n');
+  return [
+    `gui/${uid}/${label} = {`,
+    `\tactive count = ${activeCount}`,
+    `\tpath = ${path}`,
+    `\ttype = ${type}`,
+    `\tstate = ${state}`,
+    '',
+    `\tprogram = ${program}`,
+    `\targuments = {`,
+    argLines,
+    `\t}`,
+    '',
+    `\tworking directory = ${workingDir}`,
+    '',
+    `\tstdout path = ${stdoutPath}`,
+    `\tstderr path = ${stderrPath}`,
+    `\tenvironment = {`,
+    envLines,
+    `\t}`,
+    '',
+    `\tdomain = gui/${uid} [100003]`,
+    `\truns = ${runs}`,
+    `\tpid = ${pid}`,
+    `\timmediate reason = ${immediateReason}`,
+    `\tforks = ${forks}`,
+    `\texecs = ${execs}`,
+    `\tlast exit code = ${lastExitCode}`,
+    '',
+    `\tproperties = ${properties}`,
+    '}',
+    '',
+  ].join('\n');
+}
+
+function makeUninstallRaceFixture({
+  agentContent = 'original operator plist\n',
+  print1Options = {},
+  print2Options = null,
+  print2Status = 0,
+  print2Error = '',
+  swapOnPrint2 = '',
+  swapOnBootout = '',
+} = {}) {
+  const root = mkdtempSync(join(tmpdir(), 'ghub-uninstall-race-'));
+  const home = join(root, 'home');
+  const agentDir = join(home, 'Library', 'LaunchAgents');
+  const agent = join(agentDir, `${LABEL}.plist`);
+  const bin = join(root, 'bin');
+  const log = join(root, 'launchctl.log');
+  const countFile = join(root, 'print-count');
+  const print1File = join(root, 'print-1.txt');
+  const print2File = join(root, 'print-2.txt');
+  const victim = join(root, 'victim');
+  mkdirSync(agentDir, { recursive: true });
+  mkdirSync(bin, { recursive: true });
+  writeFileSync(agent, agentContent);
+  writeFileSync(victim, 'victim must remain unchanged\n');
+
+  const p1 = formatLaunchctlPrint({ path: agent, ...print1Options });
+  const p2 = print2Status !== 0
+    ? print2Error
+    : formatLaunchctlPrint({ path: agent, ...(print2Options || print1Options) });
+  writeFileSync(print1File, p1);
+  writeFileSync(print2File, p2);
+
+  const fake = join(bin, 'launchctl');
+  writeFileSync(fake, [
+    '#!/bin/bash',
+    'printf "%s\\n" "$*" >> "$GHUB_TEST_LAUNCHCTL_LOG"',
+    'case "$1" in',
+    '  print)',
+    '    count=0',
+    '    [ -f "$GHUB_TEST_PRINT_COUNT" ] && count="$(cat "$GHUB_TEST_PRINT_COUNT")"',
+    '    count=$((count + 1))',
+    '    printf "%s\\n" "$count" > "$GHUB_TEST_PRINT_COUNT"',
+    '    if [ "$count" -eq 1 ]; then',
+    '      cat "$GHUB_TEST_PRINT_1"',
+    '      exit 0',
+    '    fi',
+    '    if [ "$GHUB_TEST_SWAP_ON_PRINT2" = "regular" ]; then',
+    '      tmp="${GHUB_TEST_AGENT}.replacement.$$"',
+    '      printf "replacement plist before bootout\\n" > "$tmp"',
+    '      /bin/mv "$tmp" "$GHUB_TEST_AGENT"',
+    '    fi',
+    '    if [ "$GHUB_TEST_PRINT_2_STATUS" -ne 0 ]; then',
+    '      cat "$GHUB_TEST_PRINT_2" >&2',
+    '      exit "$GHUB_TEST_PRINT_2_STATUS"',
+    '    fi',
+    '    cat "$GHUB_TEST_PRINT_2"',
+    '    exit 0 ;;',
+    '  bootout)',
+    '    if [ "$GHUB_TEST_SWAP_ON_BOOTOUT" = "regular" ]; then',
+    '      tmp="${GHUB_TEST_AGENT}.replacement.$$"',
+    '      printf "replacement plist after bootout\\n" > "$tmp"',
+    '      /bin/mv "$tmp" "$GHUB_TEST_AGENT"',
+    '    elif [ "$GHUB_TEST_SWAP_ON_BOOTOUT" = "symlink" ]; then',
+    '      /bin/rm -f "$GHUB_TEST_AGENT"',
+    '      /bin/ln -s "$GHUB_TEST_VICTIM" "$GHUB_TEST_AGENT"',
+    '    fi',
+    '    exit 0 ;;',
+    '  *) exit 64 ;;',
+    'esac',
+    '',
+  ].join('\n'));
+  chmodSync(fake, 0o755);
+
+  const env = {
+    ...process.env,
+    HOME: home,
+    PATH: `${bin}${delimiter}${process.env.PATH || ''}`,
+    GHUB_TEST_LAUNCHCTL_LOG: log,
+    GHUB_TEST_PRINT_COUNT: countFile,
+    GHUB_TEST_PRINT_1: print1File,
+    GHUB_TEST_PRINT_2: print2File,
+    GHUB_TEST_PRINT_2_STATUS: String(print2Status),
+    GHUB_TEST_SWAP_ON_PRINT2: swapOnPrint2,
+    GHUB_TEST_SWAP_ON_BOOTOUT: swapOnBootout,
+    GHUB_TEST_AGENT: agent,
+    GHUB_TEST_VICTIM: victim,
+  };
+  return {
+    root, agent, log, victim,
+    uninstall: () => spawnSync('/bin/bash', [SCRIPT, 'uninstall'], { env, encoding: 'utf8' }),
+    cleanup: () => rmSync(root, { recursive: true, force: true }),
+  };
+}
+
+test('SVC-UNINSTALL-RACE-1 (control): unchanged loaded job succeeds and removes the plist', () => {
+  const f = makeUninstallRaceFixture();
+  try {
+    const result = f.uninstall();
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(existsSync(f.agent), false, 'unchanged plist should be removed');
+    assert.match(result.stdout, /removed/);
+    assert.match(readFileSync(f.log, 'utf8'), /^bootout /m);
+  } finally { f.cleanup(); }
+});
+
+test('SVC-UNINSTALL-RACE-1: job path swapped between print and bootout fails closed without bootout', () => {
+  const f = makeUninstallRaceFixture({
+    print2Options: { path: '/tmp/other-checkout/com.anima.garden-hub-dashboard.plist' },
+  });
+  try {
+    const result = f.uninstall();
+    assert.notEqual(result.status, 0, 'uninstall must fail closed when the loaded job path changes');
+    assert.match(result.stderr, /changed/i);
+    assert.match(result.stderr, /verify.*manual|manual.*verif/i);
+    assert.match(result.stderr, /plist not removed/i);
+    assert.doesNotMatch(result.stdout, /removed/);
+    assert.doesNotMatch(readFileSync(f.log, 'utf8'), /^bootout /m, 'bootout must never be called');
+    assert.equal(readFileSync(f.agent, 'utf8'), 'original operator plist\n', 'plist must stay intact');
+  } finally { f.cleanup(); }
+});
+
+test('SVC-UNINSTALL-RACE-1: job program/arguments swapped between print and bootout fails closed without bootout', () => {
+  const f = makeUninstallRaceFixture({
+    print2Options: {
+      program: '/usr/local/bin/node',
+      args: ['/usr/local/bin/node', '/repo-b/tools/ghub-dashboard.mjs'],
+    },
+  });
+  try {
+    const result = f.uninstall();
+    assert.notEqual(result.status, 0, 'uninstall must fail closed when program/arguments change');
+    assert.match(result.stderr, /changed/i);
+    assert.match(result.stderr, /verify.*manual|manual.*verif/i);
+    assert.match(result.stderr, /plist not removed/i);
+    assert.doesNotMatch(result.stdout, /removed/);
+    assert.doesNotMatch(readFileSync(f.log, 'utf8'), /^bootout /m, 'bootout must never be called');
+    assert.equal(readFileSync(f.agent, 'utf8'), 'original operator plist\n', 'plist must stay intact');
+  } finally { f.cleanup(); }
+});
+
+test('SVC-UNINSTALL-RACE-2: on-disk plist replaced between print and bootout fails closed without bootout', () => {
+  const f = makeUninstallRaceFixture({ swapOnPrint2: 'regular' });
+  try {
+    const result = f.uninstall();
+    assert.notEqual(result.status, 0, 'uninstall must fail closed when on-disk plist is replaced');
+    assert.match(result.stderr, /changed/i);
+    assert.match(result.stderr, /plist not removed/i);
+    assert.doesNotMatch(result.stdout, /removed/);
+    assert.doesNotMatch(readFileSync(f.log, 'utf8'), /^bootout /m, 'bootout must never be called');
+    assert.equal(readFileSync(f.agent, 'utf8'), 'replacement plist before bootout\n', 'replacement plist must remain in place');
+  } finally { f.cleanup(); }
+});
+
+test('SVC-UNINSTALL-RACE-3: job disappearing before bootout fails closed without bootout', () => {
+  const uid = process.getuid();
+  const f = makeUninstallRaceFixture({
+    print2Status: 113,
+    print2Error: `Bad request.\nCould not find service "${LABEL}" in domain for user gui: ${uid}\n`,
+  });
+  try {
+    const result = f.uninstall();
+    assert.notEqual(result.status, 0, 'uninstall must fail closed when job disappears before bootout');
+    assert.match(result.stderr, /plist not removed/i);
+    assert.doesNotMatch(result.stdout, /removed/);
+    assert.doesNotMatch(readFileSync(f.log, 'utf8'), /^bootout /m, 'bootout must never be called');
+    assert.equal(readFileSync(f.agent, 'utf8'), 'original operator plist\n', 'plist must remain in place');
+  } finally { f.cleanup(); }
+});
+
+test('SVC-UNINSTALL-RACE-3: print error on re-verification before bootout fails closed without bootout', () => {
+  const f = makeUninstallRaceFixture({
+    print2Status: 13,
+    print2Error: 'Permission denied\n',
+  });
+  try {
+    const result = f.uninstall();
+    assert.notEqual(result.status, 0, 'uninstall must fail closed when re-verification print fails');
+    assert.match(result.stderr, /plist not removed/i);
+    assert.doesNotMatch(result.stdout, /removed/);
+    assert.doesNotMatch(readFileSync(f.log, 'utf8'), /^bootout /m, 'bootout must never be called');
+    assert.equal(readFileSync(f.agent, 'utf8'), 'original operator plist\n', 'plist must remain in place');
+  } finally { f.cleanup(); }
+});
+
+test('SVC-UNINSTALL-RACE-4: on-disk plist replaced after bootout before unlink fails closed and keeps replacement', () => {
+  const f = makeUninstallRaceFixture({ swapOnBootout: 'regular' });
+  try {
+    const result = f.uninstall();
+    assert.notEqual(result.status, 0, 'uninstall must fail closed when plist is replaced after bootout');
+    assert.match(result.stderr, /changed/i);
+    assert.match(result.stderr, /plist not removed/i);
+    assert.doesNotMatch(result.stdout, /removed/);
+    assert.equal(readFileSync(f.agent, 'utf8'), 'replacement plist after bootout\n', 'replacement plist must remain in place');
+  } finally { f.cleanup(); }
+});
+
+test('SVC-UNINSTALL-RACE-4: on-disk plist swapped to symlink after bootout before unlink fails closed and keeps symlink', () => {
+  const f = makeUninstallRaceFixture({ swapOnBootout: 'symlink' });
+  try {
+    const result = f.uninstall();
+    assert.notEqual(result.status, 0, 'uninstall must fail closed when plist is swapped to symlink after bootout');
+    assert.match(result.stderr, /changed/i);
+    assert.match(result.stderr, /plist not removed/i);
+    assert.doesNotMatch(result.stdout, /removed/);
+    assert.ok(lstatSync(f.agent).isSymbolicLink(), 'symlink must remain in place');
+    assert.equal(readlinkSync(f.agent), f.victim);
+    assert.equal(readFileSync(f.victim, 'utf8'), 'victim must remain unchanged\n');
+  } finally { f.cleanup(); }
+});
+
+test('SVC-UNINSTALL-RACE-5: volatile launchctl print fields changing still succeeds and removes the plist', () => {
+  const f = makeUninstallRaceFixture({
+    print1Options: {
+      activeCount: 1,
+      state: 'running',
+      runs: 1,
+      pid: 12345,
+      forks: 0,
+      execs: 1,
+      immediateReason: 'speculative',
+      lastExitCode: '(never exited)',
+    },
+    print2Options: {
+      activeCount: 0,
+      state: 'waiting',
+      runs: 4,
+      pid: 54321,
+      forks: 2,
+      execs: 4,
+      immediateReason: 'ipc (mach)',
+      lastExitCode: '0',
+    },
+  });
+  try {
+    const result = f.uninstall();
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(existsSync(f.agent), false, 'plist should be removed when only volatile fields changed');
+    assert.match(result.stdout, /removed/);
+    assert.match(readFileSync(f.log, 'utf8'), /^bootout /m);
   } finally { f.cleanup(); }
 });
