@@ -18,9 +18,9 @@ body is the intent of record.
 
 ## Gate-scaffolded tasks (verbatim from `orca issue open 72`)
 
-- [ ] Write a failing regression test that reproduces the bug (this is the success criterion)
-- [ ] Fix the bug until the regression test passes
-- [ ] Run the full suite
+- [x] Write a failing regression test that reproduces the bug (this is the success criterion) - the RED suite in `17c7e42`.
+- [x] Fix the bug until the regression test passes - GREEN on `2411cc4` and `7d55bc6`.
+- [ ] Run the full suite - not run: the delegated scope excludes `npm test` (it builds the server). The focused suites are recorded below.
 
 ## Planned tasks
 
@@ -89,13 +89,17 @@ body is the intent of record.
 - [x] Confirm by test that reads leave the source file byte-identical and that a
   dropped-only session has no row (EVL-016..018): all three hold, EVL-016 now
   including the CLI `tail` in the same store.
-- [ ] Add `tools/ghub-log-contract.test.mjs` to the `npm test` list in
-  `package.json` **with the GREEN commit**: the suite is deliberately red on this
-  branch, and adding it earlier would make every other change's `npm test` fail.
-- [ ] Run the focused cases and the complete `npm test` suite; record the actual
-  results, including anything that fails.
-- [ ] Run `orca verify event-log-contract-72` and the repo gates; report their
-  real outcome.
+- [x] Add `tools/ghub-log-contract.test.mjs` to the `npm test` list in
+  `package.json`: done in `505470a`, after the GREEN commits, so the list never
+  carried a red suite. The contract file is now the second entry, next to
+  `tools/ghub-log.test.mjs`, and it is the only `tools/*.test.mjs` file the list
+  did not have (26 of 26 listed).
+- [x] Run the focused cases and record the actual results: see "Measured on the
+  final commit" below. The complete `npm test` was **not** run - the delegated
+  scope excludes it (it builds the server), so no `npm test` figure exists for
+  this branch.
+- [x] Run `orca verify event-log-contract-72`: PASS, 19/19 scenarios, execution
+  verified, on the final head `47ca74b`.
 
 ## Measured on the RED commit (17c7e42)
 
@@ -189,6 +193,96 @@ body is the intent of record.
 - EVL-016..018: historical records counted, never repaired; sessions stay
   page-level.
 - EVL-019: no unvalidated surface presented as confirmed events.
+
+## Measured on the final commit (47ca74b, origin/main merged in)
+
+- `47ca74b` merges `origin/main` (`3a53dda`, #76 service re-verify) into
+  `rina/issue-72-event-contract` with a normal merge commit, no rebase and no
+  conflict. The merge brought `README.md`, `tools/ghub-service.test.mjs` and
+  `tools/service/ghub-service.sh`; none of them touches the event contract.
+  The remote could not be fetched from this host (no ssh identity), so
+  `origin/main` is the ref as fetched at 2026-12-15 09:58 local, `3a53dda`.
+- `node --test tools/ghub-log-contract.test.mjs tools/ghub-log.test.mjs
+  tools/ghub-log-tail.test.mjs tools/ghub-sessions.test.mjs
+  tools/ghub-dashboard.test.mjs` -> 107 tests, 107 pass, 0 fail.
+- `node --test tools/ghub-dashboard-slice2.test.mjs
+  tools/ghub-dashboard-slice2-boundaries.test.mjs
+  tools/ghub-dashboard-slice2-review.test.mjs
+  tools/ghub-dashboard-slice2-ui.test.mjs tools/ghub-dashboard-client.test.mjs
+  tools/ghub-dashboard-firstrun.test.mjs tools/ghub-dashboard-startup.test.mjs`
+  -> 124 tests, 124 pass, 0 fail with a short `TMPDIR`. With the inherited
+  session `TMPDIR` the same run is 119 pass, 5 fail, all five FIRST-RUN-1..5,
+  all five in `server.listen(socketPath)` with EINVAL: that TMPDIR is longer
+  than the 104-byte unix-socket path limit on macOS. It is a property of the
+  caller's TMPDIR, not of the change; the same five pass with `TMPDIR=/tmp/...`.
+- `node --test tools/ghub-service.test.mjs tools/ghub-service-lock-race.test.mjs`
+  -> 88 tests, 88 pass, 0 fail: the suites the merge touched.
+- `npx vitest run tests/event-log-contract-72/orca.test.ts --maxWorkers=1
+  --no-file-parallelism` -> 20 tests, 20 pass, 0 fail (executed by `orca verify`).
+- `orca verify event-log-contract-72` -> PASS, 19 of 19 scenarios, coverage
+  100 %, `execution_verified: true`, outcome green, source head `47ca74b`,
+  runner vitest 5.0.4 on Node v26.5.0, no uncovered scenarios, no reasons.
+- The complete `npm test` was not run (delegated scope: it builds the server),
+  so the branch has no full-suite figure. `npm test` now includes the contract
+  file, and every scenario of it passes on its own and through `orca verify`.
+
+## Review of the implementation (final pass)
+
+Looked at the partial-line cursor in `pageEvents`, the total-bytes bound in
+`readEventsDetailed`, the scope of the loss the panel reports, and privacy.
+
+- **Partial-line cursor.** Over a 5-record store (3 valid, 1 oversized, 1
+  invalid) `events + dropped` equals the number of records for every
+  `maxBytes` 1..800 x `chunkBytes` 4096/100/7 x `limit` 1/2/50, with no
+  duplicate event and every sequence terminating; the same holds for a
+  two-file store and a store with an unterminated tail, `maxBytes` 1..900.
+  A forged cursor naming `invalid`, an unknown cause, `null`, an unknown
+  file, a negative offset or an offset past the end is refused as
+  `invalid cursor`; the pre-change boolean `skip: true` cursor is read as
+  `cut-short` with the count still pending, so the record it continues is
+  counted once by the page that finishes it.
+- **Total byte bound.** Over 40 random mixed stores x 8 bounds from 1 byte to
+  1 MiB: `records + dropped.truncated` is the number of valid records,
+  `dropped.invalid` and `dropped.oversized` are exact, the newest record is
+  always the one retained, and the bound is exceeded only when it holds exactly
+  one record - the documented exception, which the per-record ceiling still
+  caps at 4096 bytes.
+- **Scope - one defect found and fixed (`5eb69fd`).** The panel appends the
+  rows of every page it loads, so the rows on screen are one range made of
+  several pages, while each `/api/events` answer's `dropped` covers only the
+  page it answered. The status line was rebuilt from the current page alone, so
+  loading a page that dropped nothing replaced it with "Events shown newest
+  first." over rows an earlier page had withheld records from. The withheld
+  count and causes now accumulate across pages and restart with the first page.
+  The new case in `tools/ghub-dashboard-slice2-ui.test.mjs` was red on
+  `7d55bc6` ("Events shown newest first." after the second page) and the suite
+  is now 35 tests, 35 pass, 0 fail.
+- **Privacy.** The new response fields are a count and fixed reason words;
+  `/api/events` still maps every event through `safeEvent` (ts, type, agent,
+  project) and nothing else; the rejection message names the size and the limit
+  and never the payload (EVL-004, EVL-006); the CLI warning names the count and
+  the reasons only; the cursor carries a file name, an offset and a cause, so no
+  payload, agent or project name travels in it.
+
+### Outstanding findings (reported, not fixed here)
+
+1. `scanLines`, new in this change, opens a log with a plain
+   `openSync(path, 'r')`, so a planted symlink named like a monthly log is
+   followed; `createEventLogTailReader` in the same file refuses a non-regular
+   file (`lstat` + `O_NOFOLLOW`) and `pageEvents` follows a link today too.
+   Nothing but validated records can be returned and no content is echoed, but
+   the "a planted link must not become a read" rule the tail reader states is
+   not applied to the detailed or paged reader. The detailed reader followed
+   links before this change as well (`readFileSync`), and the spec keeps the
+   source of each reader as it is, so it was left alone.
+2. The readers still treat one record shape differently: a trailing line with
+   no delimiter is returned by `readEventsDetailed` (as it always was), left
+   unread by the tail reader, and counted as `unfinished-write` by
+   `pageEvents`. The design records the first two as inherited behaviour, and
+   EVL-010 pins the third.
+3. Seen while running, unrelated to this change: FIRST-RUN-1..5 in
+   `tools/ghub-dashboard-firstrun.test.mjs` fail with EINVAL when the inherited
+   TMPDIR is longer than the macOS unix-socket path limit.
 
 ## Out of scope
 
