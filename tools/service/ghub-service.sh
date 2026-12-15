@@ -502,33 +502,215 @@ job_is_confirmed_absent() {
   esac
 }
 
+# Fingerprint the on-disk plist (with O_NOFOLLOW + fstatSync + sha256) and,
+# when mode is "job", the normalized launchctl print job definition (ignoring
+# volatile runtime counters such as pid, runs, and state).
+uninstall_fingerprint() {
+  local node="$1" agent="$2" mode="$3" expected_agent_fp="${4:-}"
+  "${node}" -e '
+    const fs = require("node:fs");
+    const crypto = require("node:crypto");
+
+    function parseLaunchctlPrint(text) {
+      const scalarKeys = new Set([
+        "path",
+        "type",
+        "program",
+        "working directory",
+        "stdout path",
+        "stderr path",
+        "properties",
+      ]);
+      const scalars = Object.create(null);
+      for (const k of scalarKeys) scalars[k] = "";
+      const args = [];
+      const env = [];
+      let block = null;
+      let depth = 0;
+      for (const rawLine of text.split(/\r?\n/)) {
+        const trimmed = rawLine.trim();
+        if (!trimmed) continue;
+        if (block !== null) {
+          if (trimmed === "}") {
+            depth -= 1;
+            if (depth <= 0) { block = null; depth = 0; }
+            continue;
+          }
+          if (trimmed.endsWith("{")) {
+            depth += 1;
+            continue;
+          }
+          if (depth === 1) {
+            if (block === "arguments") args.push(trimmed);
+            else if (block === "environment") env.push(trimmed);
+          }
+          continue;
+        }
+        if (/^[^=\s][^=]*=\s*\{$/.test(trimmed)) {
+          const key = trimmed.slice(0, trimmed.indexOf("=")).trim();
+          if (key === "arguments" || key === "environment") {
+            block = key;
+            depth = 1;
+          } else if (key.startsWith("gui/") || key.startsWith("user/") || key.startsWith("system/")) {
+            // Outer service header; keep parsing fields inside it.
+          } else {
+            block = "other";
+            depth = 1;
+          }
+          continue;
+        }
+        const eq = trimmed.indexOf("=");
+        if (eq > 0) {
+          const key = trimmed.slice(0, eq).trim();
+          const val = trimmed.slice(eq + 1).trim();
+          if (scalarKeys.has(key)) scalars[key] = val;
+        }
+      }
+      env.sort();
+      return {
+        path: scalars["path"],
+        type: scalars["type"],
+        program: scalars["program"],
+        arguments: args,
+        workingDirectory: scalars["working directory"],
+        stdoutPath: scalars["stdout path"],
+        stderrPath: scalars["stderr path"],
+        environment: env,
+        properties: scalars["properties"],
+      };
+    }
+
+    function fingerprintFile(filePath) {
+      const flags = fs.constants;
+      if (typeof flags.O_NOFOLLOW !== "number") {
+        throw new Error("O_NOFOLLOW is unavailable");
+      }
+      let lst;
+      try {
+        lst = fs.lstatSync(filePath, { bigint: true });
+      } catch (err) {
+        if (err && err.code === "ENOENT") return { state: "absent" };
+        throw err;
+      }
+      if (lst.isSymbolicLink()) {
+        let target = "";
+        try { target = fs.readlinkSync(filePath); } catch (_) {}
+        return { state: "symlink", dev: String(lst.dev), ino: String(lst.ino), target };
+      }
+      if (!lst.isFile()) {
+        return { state: "nonfile", dev: String(lst.dev), ino: String(lst.ino), mode: String(lst.mode) };
+      }
+      const fd = fs.openSync(filePath, flags.O_RDONLY | flags.O_NOFOLLOW);
+      try {
+        const st = fs.fstatSync(fd, { bigint: true });
+        if (!st.isFile()) {
+          return { state: "nonfile", dev: String(st.dev), ino: String(st.ino), mode: String(st.mode) };
+        }
+        const sha256 = crypto.createHash("sha256").update(fs.readFileSync(fd)).digest("hex");
+        return {
+          state: "file",
+          dev: String(st.dev),
+          ino: String(st.ino),
+          size: String(st.size),
+          nlink: String(st.nlink),
+          mode: String(st.mode & 0o7777n),
+          sha256,
+        };
+      } finally {
+        fs.closeSync(fd);
+      }
+    }
+
+    const mode = process.argv[1];
+    const agent = process.argv[2];
+    const expectedAgentFp = process.argv[3] || "";
+    if (mode === "file") {
+      process.stdout.write(JSON.stringify(fingerprintFile(agent)) + "\n");
+    } else if (mode === "job") {
+      const printText = fs.readFileSync(0, "utf8");
+      const job = parseLaunchctlPrint(printText);
+      const agentFp = fingerprintFile(agent);
+      if (expectedAgentFp && JSON.stringify(agentFp) !== expectedAgentFp) {
+        process.exit(2);
+      }
+      const reportedFp = job.path && job.path !== agent ? fingerprintFile(job.path) : null;
+      process.stdout.write(JSON.stringify({ job, agent: agentFp, reportedPath: reportedFp }) + "\n");
+    } else {
+      throw new Error("unknown fingerprint mode: " + mode);
+    }
+  ' "${mode}" "${agent}" "${expected_agent_fp}"
+}
+
 cmd_uninstall() {
   require_home
-  local agent uid target print_status print_output
+  local agent uid target node print_status print_output
+  local initial_agent_fp initial_job_fp recheck_status recheck_output recheck_job_fp current_agent_fp
   agent="$(agent_path)"
   command -v launchctl >/dev/null 2>&1 ||
     die "launchctl is unavailable; plist not removed; verify job state before manual removal"
   uid="$(id -u)" || die "cannot determine user id; plist not removed"
+  node="$(command -v node 2>/dev/null || true)"
+  case "${node}" in
+    /*) [ -x "${node}" ] || die "node is not executable (${node}); plist not removed; verify job state before manual removal" ;;
+    *) die "cannot find node on PATH; plist not removed; verify job state before manual removal" ;;
+  esac
   target="gui/${uid}/${LABEL}"
 
   # The job state and the plist are read and removed under the lock: a second
   # run must not remove a plist that this one is still deciding about.
   acquire_lock
 
+  initial_agent_fp="$(uninstall_fingerprint "${node}" "${agent}" file)" ||
+    die "cannot fingerprint ${agent}; plist not removed; verify state manually"
+
   print_status=0
   print_output="$(LC_ALL=C launchctl print "${target}" 2>&1)" || print_status=$?
   if [ "${print_status}" -eq 0 ]; then
+    initial_job_fp="$(printf '%s' "${print_output}" | uninstall_fingerprint "${node}" "${agent}" job "${initial_agent_fp}")" ||
+      die "plist or loaded job changed during uninstall; plist not removed; verify state manually"
+
+    recheck_status=0
+    recheck_output="$(LC_ALL=C launchctl print "${target}" 2>&1)" || recheck_status=$?
+    if [ "${recheck_status}" -ne 0 ]; then
+      die "loaded job changed before bootout (launchctl print exited ${recheck_status}); plist not removed; verify state manually"
+    fi
+    recheck_job_fp="$(printf '%s' "${recheck_output}" | uninstall_fingerprint "${node}" "${agent}" job)" ||
+      die "cannot re-verify loaded job before bootout; plist not removed; verify state manually"
+    if [ "${recheck_job_fp}" != "${initial_job_fp}" ]; then
+      die "loaded job or plist changed between print and bootout; plist not removed; verify state manually"
+    fi
+
+    # launchctl bootout gui/<uid>/<label> targets the service label (and
+    # bootout gui/<uid> <service-path> also parses Label from the plist and
+    # unloads any loaded job with that label regardless of its loaded path).
+    # Re-verifying the job and plist fingerprints immediately before bootout
+    # narrows the replacement window, but a concurrent external replacement in
+    # the residual gap between the re-check and bootout cannot be closed
+    # atomically by launchctl.
     launchctl bootout "${target}" >/dev/null 2>&1 ||
       die "launchctl bootout failed; plist not removed; verify job state before manual removal"
   elif ! job_is_confirmed_absent "${print_status}" "${print_output}" "${uid}"; then
     die "launchctl could not establish job state; plist not removed; verify before manual removal"
   fi
-  if [ -f "${agent}" ]; then
-    rm -f "${agent}"
-    echo "removed ${agent}"
-  else
-    echo "not installed: ${agent}"
+
+  current_agent_fp="$(uninstall_fingerprint "${node}" "${agent}" file)" ||
+    die "cannot re-verify ${agent} before removal; plist not removed; verify state manually"
+  if [ "${current_agent_fp}" != "${initial_agent_fp}" ]; then
+    die "plist changed before removal; plist not removed; verify state manually"
   fi
+
+  case "${initial_agent_fp}" in
+    '{"state":"absent"}')
+      echo "not installed: ${agent}"
+      ;;
+    '{"state":"file",'*)
+      rm -f "${agent}"
+      echo "removed ${agent}"
+      ;;
+    *)
+      die "${agent} is not a regular file; plist not removed; verify state manually"
+      ;;
+  esac
 }
 
 cmd_status() {
