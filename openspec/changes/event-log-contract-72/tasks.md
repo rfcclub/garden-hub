@@ -95,7 +95,7 @@ body is the intent of record.
   `tools/ghub-log.test.mjs`, and it is the only `tools/*.test.mjs` file the list
   did not have (26 of 26 listed).
 - [x] Run the focused cases and record the actual results: see "Measured on the
-  final commit" below. The complete `npm test` was **not** run - the delegated
+  merged branch" below. The complete `npm test` was **not** run - the delegated
   scope excludes it (it builds the server), so no `npm test` figure exists for
   this branch.
 - [x] Run `orca verify event-log-contract-72`: PASS, 19/19 scenarios, execution
