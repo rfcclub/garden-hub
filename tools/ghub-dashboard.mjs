@@ -664,8 +664,7 @@ export function createDashboardServer(options = {}) {
     if (!tokenMatches(req.headers.authorization, transportToken)) {
       return { status: 401, error: 'Unauthorized', extra: { 'WWW-Authenticate': 'Bearer' } };
     }
-    if (originHeader !== undefined
-      && (typeof originHeader !== 'string' || normalizedOrigin(originHeader) !== originOf(host))) {
+    if (typeof originHeader !== 'string' || normalizedOrigin(originHeader) !== originOf(host)) {
       return { status: 403, error: 'Forbidden' };
     }
     return null;
@@ -686,6 +685,9 @@ export function createDashboardServer(options = {}) {
       try {
         if (readRoute.kind === 'list') {
           return json(res, 200, transportHost.listReceipts());
+        }
+        if (readRoute.kind === 'questions') {
+          return json(res, 200, transportHost.listQuestions());
         }
         const receipt = transportHost.getReceipt(readRoute.commandId);
         if (!receipt) return json(res, 404, { error: 'Not found' });

@@ -489,6 +489,10 @@ test('TRANSPORT-20: receipt reads require the token and refuse a foreign origin'
         headers: { authorization: `Bearer ${TOKEN}`, origin: 'http://127.0.0.1:9999' },
       });
       assert.equal(foreignOrigin.status, 403, `GET ${path} must refuse a foreign origin`);
+      const missingOrigin = await http(running.socketPath, path, {
+        headers: { authorization: `Bearer ${TOKEN}` },
+      });
+      assert.equal(missingOrigin.status, 403, `GET ${path} must refuse a missing origin`);
     }
     const authorized = await http(running.socketPath, '/api/transport/commands', {
       headers: { authorization: `Bearer ${TOKEN}`, origin: ORIGIN },

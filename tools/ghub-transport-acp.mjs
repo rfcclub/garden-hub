@@ -7,6 +7,8 @@
 //   peer.request(method, params) -> Promise<result>
 //   peer.notify(method, params)
 //   peer.onMessage(handler)      - agent notifications (session updates)
+//   peer.onRequest(handler)      - agent requests (permission questions);
+//                                  the handler returns the result to send back
 //   peer.close()
 //
 // A real harness process supplies a stdio peer; the tests substitute a replay
@@ -21,6 +23,10 @@
 //   session/prompt        -> { stopReason }
 //   session/update        -> notification { sessionId, update: { sessionUpdate, ... } }
 //   session/cancel        -> notification
+//   session/request_permission
+//                         -> agent request { sessionId, toolCall, options }
+//                            answered with { outcome: { outcome: "selected", optionId } }
+//                            or { outcome: { outcome: "cancelled" } }
 //
 // A turn's end comes from the protocol's own completion: the stopReason of
 // the session/prompt response. Session updates that report a turn end are
@@ -42,8 +48,18 @@ const ACP_CAPABILITIES = {
     'session-prompt': true,
     'session-cancel': true,
     'session-update': true,
+    'session-request-permission': true,
   },
 };
+
+// Permission requests are the harness's own questions, not session updates.
+// Only the option ids the harness offered may be selected, and only by the
+// explicit answer command.
+const PERMISSION_METHOD = 'session/request_permission';
+const QUESTION_ID_PATTERN = /^q-[A-Za-z0-9._-]{1,120}$/;
+const QUESTION_OPTION_KIND = /^(allow|reject)[a-z0-9_-]{0,31}$/;
+const MAX_QUESTION_FIELD = 256;
+const MAX_QUESTION_OPTION_NAME = 500;
 
 // ACP session/update kinds that state a session or turn outcome. These are
 // the only updates this adapter projects as a status; every other update is
@@ -89,7 +105,8 @@ function requireSessionId(value) {
  */
 export function createAcpAdapter({ peer, now = () => new Date() } = {}) {
   if (!peer || typeof peer.request !== 'function' || typeof peer.notify !== 'function'
-    || typeof peer.onMessage !== 'function' || typeof peer.close !== 'function') {
+    || typeof peer.onMessage !== 'function' || typeof peer.close !== 'function'
+    || (peer.onRequest !== undefined && typeof peer.onRequest !== 'function')) {
     throw new TransportError('invalid-adapter', 'ACP adapter needs a peer with request, notify, onMessage and close');
   }
 
@@ -106,6 +123,12 @@ export function createAcpAdapter({ peer, now = () => new Date() } = {}) {
   let protocolVersion = null;
   let lastEventAt = null;
   let eventsSeen = 0;
+  // Permission questions the harness has asked and the hub has not answered
+  // yet. Each is a protocol request awaiting a response: the question is
+  // visible, but it is not a state the hub inferred, and it is never silently
+  // answered.
+  const questions = new Map();
+  let questionSequence = 0;
 
   function observedAt() {
     const value = typeof now === 'function' ? now() : now;
@@ -139,7 +162,7 @@ export function createAcpAdapter({ peer, now = () => new Date() } = {}) {
     const namedSessionId = typeof message.params.sessionId === 'string' && message.params.sessionId.trim() !== ''
       ? message.params.sessionId.trim()
       : null;
-    const eventSessionId = namedSessionId ?? (sessions.size === 1 ? sessionId : null);
+    const eventSessionId = namedSessionId ?? soleSessionId();
     const mapped = STATUS_BY_UPDATE.get(updateKind);
     const projectedStatus = mapped === undefined ? null : mapped;
     const event = projectTransportEvent({
@@ -153,7 +176,99 @@ export function createAcpAdapter({ peer, now = () => new Date() } = {}) {
     if (projectedStatus) emitStatus(projectedStatus);
   }
 
+  // The only session the harness has reported, or null when there are none or
+  // several. Derived from `sessions` itself so a fallback never depends on the
+  // newest-id variable kept for diagnostics.
+  function soleSessionId() {
+    if (sessions.size !== 1) return null;
+    const [only] = sessions;
+    return typeof only === 'string' ? only : null;
+  }
+
+  function questionSessionId(params) {
+    const named = typeof params?.sessionId === 'string' && params.sessionId.trim() !== ''
+      ? params.sessionId.trim()
+      : null;
+    const selected = named ?? soleSessionId();
+    return typeof selected === 'string' ? selected.slice(0, MAX_QUESTION_FIELD) : null;
+  }
+
+  function questionOptions(params) {
+    if (!Array.isArray(params?.options) || params.options.length === 0) {
+      throw new TransportError('invalid-request', 'ACP permission request has no options');
+    }
+    const seen = new Set();
+    const options = [];
+    for (const entry of params.options) {
+      if (!isObject(entry)) {
+        throw new TransportError('invalid-request', 'ACP permission option must be an object');
+      }
+      const optionId = typeof entry.optionId === 'string' ? entry.optionId.trim() : '';
+      const kind = typeof entry.kind === 'string' ? entry.kind.trim() : '';
+      if (optionId === '' || optionId.length > MAX_QUESTION_FIELD || !QUESTION_OPTION_KIND.test(kind)) {
+        throw new TransportError('invalid-request', 'ACP permission option is invalid');
+      }
+      if (seen.has(optionId)) {
+        throw new TransportError('invalid-request', 'ACP permission options repeat an optionId');
+      }
+      seen.add(optionId);
+      const option = { optionId, kind };
+      if (typeof entry.name === 'string' && entry.name.trim() !== '') {
+        option.name = entry.name.trim().slice(0, MAX_QUESTION_OPTION_NAME);
+      }
+      options.push(option);
+    }
+    return options;
+  }
+
+  function newQuestionId() {
+    questionSequence += 1;
+    return `q-${questionSequence}`;
+  }
+
+  // An agent-initiated JSON-RPC request. Only the permission method is
+  // supported; anything else is refused so the peer does not leave a request
+  // hanging. The returned promise resolves when the hub answers.
+  function onPeerRequest(message) {
+    if (!started || stopped) {
+      return Promise.reject(new TransportError('invalid-state', 'ACP adapter is not started'));
+    }
+    if (!isObject(message) || typeof message.method !== 'string') {
+      return Promise.reject(new TransportError('invalid-request', 'Agent request must be an object'));
+    }
+    if (message.method !== PERMISSION_METHOD) {
+      return Promise.reject(new TransportError('unsupported-request', `Unsupported agent request: ${message.method}`));
+    }
+    if (!isObject(message.params)) {
+      return Promise.reject(new TransportError('invalid-request', 'ACP permission request needs params'));
+    }
+    let options;
+    try {
+      options = questionOptions(message.params);
+    } catch (error) {
+      return Promise.reject(error);
+    }
+    const id = newQuestionId();
+    const question = {
+      id,
+      kind: 'permission',
+      sessionId: questionSessionId(message.params),
+      toolCallId: typeof message.params.toolCall?.toolCallId === 'string'
+        && message.params.toolCall.toolCallId.trim() !== ''
+        ? message.params.toolCall.toolCallId.trim().slice(0, MAX_QUESTION_FIELD)
+        : null,
+      options,
+      observedAt: observedAt(),
+    };
+    return new Promise((resolve) => {
+      questions.set(id, { ...question, resolve });
+    });
+  }
+
   peer.onMessage(onPeerMessage);
+  // A peer that cannot carry agent requests (an older transport) leaves the
+  // adapter read-only for questions instead of pretending they are handled.
+  if (typeof peer.onRequest === 'function') peer.onRequest(onPeerRequest);
 
   return {
     capabilities: ACP_CAPABILITIES,
@@ -185,6 +300,12 @@ export function createAcpAdapter({ peer, now = () => new Date() } = {}) {
       try {
         await peer.close();
       } finally {
+        // A stopped adapter cannot answer, so resolve every outstanding
+        // permission request as cancelled instead of leaving it hanging.
+        for (const question of questions.values()) {
+          question.resolve({ outcome: { outcome: 'cancelled' } });
+        }
+        questions.clear();
         emitStatus('stopped');
       }
     },
@@ -215,8 +336,7 @@ export function createAcpAdapter({ peer, now = () => new Date() } = {}) {
         const requestedSessionId = typeof params?.sessionId === 'string' && params.sessionId.trim() !== ''
           ? params.sessionId.trim()
           : null;
-        const turnSessionId = requestedSessionId
-          ?? (sessions.size === 1 ? sessionId : null);
+        const turnSessionId = requestedSessionId ?? soleSessionId();
         const result = await peer.request(method, params);
         if (!isObject(result) || typeof result.stopReason !== 'string' || result.stopReason.trim() === '') {
           throw new TransportError('invalid-response', 'ACP session/prompt response is missing stopReason');
@@ -264,6 +384,36 @@ export function createAcpAdapter({ peer, now = () => new Date() } = {}) {
       return () => statusHandlers.delete(handler);
     },
 
+    pendingQuestions() {
+      return [...questions.values()].map((question) => ({
+        id: question.id,
+        kind: question.kind,
+        sessionId: question.sessionId,
+        toolCallId: question.toolCallId,
+        options: question.options.map((option) => ({ ...option })),
+        observedAt: question.observedAt,
+      }));
+    },
+
+    answerQuestion(questionId, optionId) {
+      if (typeof questionId !== 'string' || !QUESTION_ID_PATTERN.test(questionId)
+        || typeof optionId !== 'string' || optionId.trim() === '') {
+        throw new TransportError('invalid-option', 'Question id and option id must be non-empty strings');
+      }
+      const question = questions.get(questionId);
+      if (!question) {
+        throw new TransportError('unknown-question', 'No pending question has that id');
+      }
+      const selected = optionId.trim();
+      if (!question.options.some((option) => option.optionId === selected)) {
+        throw new TransportError('invalid-option', 'Option was not offered for this question');
+      }
+      questions.delete(questionId);
+      const result = { outcome: { outcome: 'selected', optionId: selected } };
+      question.resolve(result);
+      return result;
+    },
+
     diagnostics() {
       return {
         adapter: 'acp',
@@ -275,6 +425,7 @@ export function createAcpAdapter({ peer, now = () => new Date() } = {}) {
         sessions: [...sessions],
         eventsSeen,
         lastEventAt,
+        pendingQuestions: questions.size,
         capabilities: ACP_CAPABILITIES,
       };
     },
@@ -289,6 +440,7 @@ export function createAcpAdapter({ peer, now = () => new Date() } = {}) {
  */
 export function createReplayPeer({ responses = {}, notifications = [] } = {}) {
   const handlers = new Set();
+  const requestHandlers = new Set();
   const calls = [];
   let closed = false;
   let notificationIndex = 0;
@@ -323,8 +475,22 @@ export function createReplayPeer({ responses = {}, notifications = [] } = {}) {
       handlers.add(handler);
       return () => handlers.delete(handler);
     },
+    onRequest(handler) {
+      requestHandlers.add(handler);
+      return () => requestHandlers.delete(handler);
+    },
     close() {
       closed = true;
+    },
+    // Test driver: deliver an agent-initiated request (one that expects a
+    // response) through the same inbound-request path a real transport uses.
+    requestFromAgent(method, params) {
+      calls.push({ kind: 'agent-request', method, params });
+      if (requestHandlers.size === 0) {
+        return Promise.reject(new TransportError('unsupported-request', `No handler for ${method}`));
+      }
+      const [handler] = requestHandlers;
+      return handler({ jsonrpc: '2.0', id: `agent-${calls.length}`, method, params });
     },
     // Test driver: deliver the next captured notification on demand.
     deliverNext,
