@@ -14,7 +14,7 @@
 //   BLOCKER_REPORTED, INSIGHT_PROPOSED, HANDOFF_WRITTEN
 
 import { randomUUID } from 'node:crypto';
-import { openSync, writeSync, readSync, fstatSync, statSync, lstatSync, realpathSync, readdirSync, readFileSync, mkdirSync, closeSync, constants as fsConstants } from 'node:fs';
+import { openSync, writeSync, readSync, fstatSync, statSync, lstatSync, realpathSync, readdirSync, mkdirSync, closeSync, constants as fsConstants } from 'node:fs';
 import { join, basename, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -146,29 +146,151 @@ function writeSyncAll(fd, str) {
 
 // --- read / tail ---
 
-export function readEventsDetailed(dir) {
-  let files = [];
+// How many bytes of records the detailed read may hold. A bound of its own,
+// separate from the per-record ceiling: the detailed reader keeps whole
+// records in memory, so a per-record ceiling does nothing for its peak, and
+// the age of the store must not decide how much memory a read costs. It is
+// spent on the newest records, so `readEvents`, `tailEvents` and the CLI tail
+// go on returning the newest events, as they did before there was a bound.
+//
+// Measured on a 5.3 MiB store (20k events, 271-275-byte lines, Node v26.5.0):
+// the whole store was 20000 records held in 6.6 MiB of heap; the bound keeps
+// the newest 3813 in 1.3 MiB. It is a memory bound, not a time bound: the
+// reader still parses and schema-checks every record, and that check is most
+// of what it costs (38.7 ms to parse that store, 70.0 ms to parse and
+// validate it, in the same run; 70-90 ms for the whole bounded read against
+// 39-47 ms for the parse-only read it replaces). 1 MiB is the sessions window
+// of #67, chosen by measurement there.
+export const MAX_DETAILED_READ_BYTES = 1024 * 1024;
+// The detailed reader reads in chunks of this size, so its memory is decided
+// by the bound and the per-record ceiling, never by the size of one file.
+const DETAILED_READ_CHUNK_BYTES = 64 * 1024;
+
+// `unreadable` is every record the read did not return, whatever the cause,
+// and `dropped` says what each cause cost. A result is complete only when both
+// are empty, so no caller can certify a read it did not finish.
+function detailedResult(records, dropped) {
+  const unreadable = dropped.invalid + dropped.oversized + dropped.truncated;
+  const incomplete_reasons = [];
+  if (dropped.invalid > 0) incomplete_reasons.push('invalid-record');
+  if (dropped.oversized > 0) incomplete_reasons.push('oversized-record');
+  if (dropped.truncated > 0) incomplete_reasons.push('truncated');
+  return { records, unreadable, dropped, incomplete_reasons };
+}
+
+// Read one monthly file in bounded chunks and hand every complete line to
+// `onLine` as text plus its byte length, or say `onOversized` when the line
+// passed the ceiling. A line that sits inside one chunk is handed on straight
+// from that chunk, so the common case copies nothing; only a line that
+// straddles a chunk boundary is assembled, in one buffer reused for the whole
+// file. A line past `maxLineBytes` is not buffered at all: its bytes are
+// discarded and it is reported once, at its delimiter, so one huge line cannot
+// decide the reader's memory. A trailing fragment without a delimiter still
+// ends a line, which is what readEventsDetailed has always done with one, and
+// empty lines are skipped.
+function scanLines(path, maxLineBytes, onLine, onOversized) {
+  const fd = openSync(path, 'r');
+  try {
+    const chunk = Buffer.allocUnsafe(DETAILED_READ_CHUNK_BYTES);
+    const lineBuf = Buffer.allocUnsafe(maxLineBytes + 1);
+    let length = 0; // bytes of the current line already carried over
+    let oversized = false;
+    const endLine = () => {
+      if (oversized) onOversized();
+      else if (length > 0) onLine(lineBuf.toString('utf8', 0, length), length);
+      length = 0;
+      oversized = false;
+    };
+    for (;;) {
+      const n = readSync(fd, chunk, 0, chunk.length, null);
+      if (n <= 0) break;
+      const filled = chunk.subarray(0, n);
+      let from = 0;
+      while (from < n) {
+        const at = filled.indexOf(NEWLINE, from);
+        const to = at === -1 ? n : at;
+        // A whole line inside this chunk: hand it on without a copy.
+        const inChunk = at !== -1 && to > from && length === 0 && !oversized && to - from <= maxLineBytes;
+        if (to > from && !inChunk && !oversized) {
+          const take = to - from;
+          if (length + take > maxLineBytes) {
+            oversized = true;
+            length = 0;
+          } else {
+            filled.copy(lineBuf, length, from, to);
+            length += take;
+          }
+        }
+        if (at === -1) break;
+        if (inChunk) onLine(filled.toString('utf8', from, to), to - from);
+        else endLine();
+        from = at + 1;
+      }
+    }
+    endLine();
+  } finally {
+    closeSync(fd);
+  }
+}
+
+// The detailed read: every monthly file, records in the order they were
+// written, with the same schema check and the same per-record ceiling the
+// bounded readers apply. A record one of them rejects is not returned here
+// either - it is counted, with its cause - and `incomplete_reasons` carries
+// the same reason words the sessions page uses, so a partial read cannot be
+// presented as the whole history.
+//
+// The total it may hold is its own bound (`maxTotalBytes`), spent on the
+// newest records: a record too old to fit is counted in `dropped.truncated`
+// instead of being kept, so memory stops following the size of the store
+// while a tail stays a tail. At least the newest record is kept, so a bound
+// smaller than one record still returns something and says it was cut. No
+// line it rejects is rewritten, truncated or deleted.
+export function readEventsDetailed(dir, { maxTotalBytes = MAX_DETAILED_READ_BYTES } = {}) {
+  if (!Number.isSafeInteger(maxTotalBytes) || maxTotalBytes < 1) throw new Error('invalid maxTotalBytes');
+  const dropped = { invalid: 0, oversized: 0, truncated: 0 };
+  let files;
   try {
     files = readdirSync(dir).filter((f) => /^events-\d{4}-\d{2}\.jsonl$/.test(f)).sort();
   } catch {
-    return { records: [], unreadable: 0 }; // store does not exist yet
+    return detailedResult([], dropped); // store does not exist yet
   }
-  const records = [];
-  let unreadable = 0;
-  for (const f of files) {
-    const content = readFileSync(join(dir, f), 'utf8');
-    for (const line of content.split('\n')) {
-      if (!line) continue;
-      try {
-        records.push(JSON.parse(line));
-      } catch {
-        // Corrupt line: skipped on read (append-only: it cannot be repaired),
-        // but counted so callers can surface it instead of claiming completeness.
-        unreadable += 1;
-      }
+  // The window of records the read holds: kept[head..] are the newest ones.
+  // Bytes are measured the way the ceiling measures a line - the serialized
+  // bytes, the newline delimiter not counted.
+  const kept = [];
+  let head = 0;
+  let held = 0;
+  const considerLine = (text, bytes) => {
+    let parsed;
+    try {
+      parsed = JSON.parse(text);
+    } catch {
+      dropped.invalid += 1;
+      return;
     }
-  }
-  return { records, unreadable };
+    if (validateEvent(parsed) !== null) { dropped.invalid += 1; return; }
+    kept.push({ record: parsed, bytes });
+    held += bytes;
+    // A record too old for the bound is dropped from the front and counted,
+    // never silently lost. The newest record always stays, so a bound below
+    // one record's size still answers with that record and a truncation.
+    while (held > maxTotalBytes && kept.length - head > 1) {
+      held -= kept[head].bytes;
+      kept[head] = null; // release it: the window no longer holds it
+      head += 1;
+      dropped.truncated += 1;
+    }
+    // The dropped prefix is released as it grows, so the bookkeeping follows
+    // the window and not the store.
+    if (head > 4096 && head * 2 >= kept.length) {
+      kept.splice(0, head);
+      head = 0;
+    }
+  };
+  const considerOversized = () => { dropped.oversized += 1; };
+  for (const f of files) scanLines(join(dir, f), MAX_EVENT_LINE_BYTES, considerLine, considerOversized);
+  return detailedResult(kept.slice(head).map((item) => item.record), dropped);
 }
 
 export function readEvents(dir) {
