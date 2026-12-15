@@ -220,8 +220,10 @@ body is the intent of record.
 - `npx vitest run tests/event-log-contract-72/orca.test.ts --maxWorkers=1
   --no-file-parallelism` -> 20 tests, 20 pass, 0 fail (executed by `orca verify`).
 - `orca verify event-log-contract-72` -> PASS, 19 of 19 scenarios, coverage
-  100 %, `execution_verified: true`, outcome green, source head `47ca74b`,
-  runner vitest 5.0.4 on Node v26.5.0, no uncovered scenarios, no reasons.
+  100 %, `execution_verified: true`, outcome green, runner vitest 5.0.4 on
+  Node v26.5.0, no uncovered scenarios, no reasons. Run on the code head
+  `47ca74b` and again on the final head `40db028`, which changes only this
+  file; both recorded 19/19.
 - The complete `npm test` was not run (delegated scope: it builds the server),
   so the branch has no full-suite figure. `npm test` now includes the contract
   file, and every scenario of it passes on its own and through `orca verify`.
