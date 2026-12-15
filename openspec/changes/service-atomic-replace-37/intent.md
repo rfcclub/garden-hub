@@ -23,7 +23,7 @@ Address items 1, 2 and 3 of issue #37 (follow-up to the launchd service PR #15).
 
 ## Current Context
 
-Item 4 (a time-of-check gap between `launchctl print` and `bootout`) and item 5 (no real-launchd round trip) stay as known limits: this change is confined to one host with no real login session, and claiming a round trip that was never run would be worse than leaving the item open. Item 4's window is now inside the lock but the launchd job can still change under it, which the README states.
+Item 4 (a time-of-check gap between `launchctl print` and `bootout`) and item 5 (no real-launchd round trip) stay as known limits for this change: it is confined to one host with no real login session, and claiming a round trip that was never run would be worse than leaving the item open. Item 4's window is now inside the lock but the launchd job can still change under it, which the README states. Item 4 was taken up afterwards in `openspec/changes/service-uninstall-recheck-37`, which re-reads the job state after a failed `bootout`; item 5 stays open.
 
 ## Scope
 

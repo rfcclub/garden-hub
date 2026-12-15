@@ -16,13 +16,14 @@ const DEFAULT_PORT = '47820';
 
 // The uninstall fixture has its own HOME and launchctl. It cannot control a
 // real launchd job; the marker models whether the fake job remains loaded.
-function makeUninstallFixture({ bootoutStatus = 0, loaded = true, missingLaunchctl = false, printStatus = '', printError = '' } = {}) {
+function makeUninstallFixture({ bootoutStatus = 0, bootoutUnloads = false, loaded = true, missingLaunchctl = false, printStatus = '', printError = '', laterPrintStatus = '', laterPrintError = '' } = {}) {
   const root = mkdtempSync(join(tmpdir(), 'ghub-uninstall-test-'));
   const home = join(root, 'home');
   const agentDir = join(home, 'Library', 'LaunchAgents');
   const agent = join(agentDir, `${LABEL}.plist`);
   const bin = join(root, 'bin');
   const marker = join(root, 'job-loaded');
+  const bootoutSeen = join(root, 'bootout-seen');
   const log = join(root, 'launchctl.log');
   mkdirSync(agentDir, { recursive: true });
   mkdirSync(bin, { recursive: true });
@@ -37,9 +38,19 @@ function makeUninstallFixture({ bootoutStatus = 0, loaded = true, missingLaunchc
       'printf "%s\\n" "$*" >> "$GHUB_TEST_LAUNCHCTL_LOG"',
       'case "$1" in',
       '  bootout)',
-      '    if [ "$GHUB_TEST_BOOTOUT_STATUS" -eq 0 ]; then /bin/rm -f "$GHUB_TEST_JOB_MARKER"; fi',
+      '    if [ "$GHUB_TEST_BOOTOUT_STATUS" -eq 0 ] || [ "$GHUB_TEST_BOOTOUT_UNLOADS" -eq 1 ]; then',
+      '      /bin/rm -f "$GHUB_TEST_JOB_MARKER"; fi',
+      '    # Signal that a bootout has been attempted, so the reads after it can',
+      '    # model a job state that changed between the query and the unload.',
+      '    : > "$GHUB_TEST_BOOTOUT_SEEN"',
       '    exit "$GHUB_TEST_BOOTOUT_STATUS" ;;',
       '  print)',
+      '    if [ -f "$GHUB_TEST_BOOTOUT_SEEN" ] && [ -n "$GHUB_TEST_LATER_PRINT_STATUS" ]; then',
+      '      if [ -n "$GHUB_TEST_LATER_PRINT_ERROR" ]; then',
+      '        printf "%s\\n" "$GHUB_TEST_LATER_PRINT_ERROR" >&2',
+      '      fi',
+      '      exit "$GHUB_TEST_LATER_PRINT_STATUS"',
+      '    fi',
       '    if [ -n "$GHUB_TEST_PRINT_STATUS" ]; then printf "%s\\n" "$GHUB_TEST_PRINT_ERROR" >&2; exit "$GHUB_TEST_PRINT_STATUS"; fi',
       '    [ -f "$GHUB_TEST_JOB_MARKER" ] && exit 0',
       '    printf "Bad request.\\nCould not find service \\\"%s\\\" in domain for user gui: %s\\n" "${2##*/}" "$GHUB_TEST_UID" >&2',
@@ -61,6 +72,10 @@ function makeUninstallFixture({ bootoutStatus = 0, loaded = true, missingLaunchc
     GHUB_TEST_LAUNCHCTL_LOG: log,
     GHUB_TEST_JOB_MARKER: marker,
     GHUB_TEST_BOOTOUT_STATUS: String(bootoutStatus),
+    GHUB_TEST_BOOTOUT_UNLOADS: bootoutUnloads ? '1' : '0',
+    GHUB_TEST_BOOTOUT_SEEN: bootoutSeen,
+    GHUB_TEST_LATER_PRINT_STATUS: String(laterPrintStatus),
+    GHUB_TEST_LATER_PRINT_ERROR: laterPrintError,
     GHUB_TEST_PRINT_STATUS: String(printStatus),
     GHUB_TEST_PRINT_ERROR: printError,
     GHUB_TEST_UID: String(process.getuid()),
@@ -129,6 +144,44 @@ test('SVC-UNINSTALL-3: unknown bootout failure keeps the plist and fails', () =>
   try {
     const result = f.uninstall();
     assert.notEqual(result.status, 0);
+    assert.equal(readFileSync(f.agent, 'utf8'), 'operator plist\n');
+    assert.doesNotMatch(result.stdout, /removed/);
+    assert.match(result.stderr, /bootout/i);
+  } finally { f.cleanup(); }
+});
+
+// Item 4 of #37: the job state can change between `launchctl print` and
+// `launchctl bootout`. If the job disappeared in that window, bootout fails
+// with "no such process" even though the end state the operator asked for is
+// already true. Re-read the state instead of reporting a failure that did not
+// happen; only a job that is still there keeps the plist.
+test('SVC-UNINSTALL-9: a job that vanished before bootout is confirmed absent, not a failure', () => {
+  const f = makeUninstallFixture({ bootoutStatus: 3, bootoutUnloads: true });
+  try {
+    const result = f.uninstall();
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(existsSync(f.marker), false, 'the fake job is gone');
+    assert.equal(existsSync(f.agent), false, 'a confirmed-absent job leaves no plist');
+    assert.match(result.stdout, /removed/);
+  } finally { f.cleanup(); }
+});
+
+test('SVC-UNINSTALL-10: a bootout that fails while the job remains still keeps the plist', () => {
+  const f = makeUninstallFixture({ bootoutStatus: 3, bootoutUnloads: false });
+  try {
+    const result = f.uninstall();
+    assert.notEqual(result.status, 0, 'a job that is still loaded is not removed');
+    assert.equal(readFileSync(f.agent, 'utf8'), 'operator plist\n');
+    assert.doesNotMatch(result.stdout, /removed/);
+    assert.match(result.stderr, /bootout/i);
+  } finally { f.cleanup(); }
+});
+
+test('SVC-UNINSTALL-11: an unreadable second read is not treated as absence', () => {
+  const f = makeUninstallFixture({ bootoutStatus: 3, laterPrintStatus: 13, laterPrintError: 'Permission denied' });
+  try {
+    const result = f.uninstall();
+    assert.notEqual(result.status, 0, 'an unreadable state is not evidence of absence');
     assert.equal(readFileSync(f.agent, 'utf8'), 'operator plist\n');
     assert.doesNotMatch(result.stdout, /removed/);
     assert.match(result.stderr, /bootout/i);

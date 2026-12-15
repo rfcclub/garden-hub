@@ -444,10 +444,17 @@ asserts rather than compared to one recorded string, so a change of prefix or
 spacing does not require a patch; a message naming another job or another user,
 any other exit status, or no `launchctl` at all leaves any existing plist in
 place and reports an error. An operator who has independently verified that the
-job is absent may remove a leftover plist manually. The launchd job can still
-change between the state query and the removal; that window is narrowed by the
-lock but not closed. `status` takes no lock and reports `job: unknown` if
-launchctl cannot establish whether the job is loaded.
+job is absent may remove a leftover plist manually.
+
+When `bootout` fails, `uninstall` asks for the job state a second time instead of
+reporting the failure: the job may have stopped on its own between the first
+query and the unload, and `bootout` then fails with "no such process" for a state
+the operator already asked for. Only a confirmed absence is accepted on the
+second read; a job that is still loaded keeps the plist. The state can still
+change between that second read and the removal, and between the first query and
+the unload itself, so this narrows the window rather than closing it: the lock
+serialises this script only. `status` takes no lock and reports `job: unknown`
+if launchctl cannot establish whether the job is loaded.
 
 ## Channel conversation controls
 
