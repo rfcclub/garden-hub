@@ -99,7 +99,8 @@ body is the intent of record.
   scope excludes it (it builds the server), so no `npm test` figure exists for
   this branch.
 - [x] Run `orca verify event-log-contract-72`: PASS, 19/19 scenarios, execution
-  verified, on the final head `47ca74b`.
+  verified, on the merged head `2d981cf` and again after this file's own
+  docs-only edits.
 
 ## Measured on the RED commit (17c7e42)
 
@@ -194,9 +195,9 @@ body is the intent of record.
   page-level.
 - EVL-019: no unvalidated surface presented as confirmed events.
 
-## Measured on the final commit (47ca74b, origin/main merged in)
+## Measured on the merged branch (`2d981cf` merged `origin/main`; docs after it)
 
-- `47ca74b` merges `origin/main` (`3a53dda`, #76 service re-verify) into
+- `2d981cf` merges `origin/main` (`3a53dda`, #76 service re-verify) into
   `rina/issue-72-event-contract` with a normal merge commit, no rebase and no
   conflict. The merge brought `README.md`, `tools/ghub-service.test.mjs` and
   `tools/service/ghub-service.sh`; none of them touches the event contract.
@@ -221,9 +222,8 @@ body is the intent of record.
   --no-file-parallelism` -> 20 tests, 20 pass, 0 fail (executed by `orca verify`).
 - `orca verify event-log-contract-72` -> PASS, 19 of 19 scenarios, coverage
   100 %, `execution_verified: true`, outcome green, runner vitest 5.0.4 on
-  Node v26.5.0, no uncovered scenarios, no reasons. Run on the code head
-  `47ca74b` and again on the final head `40db028`, which changes only this
-  file; both recorded 19/19.
+  Node v26.5.0, no uncovered scenarios, no reasons. Run on the merged head
+  `2d981cf` and again after this file's docs-only edits; both recorded 19/19.
 - The complete `npm test` was not run (delegated scope: it builds the server),
   so the branch has no full-suite figure. `npm test` now includes the contract
   file, and every scenario of it passes on its own and through `orca verify`.
