@@ -772,13 +772,21 @@ export function createDashboardServer(options = {}) {
       return json(res, 200, { repositories: github.repositories() });
     }
 
+    const githubErrorPayload = (error, inputMessage) => {
+      if (error instanceof GithubInputError) return { error: inputMessage };
+      if (error && (error.reason === 'rate-limited' || error.reason === 'auth-failed')) {
+        return { error: 'GitHub data unavailable', reason: error.reason };
+      }
+      return { error: 'GitHub data unavailable' };
+    };
+
     if (url.pathname === '/api/github/milestones') {
       const names = url.searchParams.getAll('repo');
       if (names.length !== 1) return json(res, 400, { error: 'Invalid repository' });
       return void github.milestones(names[0]).then(
         result => json(res, 200, result),
         error => json(res, error instanceof GithubInputError ? error.status : 503,
-          { error: error instanceof GithubInputError ? 'Invalid repository' : 'GitHub data unavailable' }),
+          githubErrorPayload(error, 'Invalid repository')),
       );
     }
 
@@ -788,7 +796,7 @@ export function createDashboardServer(options = {}) {
       return void github.project(names[0]).then(
         result => json(res, 200, result),
         error => json(res, error instanceof GithubInputError ? error.status : 503,
-          { error: error instanceof GithubInputError ? 'Invalid repository' : 'GitHub data unavailable' }),
+          githubErrorPayload(error, 'Invalid repository')),
       );
     }
 
@@ -799,7 +807,7 @@ export function createDashboardServer(options = {}) {
       return void github.review(names[0], numbers[0]).then(
         result => json(res, 200, result),
         error => json(res, error instanceof GithubInputError ? error.status : 503,
-          { error: error instanceof GithubInputError ? 'Invalid request' : 'GitHub data unavailable' }),
+          githubErrorPayload(error, 'Invalid request')),
       );
     }
 
@@ -839,16 +847,29 @@ export function createDashboardServer(options = {}) {
       if (page.error) return json(res, 400, { error: 'Invalid page' });
       try {
         const result = pageEvents(store, { limit: page.limit, cursor: page.cursor });
+        // `source: 'available'` keeps its meaning - the store could be read -
+        // and the loss the page scanned travels next to it: a range with a
+        // record the reader withheld is not reported as complete.
         return json(res, 200, {
           source: 'available',
           events: result.events.map((event) => safeEvent(event, config)),
           next: result.cursor ?? null,
+          dropped: result.dropped,
+          incomplete_reasons: result.incomplete_reasons,
         });
       } catch (error) {
         if (error instanceof Error && error.message === 'invalid cursor') {
           return json(res, 400, { error: 'Invalid page' });
         }
-        return json(res, 200, { source: 'unavailable', events: [], next: null });
+        // Nothing was read, so no loss was measured: `dropped` is null rather
+        // than 0, which would read as a complete range.
+        return json(res, 200, {
+          source: 'unavailable',
+          events: [],
+          next: null,
+          dropped: null,
+          incomplete_reasons: ['source-unavailable'],
+        });
       }
     }
 

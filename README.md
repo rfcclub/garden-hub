@@ -302,6 +302,29 @@ the selected head; a pull-request description is not an approval. The changed
 files request asks for 100 rows and a full page or pagination makes intent
 unavailable because uniqueness cannot be established.
 
+When GitHub responds with a rate limit (`429`, rate-limit `403`, or an active
+cooldown/low-quota pause) or rejected credentials (`401`), `/api/github/*`
+routes return `503` with a coarse, secret-free `reason` (`rate-limited` or
+`auth-failed`) and partial Review responses include that reason in
+`incompleteReasons`. The Project, Review, and Milestone views surface those
+reasons distinctly while keeping previously cached data visible as stale.
+
+#### Project and Review browser verification
+
+`tools/ghub-dashboard-browser.test.mjs` runs an automated end-to-end check in
+headless Chrome via the Chrome DevTools Protocol against a loopback
+`createDashboardServer` (Floor -> Project -> repository switch -> Review ->
+inert XSS rendering -> rate-limited stale refresh -> desktop and mobile layout).
+Run it directly with:
+
+```sh
+node --test tools/ghub-dashboard-browser.test.mjs
+```
+
+Set `CHROME_PATH` if your Chrome or Chromium executable is not in a standard
+macOS/Linux location; when no browser executable is installed, the test skips
+with an explicit reason.
+
 ### Endpoints
 
 - `GET /api/sessions` - the read-only session list (slice 1). Requires `Authorization: Bearer <token>`; see "Sessions" below.
@@ -437,17 +460,28 @@ is gone is taken over. The lock excludes another run of this script only, not
 an editor or an unrelated tool, so the destination is still checked immediately
 before the rename. A writer can still change the path after that check.
 
-`uninstall` unloads a loaded job before removing its plist. It also removes a
-leftover plist when `launchctl` exits 113 and its message says that this exact
-job cannot be found in this user's gui domain. The wording is read for what it
-asserts rather than compared to one recorded string, so a change of prefix or
-spacing does not require a patch; a message naming another job or another user,
-any other exit status, or no `launchctl` at all leaves any existing plist in
-place and reports an error. An operator who has independently verified that the
-job is absent may remove a leftover plist manually. The launchd job can still
-change between the state query and the removal; that window is narrowed by the
-lock but not closed. `status` takes no lock and reports `job: unknown` if
-launchctl cannot establish whether the job is loaded.
+`uninstall` unloads a loaded job before removing its plist. When a job is
+loaded, it captures a fingerprint of the normalized job definition from
+`launchctl print` (ignoring volatile runtime counters such as `pid`, `runs`,
+and `state`) together with the on-disk plist identity (device, inode, size,
+link count, mode, and SHA-256 digest via `O_NOFOLLOW`), re-verifies both
+immediately before `launchctl bootout`, and re-verifies the on-disk plist
+identity again immediately before unlinking; if the job or plist changed, it
+fails closed without calling `bootout` or removing the plist and directs the
+operator to verify state manually. It also removes a leftover plist when
+`launchctl` exits 113 and its message says that this exact job cannot be found
+in this user's gui domain. The wording is read for what it asserts rather than
+compared to one recorded string, so a change of prefix or spacing does not
+require a patch; a message naming another job or another user, any other exit
+status, or no `launchctl` at all leaves any existing plist in place and reports
+an error. An operator who has independently verified that the job is absent may
+remove a leftover plist manually. Because `launchctl bootout` targets the
+service label (even `launchctl bootout gui/<uid> <service-path>` parses `Label`
+from the plist and unloads any loaded job with that label) and is not atomic
+with `launchctl print`, a concurrent external replacement in the residual gap
+between the final re-check and `bootout` or unlink is narrowed by the lock and
+fingerprint re-verification, but not closed. `status` takes no lock and reports
+`job: unknown` if launchctl cannot establish whether the job is loaded.
 
 ## Channel conversation controls
 
