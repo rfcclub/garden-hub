@@ -664,8 +664,7 @@ export function createDashboardServer(options = {}) {
     if (!tokenMatches(req.headers.authorization, transportToken)) {
       return { status: 401, error: 'Unauthorized', extra: { 'WWW-Authenticate': 'Bearer' } };
     }
-    if (originHeader !== undefined
-      && (typeof originHeader !== 'string' || normalizedOrigin(originHeader) !== originOf(host))) {
+    if (typeof originHeader !== 'string' || normalizedOrigin(originHeader) !== originOf(host)) {
       return { status: 403, error: 'Forbidden' };
     }
     return null;

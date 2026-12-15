@@ -359,6 +359,10 @@ test('PERMISSION-6: the question route is authenticated and the answer command i
       headers: { authorization: `Bearer ${TOKEN}`, origin: 'http://127.0.0.1:9999' },
     });
     assert.equal(foreign.status, 403);
+    const missingOrigin = await http(running.socketPath, '/api/transport/questions', {
+      headers: { authorization: `Bearer ${TOKEN}` },
+    });
+    assert.equal(missingOrigin.status, 403);
 
     const listed = await http(running.socketPath, '/api/transport/questions', {
       headers: { authorization: `Bearer ${TOKEN}`, origin: ORIGIN },
