@@ -506,7 +506,7 @@ test('Project, Review, and Milestones UI distinguish rate-limited and auth-faile
         await waitFor(() => text(stale.doc, '#githubProjectStatus').includes('Updated'), 'initial Project');
         stale.advance(60_001);
         click(stale.doc, '#githubProjectRefresh');
-        await waitFor(() => /stale/i.test(text(stale.doc, '#githubProjectStatus')), 'stale Project failure');
+        await waitFor(() => !/Refreshing/i.test(text(stale.doc, '#githubProjectStatus')) && /stale/i.test(text(stale.doc, '#githubProjectStatus')), 'stale Project failure');
         assert.match(text(stale.doc, '#githubProjectStatus'), pattern);
         assert.match(text(stale.doc, '#githubProjectItems'), /Fixture issue/);
       } finally {
@@ -549,7 +549,7 @@ test('Project, Review, and Milestones UI distinguish rate-limited and auth-faile
         await waitFor(() => text(stale.doc, '#githubReviewStatus').includes('Updated'), 'initial Review');
         stale.advance(60_001);
         click(stale.doc, '#githubReviewRefresh');
-        await waitFor(() => /stale/i.test(text(stale.doc, '#githubReviewStatus')), 'stale Review failure');
+        await waitFor(() => !/Refreshing/i.test(text(stale.doc, '#githubReviewStatus')) && /stale/i.test(text(stale.doc, '#githubReviewStatus')), 'stale Review failure');
         assert.match(text(stale.doc, '#githubReviewStatus'), pattern);
         assert.ok(text(stale.doc, '#githubReviewContent').includes(HEAD));
       } finally {
@@ -586,7 +586,7 @@ test('Project, Review, and Milestones UI distinguish rate-limited and auth-faile
         await waitFor(() => text(stale.doc, '#overview-milestone-status').includes('Updated'), 'initial Milestones');
         stale.advance(60_001);
         click(stale.doc, '#overview-milestone-refresh');
-        await waitFor(() => /stale/i.test(text(stale.doc, '#overview-milestone-status')), 'stale Milestones failure');
+        await waitFor(() => !/Refreshing/i.test(text(stale.doc, '#overview-milestone-status')) && /stale/i.test(text(stale.doc, '#overview-milestone-status')), 'stale Milestones failure');
         assert.match(text(stale.doc, '#overview-milestone-status'), pattern);
         assert.match(text(stale.doc, '#overview-milestones'), /Milestone One/);
       } finally {

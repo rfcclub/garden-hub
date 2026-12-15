@@ -12,6 +12,8 @@ const MAX_DIFF_BYTES = 256 * 1024;
 const MAX_ROWS = 100;
 const MAX_IN_FLIGHT = 4;
 const TIMEOUT_MS = 10_000;
+const COARSE_REASONS = new Set(['rate-limited', 'auth-failed']);
+const transportReason = error => (error && COARSE_REASONS.has(error.reason) ? error.reason : null);
 
 export class GithubInputError extends Error {
   constructor(status) {
@@ -109,7 +111,7 @@ export function createGithubReader({ repositories, run }) {
 
   // Only a single matching changed intent file on the selected same-repository
   // head is sufficient. The PR description is never used as an intent source.
-  async function readIntent(repo, number, head, sourceRepo) {
+  async function readIntent(repo, number, head, sourceRepo, onReason) {
     const unavailable = { status: 'unavailable' };
     if (typeof sourceRepo !== 'string' || sourceRepo.toLowerCase() !== repo.toLowerCase()) return unavailable;
     try {
@@ -135,7 +137,11 @@ export function createGithubReader({ repositories, run }) {
       if (!/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(encoded)) return unavailable;
       const text = new TextDecoder('utf-8', { fatal: true }).decode(Buffer.from(encoded, 'base64'));
       return { status: 'available', sourcePath, head, text: text.slice(0, 12000), truncated: text.length > 12000 };
-    } catch { return unavailable; }
+    } catch (error) {
+      const reason = transportReason(error);
+      if (reason && onReason) onReason(reason);
+      return unavailable;
+    }
   }
 
   return {
@@ -194,14 +200,20 @@ export function createGithubReader({ repositories, run }) {
         const path = `repos/${repo}/pulls/${number}`;
         const { value: initial } = await readJson(api(path));
         const pr = prProjection(initial, number);
+        const failureReasons = new Set();
+        const noteReason = error => {
+          const reason = transportReason(error);
+          if (reason) failureReasons.add(reason);
+        };
         let rows = [], reviewsPartial = false;
         try {
           const result = await readJson(api(`${path}/reviews?per_page=100`));
           if (!Array.isArray(result.value)) throw new Error('unavailable');
           rows = result.value;
           reviewsPartial = result.linkPresent || rows.length >= MAX_ROWS;
-        } catch {
+        } catch (error) {
           // The PR identity is known, but its review list could not be read.
+          noteReason(error);
           reviewsPartial = true;
         }
         const reviews = [];
@@ -240,15 +252,15 @@ export function createGithubReader({ repositories, run }) {
           if (!recognizableDiff(result.text)) throw new Error('unavailable');
           diff = result.text;
           diffAvailable = true;
-        } catch { /* Expose only an unavailable state. */ }
-        let intent = pr.base ? await readIntent(repo, number, pr.head, initial.head?.repo?.full_name)
+        } catch (error) { noteReason(error); /* Expose only an unavailable state. */ }
+        let intent = pr.base ? await readIntent(repo, number, pr.head, initial.head?.repo?.full_name, reason => failureReasons.add(reason))
           : { status: 'unavailable' };
         let headChanged = null, baseChanged = null;
         try {
           const final = prProjection((await readJson(api(path))).value, number);
           headChanged = final.head !== pr.head;
           if (pr.base && final.base) baseChanged = final.base !== pr.base;
-        } catch { /* Unknown if the second metadata read fails. */ }
+        } catch (error) { noteReason(error); /* Unknown if the second metadata read fails. */ }
         // File listing and diff depend on both refs. Two matching observations
         // are a useful check but are not an atomic snapshot.
         if (headChanged !== false || baseChanged !== false) intent = { status: 'unavailable' };
@@ -268,6 +280,7 @@ export function createGithubReader({ repositories, run }) {
         else if (headChanged) incompleteReasons.push('head-changed');
         if (baseChanged === null) incompleteReasons.push('base-unverified');
         else if (baseChanged) incompleteReasons.push('base-changed');
+        for (const reason of failureReasons) incompleteReasons.push(reason);
         return { repo, ...pr, reviews, reviewsPartial, diff, diffAvailable, diffTruncated,
           headChanged, baseChanged, intent, complete: incompleteReasons.length === 0, incompleteReasons,
           fetchedAt: new Date().toISOString() };

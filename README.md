@@ -302,6 +302,29 @@ the selected head; a pull-request description is not an approval. The changed
 files request asks for 100 rows and a full page or pagination makes intent
 unavailable because uniqueness cannot be established.
 
+When GitHub responds with a rate limit (`429`, rate-limit `403`, or an active
+cooldown/low-quota pause) or rejected credentials (`401`), `/api/github/*`
+routes return `503` with a coarse, secret-free `reason` (`rate-limited` or
+`auth-failed`) and partial Review responses include that reason in
+`incompleteReasons`. The Project, Review, and Milestone views surface those
+reasons distinctly while keeping previously cached data visible as stale.
+
+#### Project and Review browser verification
+
+`tools/ghub-dashboard-browser.test.mjs` runs an automated end-to-end check in
+headless Chrome via the Chrome DevTools Protocol against a loopback
+`createDashboardServer` (Floor -> Project -> repository switch -> Review ->
+inert XSS rendering -> rate-limited stale refresh -> desktop and mobile layout).
+Run it directly with:
+
+```sh
+node --test tools/ghub-dashboard-browser.test.mjs
+```
+
+Set `CHROME_PATH` if your Chrome or Chromium executable is not in a standard
+macOS/Linux location; when no browser executable is installed, the test skips
+with an explicit reason.
+
 ### Endpoints
 
 - `GET /api/sessions` - the read-only session list (slice 1). Requires `Authorization: Bearer <token>`; see "Sessions" below.

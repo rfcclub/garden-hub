@@ -237,6 +237,19 @@
     return response.json();
   }
 
+  function githubFailureMessage(kind, error, stale) {
+    const reason = error?.reason;
+    const staleTail = kind === 'Milestones' ? 'showing stale milestones.' : 'showing stale data.';
+    const unavailTail = kind === 'Milestones' ? 'Milestones are unavailable.' : `${kind} is unavailable.`;
+    if (reason === 'rate-limited') {
+      return `GitHub rate limit reached · ${stale ? staleTail : unavailTail}`;
+    }
+    if (reason === 'auth-failed') {
+      return `GitHub authentication failed · ${stale ? staleTail : unavailTail}`;
+    }
+    return stale ? `Refresh failed · ${staleTail}` : unavailTail;
+  }
+
   async function fetchJSON(path, params = {}, timeoutMs = 0) {
     const url = new URL(path, window.location.origin);
     for (const [key, value] of Object.entries(params)) {
@@ -247,7 +260,16 @@
     try {
       const request = (async () => {
         const response = await fetch(url, { headers: { accept: 'application/json' }, signal: controller?.signal });
-        if (!response.ok) throw new Error('request failed');
+        if (!response.ok) {
+          const error = new Error('request failed');
+          try {
+            const body = await response.json();
+            if (body && (body.reason === 'rate-limited' || body.reason === 'auth-failed')) {
+              error.reason = body.reason;
+            }
+          } catch { /* ignore non-JSON error body */ }
+          throw error;
+        }
         return response.json();
       })();
       if (!controller) return await request;
@@ -415,10 +437,10 @@
       const status = (data.partial ? 'Incomplete milestones' : 'Updated') + ' · ' + (formatTime(data.fetchedAt) || 'time unavailable');
       overview.cached.set(repo, { data, status });
       if (overviewVisible() && overview.repo === repo) restoreMilestones();
-    } catch {
+    } catch (error) {
       if (overview.flights.get(repo) !== request) return;
       const data = overview.cached.get(repo)?.data || null;
-      overview.cached.set(repo, { data, status: data ? 'Refresh failed · showing stale milestones.' : 'Milestones are unavailable.' });
+      overview.cached.set(repo, { data, status: githubFailureMessage('Milestones', error, Boolean(data)) });
       if (overviewVisible() && overview.repo === repo) restoreMilestones();
     } finally {
       if (overview.flights.get(repo) === request) {
@@ -439,16 +461,19 @@
         const option = element('option', repo); option.value = repo; overviewRepo.append(option);
       }
       overview.reposLoaded = true;
+      const milestoneRefresh = $('#overview-milestone-refresh');
       if (!scope.repositories.length) {
         overviewRepo.append(element('option', 'No repositories configured'));
-        overviewRepo.disabled = true; overviewMilestoneStatus.textContent = 'No repositories configured.'; return;
+        overviewRepo.disabled = true; milestoneRefresh.disabled = true;
+        overviewMilestoneStatus.textContent = 'No repositories configured.'; return;
       }
-      overviewRepo.disabled = false; overview.repo = overviewRepo.value;
+      overviewRepo.disabled = false; milestoneRefresh.disabled = false; overview.repo = overviewRepo.value;
       void loadMilestones();
     } catch {
       if (overview.repoRequest === request && overviewVisible()) {
         overviewRepo.replaceChildren(element('option', 'Repositories unavailable'));
-        overviewRepo.disabled = true; overviewMilestoneStatus.textContent = 'Repositories are unavailable.';
+        overviewRepo.disabled = true; $('#overview-milestone-refresh').disabled = false;
+        overviewMilestoneStatus.textContent = 'Repositories are unavailable.';
       }
     } finally { if (overview.repoRequest === request) overview.repoRequest = null; }
   }
@@ -468,7 +493,7 @@
   $('#overview-milestone-refresh').addEventListener('click', () => {
     if (!overview.reposLoaded) void loadOverviewRepos(); else void loadMilestones(true);
   });
-  window.addEventListener('pagehide', () => { overview.active = false; stopOverview(); });
+  window.addEventListener('pagehide', () => { overview.active = false; stopOverview(); clearRefreshTimer(); });
   window.addEventListener('pageshow', event => {
     if (event.persisted && !overview.active) { overview.active = true; startOverview(); }
   });
@@ -648,18 +673,22 @@
         const option = element('option', repo); option.value = repo; repoSelect.append(option);
       }
       state.reposLoaded = true;
+      const projectRefresh = $('#githubProjectRefresh');
       if (!scope.repositories.length) {
         repoSelect.append(element('option', 'No repositories configured'));
         repoSelect.disabled = true;
+        projectRefresh.disabled = true;
         projectStatus.textContent = 'No repositories configured.';
         return;
       }
       repoSelect.disabled = false;
+      projectRefresh.disabled = false;
       state.repo = repoSelect.value;
       await loadProject();
     } catch {
       repoSelect.replaceChildren(element('option', 'Repositories unavailable'));
       repoSelect.disabled = true;
+      $('#githubProjectRefresh').disabled = false;
       projectStatus.textContent = 'Repositories are unavailable.';
     } finally { state.reposLoading = false; }
   }
@@ -727,9 +756,9 @@
       const status = (project.partial ? 'Partial data' : 'Updated') + ' · ' + (formatTime(project.fetchedAt) || 'time unavailable');
       state.projectCache.set(repo, { data: project, status });
       if (state.repo === repo) restoreProject();
-    } catch {
+    } catch (error) {
       const data = state.projectCache.get(repo)?.data || null;
-      const status = data ? 'Refresh failed · showing stale data.' : 'Project is unavailable.';
+      const status = githubFailureMessage('Project', error, Boolean(data));
       state.projectCache.set(repo, { data, status });
       if (state.repo === repo) restoreProject();
     } finally {
@@ -750,11 +779,20 @@
     reviewContent.replaceChildren();
     const summary = section(`Pull request #${review.number}`);
     summary.append(element('h2', review.title, 'review-title'), element('p', `${review.repo} · ${review.state}`, 'row-meta'));
+    if (review.titleTruncated) summary.append(element('p', 'Title truncated.', 'warning'));
     summary.append(element('p', `Head ${review.head}`, 'sha'));
     summary.append(element('p', `Base ${review.base || 'unknown'}`, 'sha'));
     if (review.headChanged === true || review.baseChanged === true) summary.append(element('p', 'The selected head or base changed during retrieval.', 'warning'));
     if (review.headChanged === null || review.baseChanged === null) summary.append(element('p', 'Head or base could not be verified after retrieval.', 'warning'));
-    if (review.body) summary.append(element('h3', 'PR description'), element('p', review.body, 'preserve-lines'));
+    if (review.bodyMissing) {
+      summary.append(element('p', 'PR description unavailable.', 'warning'));
+    } else if (review.body) {
+      summary.append(element('h3', 'PR description'));
+      if (review.bodyTruncated) summary.append(element('p', 'PR description truncated.', 'warning'));
+      summary.append(element('p', review.body, 'preserve-lines'));
+    } else if (review.bodyTruncated) {
+      summary.append(element('p', 'PR description truncated.', 'warning'));
+    }
     reviewContent.append(summary);
     const intent = section('Intent context');
     if (review.intent?.status === 'available') {
@@ -764,12 +802,14 @@
     } else intent.append(element('p', 'Intent context is unavailable.', 'meta'));
     reviewContent.append(intent);
     const reviews = section('Review history');
+    if (review.reviewsPartial) reviews.append(element('p', 'Review history is partial.', 'warning'));
     if (!review.reviews.length) reviews.append(element('p', 'No reviews available.', 'meta'));
     for (const item of review.reviews) {
       const row = element('article', undefined, 'review-row');
       row.append(element('h3', `${item.author || 'Unknown reviewer'} · ${item.state}`));
       const matches = item.matchesHead === true ? 'matches selected head' : item.matchesHead === false ? 'different from selected head' : 'match unknown';
-      row.append(element('p', `Commit ${item.commit || 'unknown'} · ${matches}`, 'sha'));
+      const submitted = formatTime(item.submittedAt) || 'time unknown';
+      row.append(element('p', `Commit ${item.commit || 'unknown'} · ${matches} · ${submitted}`, 'sha'));
       if (item.body) row.append(element('p', item.body, 'preserve-lines'));
       if (item.bodyTruncated) row.append(element('p', 'Review text truncated.', 'warning'));
       reviews.append(row);
@@ -821,9 +861,9 @@
       const status = label + ' · ' + (formatTime(review.fetchedAt) || 'time unavailable') + reason;
       state.reviewCache.set(key, { data: review, status });
       if (reviewKey() === key) restoreReview();
-    } catch {
+    } catch (error) {
       const data = state.reviewCache.get(key)?.data || null;
-      const status = data ? 'Refresh failed · showing stale data.' : 'Review is unavailable.';
+      const status = githubFailureMessage('Review', error, Boolean(data));
       state.reviewCache.set(key, { data, status });
       if (reviewKey() === key) restoreReview();
     } finally {

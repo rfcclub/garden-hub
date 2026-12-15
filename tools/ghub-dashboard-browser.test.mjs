@@ -266,7 +266,10 @@ test('headless Chrome CDP end-to-end: Floor -> Project -> repo switch -> Review 
     });
 
     await cdp.send('Page.navigate', { url: `${baseUrl}/` });
-    await cdp.waitForExpr(`Boolean(document.querySelector('[data-go="project"]'))`, 'Floor navigation');
+    await cdp.waitForExpr(
+      `document.querySelector('[data-go="floor"]')?.getAttribute('aria-current') === 'page'`,
+      'Floor initialized by app.js',
+    );
 
     // Open Project view
     await cdp.evaluate(`document.querySelector('[data-go="project"]').click()`);
@@ -337,7 +340,7 @@ test('headless Chrome CDP end-to-end: Floor -> Project -> repo switch -> Review 
     failRateLimited = true;
     await cdp.evaluate(`window.__clockOffset += 65000; document.querySelector('#githubReviewRefresh').click();`);
     await cdp.waitForExpr(
-      `/stale/i.test(document.querySelector('#githubReviewStatus')?.textContent || '')`,
+      `(() => { const s = document.querySelector('#githubReviewStatus')?.textContent || ''; return !/Refreshing/i.test(s) && /stale/i.test(s); })()`,
       'stale Review status after rate-limited refresh',
     );
     const staleStatus = await cdp.evaluate(`document.querySelector('#githubReviewStatus')?.textContent || ''`);

@@ -772,13 +772,21 @@ export function createDashboardServer(options = {}) {
       return json(res, 200, { repositories: github.repositories() });
     }
 
+    const githubErrorPayload = (error, inputMessage) => {
+      if (error instanceof GithubInputError) return { error: inputMessage };
+      if (error && (error.reason === 'rate-limited' || error.reason === 'auth-failed')) {
+        return { error: 'GitHub data unavailable', reason: error.reason };
+      }
+      return { error: 'GitHub data unavailable' };
+    };
+
     if (url.pathname === '/api/github/milestones') {
       const names = url.searchParams.getAll('repo');
       if (names.length !== 1) return json(res, 400, { error: 'Invalid repository' });
       return void github.milestones(names[0]).then(
         result => json(res, 200, result),
         error => json(res, error instanceof GithubInputError ? error.status : 503,
-          { error: error instanceof GithubInputError ? 'Invalid repository' : 'GitHub data unavailable' }),
+          githubErrorPayload(error, 'Invalid repository')),
       );
     }
 
@@ -788,7 +796,7 @@ export function createDashboardServer(options = {}) {
       return void github.project(names[0]).then(
         result => json(res, 200, result),
         error => json(res, error instanceof GithubInputError ? error.status : 503,
-          { error: error instanceof GithubInputError ? 'Invalid repository' : 'GitHub data unavailable' }),
+          githubErrorPayload(error, 'Invalid repository')),
       );
     }
 
@@ -799,7 +807,7 @@ export function createDashboardServer(options = {}) {
       return void github.review(names[0], numbers[0]).then(
         result => json(res, 200, result),
         error => json(res, error instanceof GithubInputError ? error.status : 503,
-          { error: error instanceof GithubInputError ? 'Invalid request' : 'GitHub data unavailable' }),
+          githubErrorPayload(error, 'Invalid request')),
       );
     }
 
