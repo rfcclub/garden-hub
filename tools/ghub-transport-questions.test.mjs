@@ -104,6 +104,35 @@ test('PERMISSION-1: an agent permission request stays pending until it is answer
   await adapter.stop();
 });
 
+test('PERMISSION-1b: a question that names no session falls back to the only session, and to none when ambiguous', async () => {
+  let sessionCount = 0;
+  const peer = replayPeer({
+    responses: { 'session/new': () => ({ sessionId: `sess-${++sessionCount}` }) },
+  });
+  const adapter = await startedAdapter(peer);
+  const { sessionId: _omitted, ...unnamedParams } = PERMISSION_PARAMS;
+
+  // Exactly one session is open, so an unnamed question is attributable to it
+  // without throwing.
+  const single = askPermission(peer, unnamedParams);
+  const [question] = adapter.pendingQuestions();
+  assert.equal(question.sessionId, 'sess-1');
+  adapter.answerQuestion(question.id, 'reject-once');
+  await single;
+
+  // With a second session open the provenance is ambiguous, so the id is
+  // omitted rather than mislabelled to the newest session.
+  await adapter.request('session/new', {});
+  const ambiguous = askPermission(peer, unnamedParams);
+  const [second] = adapter.pendingQuestions();
+  assert.equal(second.sessionId, null);
+  adapter.answerQuestion(second.id, 'reject-once');
+  await ambiguous;
+
+  assert.deepEqual(adapter.pendingQuestions(), []);
+  await adapter.stop();
+});
+
 test('PERMISSION-2: an invalid option does not consume the question; an unknown id is refused', async () => {
   const peer = replayPeer();
   const adapter = await startedAdapter(peer);

@@ -162,7 +162,7 @@ export function createAcpAdapter({ peer, now = () => new Date() } = {}) {
     const namedSessionId = typeof message.params.sessionId === 'string' && message.params.sessionId.trim() !== ''
       ? message.params.sessionId.trim()
       : null;
-    const eventSessionId = namedSessionId ?? (sessions.size === 1 ? sessionId : null);
+    const eventSessionId = namedSessionId ?? soleSessionId();
     const mapped = STATUS_BY_UPDATE.get(updateKind);
     const projectedStatus = mapped === undefined ? null : mapped;
     const event = projectTransportEvent({
@@ -176,12 +176,20 @@ export function createAcpAdapter({ peer, now = () => new Date() } = {}) {
     if (projectedStatus) emitStatus(projectedStatus);
   }
 
+  // The only session the harness has reported, or null when there are none or
+  // several. Derived from `sessions` itself so a fallback never depends on the
+  // newest-id variable kept for diagnostics.
+  function soleSessionId() {
+    if (sessions.size !== 1) return null;
+    const [only] = sessions;
+    return typeof only === 'string' ? only : null;
+  }
+
   function questionSessionId(params) {
     const named = typeof params?.sessionId === 'string' && params.sessionId.trim() !== ''
       ? params.sessionId.trim()
       : null;
-    const fallback = sessions.size === 1 ? sessionId : null;
-    const selected = named ?? fallback;
+    const selected = named ?? soleSessionId();
     return typeof selected === 'string' ? selected.slice(0, MAX_QUESTION_FIELD) : null;
   }
 
@@ -328,8 +336,7 @@ export function createAcpAdapter({ peer, now = () => new Date() } = {}) {
         const requestedSessionId = typeof params?.sessionId === 'string' && params.sessionId.trim() !== ''
           ? params.sessionId.trim()
           : null;
-        const turnSessionId = requestedSessionId
-          ?? (sessions.size === 1 ? sessionId : null);
+        const turnSessionId = requestedSessionId ?? soleSessionId();
         const result = await peer.request(method, params);
         if (!isObject(result) || typeof result.stopReason !== 'string' || result.stopReason.trim() === '') {
           throw new TransportError('invalid-response', 'ACP session/prompt response is missing stopReason');
