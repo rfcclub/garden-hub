@@ -14,7 +14,7 @@
 //   BLOCKER_REPORTED, INSIGHT_PROPOSED, HANDOFF_WRITTEN
 
 import { randomUUID } from 'node:crypto';
-import { openSync, writeSync, readSync, fstatSync, statSync, lstatSync, realpathSync, readdirSync, mkdirSync, closeSync, constants as fsConstants } from 'node:fs';
+import { openSync, writeSync, readSync, fstatSync, lstatSync, realpathSync, readdirSync, mkdirSync, closeSync, constants as fsConstants } from 'node:fs';
 import { join, basename, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -168,20 +168,79 @@ const DETAILED_READ_CHUNK_BYTES = 64 * 1024;
 
 // `unreadable` is every record the read did not return, whatever the cause,
 // and `dropped` says what each cause cost. A result is complete only when both
-// are empty, so no caller can certify a read it did not finish.
-function detailedResult(records, dropped) {
-  const unreadable = dropped.invalid + dropped.oversized + dropped.truncated;
+// are empty, so no caller can certify a read it did not finish. A log-named
+// entry that is not a regular file counts in `dropped.not_regular`: it was
+// not read, so whatever it held was not returned, and a read that skipped it
+// must not present itself as the whole store.
+//
+// `overBound` is the one case that withholds nothing: the bound cannot be
+// honoured because the newest record alone is larger than it, so the record is
+// kept whole and the read says the bound was passed. `dropped.truncated` stays
+// the count of records the bound withheld and is not inflated by a record the
+// caller received.
+function detailedResult(records, dropped, overBound = false) {
+  const unreadable = dropped.invalid + dropped.oversized + dropped.truncated + dropped.not_regular;
   const incomplete_reasons = [];
   if (dropped.invalid > 0) incomplete_reasons.push('invalid-record');
   if (dropped.oversized > 0) incomplete_reasons.push('oversized-record');
-  if (dropped.truncated > 0) incomplete_reasons.push('truncated');
-  return { records, unreadable, dropped, incomplete_reasons };
+  if (dropped.truncated > 0 || overBound) incomplete_reasons.push('truncated');
+  if (dropped.not_regular > 0) incomplete_reasons.push('not-regular-file');
+  return { records, unreadable, dropped, incomplete_reasons, overBound };
+}
+
+// Open a log for reading without following a link, and prove it is a regular
+// file before a byte is read. Three checks answer three different cases:
+//
+//  - lstat before the open refuses a link, a directory or a device by name,
+//    whether or not the link's target is itself a legitimate log;
+//  - lstat followed by open is still a race - the name can be swapped for a
+//    link in between - so O_NOFOLLOW makes the open itself refuse the link;
+//  - the fstat proves what was opened is a regular file, which is the check
+//    that holds when the name was swapped for something a plain open can reach
+//    without a link (a directory opens read-only on both targets).
+//
+// `{ fd }` is a log that may be read. `{ status: 'missing' }` is a name that
+// was gone by the time the reader got to it: nothing was skipped, so nothing
+// was omitted. `{ status: 'not-regular' }` is a log-named entry that is not a
+// regular file: deliberately not read, and the caller has to say so. Any other
+// failure to open a regular file is an error of the read and is thrown - a
+// file that exists and cannot be opened is not quietly counted as an omission.
+function openLogFile(path) {
+  let st;
+  try {
+    st = lstatSync(path);
+  } catch (err) {
+    if (err.code === 'ENOENT') return { status: 'missing' };
+    throw err;
+  }
+  if (!st.isFile()) return { status: 'not-regular' };
+  let fd;
+  try {
+    fd = openSync(path, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
+  } catch (err) {
+    if (err.code === 'ENOENT') return { status: 'missing' };
+    if (err.code === 'ELOOP') return { status: 'not-regular' }; // the name became a link
+    throw err;
+  }
+  let regular;
+  try {
+    regular = fstatSync(fd).isFile();
+  } catch (err) {
+    closeSync(fd);
+    throw err;
+  }
+  if (!regular) {
+    closeSync(fd);
+    return { status: 'not-regular' };
+  }
+  return { fd };
 }
 
 // Read one monthly file in bounded chunks and hand every complete line to
 // `onLine` as text plus its byte length, or say `onOversized` when the line
-// passed the ceiling. A line that sits inside one chunk is handed on straight
-// from that chunk, so the common case copies nothing; only a line that
+// passed the ceiling. Returns 'ok' for a file it read, or the status
+// `openLogFile` refused it with. A line that sits inside one chunk is handed
+// on straight from that chunk, so the common case copies nothing; only a line that
 // straddles a chunk boundary is assembled, in one buffer reused for the whole
 // file. A line past `maxLineBytes` is not buffered at all: its bytes are
 // discarded and it is reported once, at its delimiter, so one huge line cannot
@@ -189,7 +248,9 @@ function detailedResult(records, dropped) {
 // ends a line, which is what readEventsDetailed has always done with one, and
 // empty lines are skipped.
 function scanLines(path, maxLineBytes, onLine, onOversized) {
-  const fd = openSync(path, 'r');
+  const opened = openLogFile(path);
+  if (opened.status) return opened.status;
+  const fd = opened.fd;
   try {
     const chunk = Buffer.allocUnsafe(DETAILED_READ_CHUNK_BYTES);
     const lineBuf = Buffer.allocUnsafe(maxLineBytes + 1);
@@ -231,6 +292,7 @@ function scanLines(path, maxLineBytes, onLine, onOversized) {
   } finally {
     closeSync(fd);
   }
+  return 'ok';
 }
 
 // The detailed read: every monthly file, records in the order they were
@@ -244,11 +306,16 @@ function scanLines(path, maxLineBytes, onLine, onOversized) {
 // newest records: a record too old to fit is counted in `dropped.truncated`
 // instead of being kept, so memory stops following the size of the store
 // while a tail stays a tail. At least the newest record is kept, so a bound
-// smaller than one record still returns something and says it was cut. No
-// line it rejects is rewritten, truncated or deleted.
+// smaller than one record still returns something - and says the bound was
+// passed, because a read that holds more than its bound allowed cannot report
+// itself complete. No line it rejects is rewritten, truncated or deleted.
+//
+// A log-named entry that is not a regular file is not read either (see
+// openLogFile): it is counted in `dropped.not_regular` and named in
+// `incomplete_reasons`, so a skipped entry is never presented as a whole read.
 export function readEventsDetailed(dir, { maxTotalBytes = MAX_DETAILED_READ_BYTES } = {}) {
   if (!Number.isSafeInteger(maxTotalBytes) || maxTotalBytes < 1) throw new Error('invalid maxTotalBytes');
-  const dropped = { invalid: 0, oversized: 0, truncated: 0 };
+  const dropped = { invalid: 0, oversized: 0, truncated: 0, not_regular: 0 };
   let files;
   try {
     files = readdirSync(dir).filter((f) => /^events-\d{4}-\d{2}\.jsonl$/.test(f)).sort();
@@ -261,6 +328,9 @@ export function readEventsDetailed(dir, { maxTotalBytes = MAX_DETAILED_READ_BYTE
   const kept = [];
   let head = 0;
   let held = 0;
+  // True once the records held pass the bound and cannot be trimmed to fit:
+  // the newest record alone is larger than `maxTotalBytes`.
+  let overBound = false;
   const considerLine = (text, bytes) => {
     let parsed;
     try {
@@ -281,6 +351,11 @@ export function readEventsDetailed(dir, { maxTotalBytes = MAX_DETAILED_READ_BYTE
       head += 1;
       dropped.truncated += 1;
     }
+    // Still over the bound with one record left: the bound is smaller than
+    // the newest record, so it cannot be honoured. The record stays whole and
+    // the read says the bound was passed, instead of reporting a complete
+    // read that held more than the bound allowed.
+    if (held > maxTotalBytes) overBound = true;
     // The dropped prefix is released as it grows, so the bookkeeping follows
     // the window and not the store.
     if (head > 4096 && head * 2 >= kept.length) {
@@ -289,8 +364,14 @@ export function readEventsDetailed(dir, { maxTotalBytes = MAX_DETAILED_READ_BYTE
     }
   };
   const considerOversized = () => { dropped.oversized += 1; };
-  for (const f of files) scanLines(join(dir, f), MAX_EVENT_LINE_BYTES, considerLine, considerOversized);
-  return detailedResult(kept.slice(head).map((item) => item.record), dropped);
+  for (const f of files) {
+    // A name that was gone by the time it was opened is not an omission; one
+    // that is not a regular file is, and is counted.
+    if (scanLines(join(dir, f), MAX_EVENT_LINE_BYTES, considerLine, considerOversized) === 'not-regular') {
+      dropped.not_regular += 1;
+    }
+  }
+  return detailedResult(kept.slice(head).map((item) => item.record), dropped, overBound);
 }
 
 export function readEvents(dir) {
@@ -625,6 +706,8 @@ export function tailEvents(dir, options = {}) {
 //   unfinished-write  the last line has no delimiter yet (a write in flight)
 //   page-cut-short    the byte budget could not hold the record, so the rest
 //                     of it is discarded instead of being scanned again
+//   not-regular-file  a log-named entry that is not a regular file (a link, a
+//                     device, a directory) was not read
 //
 // A drop is counted once, at the point the record's fate is settled, and the
 // cursor carries the cause of the line it cut in half: a cause on the cursor
@@ -635,13 +718,15 @@ const PAGE_DROP_REASONS = {
   invalid: 'invalid-record',
   unfinished: 'unfinished-write',
   'cut-short': 'page-cut-short',
+  'not-regular': 'not-regular-file',
 };
 // Fixed order, so a page over the same range always names the same reasons in
 // the same sequence.
-const PAGE_DROP_CAUSES = ['oversized', 'invalid', 'unfinished', 'cut-short'];
+const PAGE_DROP_CAUSES = ['oversized', 'invalid', 'unfinished', 'cut-short', 'not-regular'];
 // The causes a cursor may carry: exactly the ones a page can be stopped in the
 // middle of. An invalid record is only ever counted once it is complete, so a
-// cursor naming that cause did not come from this reader and is refused.
+// cursor naming that cause did not come from this reader and is refused; so is
+// `not-regular`, which is a whole entry this reader never stops inside.
 const PAGE_SKIP_CAUSES = new Set(['oversized', 'unfinished', 'cut-short']);
 
 // Read bounded pages from recently modified monthly files, newest records
@@ -651,11 +736,24 @@ export function pageEvents(dir, { limit = 50, cursor = null, maxBytes = 65536, c
       !Number.isInteger(maxBytes) || maxBytes < 1 ||
       !Number.isInteger(chunkBytes) || chunkBytes < 1 ||
       !Number.isInteger(maxLineBytes) || maxLineBytes < 1) throw new Error('invalid page options');
-  const files = readdirSync(dir)
-    .filter(f => /^events-\d{4}-\d{2}\.jsonl$/.test(f))
-    .map(file => ({ file, modified: statSync(join(dir, file), { bigint: true }).mtimeNs }))
-    .sort((a, b) => a.modified === b.modified ? b.file.localeCompare(a.file) : a.modified > b.modified ? -1 : 1)
-    .map(({ file }) => file);
+  // lstat, not stat: stat follows a link, so a link planted with a log name
+  // would be listed at its target's size and mtime and then read. What is not
+  // a regular file keeps its place in the order - the page that reaches it
+  // counts it and steps over it - but it is never opened.
+  const listing = [];
+  for (const file of readdirSync(dir).filter((f) => LOG_NAME.test(f))) {
+    let st;
+    try {
+      st = lstatSync(join(dir, file), { bigint: true });
+    } catch (err) {
+      // Gone between readdir and lstat: nothing was skipped.
+      if (err.code === 'ENOENT') continue;
+      throw err;
+    }
+    listing.push({ file, modified: st.mtimeNs, regular: st.isFile(), size: Number(st.size) });
+  }
+  listing.sort((a, b) => a.modified === b.modified ? b.file.localeCompare(a.file) : a.modified > b.modified ? -1 : 1);
+  const files = listing.map(({ file }) => file);
   let position = null;
   // The line the cursor cut in half: `cause` names why it is not a record and
   // `pending` says whether its count still has to be made. A cause written by
@@ -683,6 +781,22 @@ export function pageEvents(dir, { limit = 50, cursor = null, maxBytes = 65536, c
   const dropped = {};
   for (const cause of PAGE_DROP_CAUSES) dropped[cause] = 0;
   const drop = (cause) => { dropped[cause] += 1; };
+  // The cursor after file `fi`: the next regular log in the listing, at the
+  // size the listing saw. A log-named entry that is not a regular file is
+  // never a cursor target - an offset in a file nobody read means nothing -
+  // so the page that steps over it counts it, and counts it only when the
+  // cursor carrying that step is really returned: when there is no further
+  // regular log the loop goes on to visit the remaining entries and counts
+  // them itself. Either way an entry is counted once and once only.
+  const cursorAfter = (fi) => {
+    let stepped = 0;
+    for (let j = fi + 1; j < listing.length; j++) {
+      if (!listing[j].regular) { stepped += 1; continue; }
+      for (let k = 0; k < stepped; k += 1) drop('not-regular');
+      return encode(listing[j].file, listing[j].size);
+    }
+    return null;
+  };
   // The answer of this page: what it returns, where the next one starts, how
   // much of the range it read, and what it did not return.
   const page = (next) => ({
@@ -697,10 +811,27 @@ export function pageEvents(dir, { limit = 50, cursor = null, maxBytes = 65536, c
   const startIndex = position ? files.indexOf(position.file) : 0;
   for (let fi = startIndex; fi < files.length; fi++) {
     const file = files[fi];
-    const fd = openSync(join(dir, file), 'r');
+    if (!listing[fi].regular) {
+      // A log-named entry that is not a regular file (a planted link, a
+      // device, a directory) is deliberately not read. Dropping it without a
+      // count would let the page present an incomplete list as complete.
+      drop('not-regular');
+      continue;
+    }
+    // lstat followed by open is still a race: the name can be swapped for a
+    // link in between. O_NOFOLLOW makes the open itself refuse a link, and the
+    // fstat below proves the file that was opened is a regular one.
+    let fd;
+    try {
+      fd = openSync(join(dir, file), fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
+    } catch (err) {
+      if (err.code === 'ENOENT') continue; // gone: nothing was skipped
+      if (err.code === 'ELOOP') { drop('not-regular'); continue; }
+      throw err;
+    }
     try {
       const stat = fstatSync(fd);
-      if (!stat.isFile()) continue;
+      if (!stat.isFile()) { drop('not-regular'); continue; }
       let pos = position && fi === startIndex ? position.offset : stat.size;
       if (pos > stat.size) throw new Error('invalid cursor');
       // `cause` is set while the page discards the bytes of one record it will
@@ -756,11 +887,9 @@ export function pageEvents(dir, { limit = 50, cursor = null, maxBytes = 65536, c
       }
       if (pos === 0) {
         takeLine();
-        if (events.length >= limit && fi + 1 < files.length) {
-          const next = files[fi + 1];
-          const nextFd = openSync(join(dir, next), 'r');
-          try { return page(encode(next, fstatSync(nextFd).size)); }
-          finally { closeSync(nextFd); }
+        if (events.length >= limit) {
+          const next = cursorAfter(fi);
+          if (next) return page(next);
         }
       } else {
         // Retry a short partial line at its boundary on the next page. If it
@@ -779,11 +908,9 @@ export function pageEvents(dir, { limit = 50, cursor = null, maxBytes = 65536, c
     } finally {
       closeSync(fd);
     }
-    if (scannedBytes >= maxBytes && fi + 1 < files.length) {
-      const next = files[fi + 1];
-      const nextFd = openSync(join(dir, next), 'r');
-      try { return page(encode(next, fstatSync(nextFd).size)); }
-      finally { closeSync(nextFd); }
+    if (scannedBytes >= maxBytes) {
+      const next = cursorAfter(fi);
+      if (next) return page(next);
     }
   }
   return page(null);

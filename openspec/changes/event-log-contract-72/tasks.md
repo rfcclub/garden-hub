@@ -194,6 +194,9 @@ body is the intent of record.
 - EVL-016..018: historical records counted, never repaired; sessions stay
   page-level.
 - EVL-019: no unvalidated surface presented as confirmed events.
+- EVL-020: a bound smaller than one record still marks the read incomplete.
+- EVL-021..022: no reader follows a link or reads a non-regular file, and the
+  entry it skipped is counted.
 
 ## Measured on the merged branch (`2d981cf` merged `origin/main`; docs after it)
 
@@ -268,15 +271,15 @@ Looked at the partial-line cursor in `pageEvents`, the total-bytes bound in
 
 ### Outstanding findings (reported, not fixed here)
 
-1. `scanLines`, new in this change, opens a log with a plain
-   `openSync(path, 'r')`, so a planted symlink named like a monthly log is
+1. **FIXED in the review-fix commit** (see "Review fixes" below,
+   EVL-021/EVL-022). `scanLines`, new in this change, opened a log with a plain
+   `openSync(path, 'r')`, so a planted symlink named like a monthly log was
    followed; `createEventLogTailReader` in the same file refuses a non-regular
-   file (`lstat` + `O_NOFOLLOW`) and `pageEvents` follows a link today too.
-   Nothing but validated records can be returned and no content is echoed, but
-   the "a planted link must not become a read" rule the tail reader states is
-   not applied to the detailed or paged reader. The detailed reader followed
-   links before this change as well (`readFileSync`), and the spec keeps the
-   source of each reader as it is, so it was left alone.
+   file (`lstat` + `O_NOFOLLOW`) and `pageEvents` followed a link as well.
+   Nothing but validated records could be returned and no content was echoed,
+   but the "a planted link must not become a read" rule the tail reader states
+   was not applied to the detailed or paged reader. Both readers now refuse a
+   non-regular entry the way the tail reader does, and count it.
 2. The readers still treat one record shape differently: a trailing line with
    no delimiter is returned by `readEventsDetailed` (as it always was), left
    unread by the tail reader, and counted as `unfinished-write` by
@@ -292,3 +295,70 @@ No rewrite or deletion of any historical record, no atomicity claim between a
 caller's own effect and the event write, no change to the source or the
 existing per-record read bounds of either reader, no forensic reader unless a
 caller is named that needs one.
+
+## Review fixes (PR #77, review at head `7347f82`)
+
+Two findings from the aura/miriam review of #77 were fixed here, RED first,
+in one commit with no production code touched before the tests were red.
+
+- **The total bound below one record** (miriam, reproduced by the
+  coordinator). `readEventsDetailed` trimmed the oldest records until the
+  newest fit; when `maxTotalBytes` was smaller than that record the loop
+  stopped with `dropped.truncated: 0` and an empty `incomplete_reasons`, so a
+  read that held more than its bound allowed certified itself complete.
+  Reproduced with one 512-byte record and `maxTotalBytes: 511`. The record is
+  still returned whole (a tail stays a tail) and `dropped.truncated` still
+  counts only what the bound withheld - nothing was withheld - so the fact
+  travels as `overBound: true` and the `truncated` reason. The default bound
+  cannot reach it: a line is capped at 4096 bytes and the bound is 1 MiB, so
+  only a caller passing a bound below one record's size sees it.
+- **A planted link read by the detailed and the paged reader** (aura). Both
+  now open a log the way the tail reader already did - `lstat` before the open,
+  `O_NOFOLLOW` on the open, `fstat` on what was opened - and neither reads an
+  entry that is not a regular file: the detailed read counts it in
+  `dropped.not_regular` with the reason `not-regular-file`, a page counts it
+  in `dropped` with the same reason (a new cause in the reason table, not a
+  cursor cause: this reader never stops inside such an entry, and such an entry
+  is never a cursor target either - the page that steps over it counts it, and
+  counts it once). A directory with
+  a log name is refused by the same check - the detailed reader used to throw
+  `EISDIR` on it - and a name that is gone by the time the reader reaches it is
+  neither read nor counted, as in the tail reader. A failure to open a file
+  that *is* a regular file (EACCES, EIO) is thrown rather than counted as an
+  omission, which is what the reader did before.
+- **`readEvents` stays bounded** (aura's inference finding): intended by #72
+  ("a total-bytes bound exists for the detailed path"); the only in-repo caller
+  is the CLI tail and out-of-repo callers cannot be seen from here. No change.
+- **The `pageEvents` ReferenceError finding** (miriam) was not reproduced by
+  the coordinator on `7347f82` and was not reproduced here either:
+  `node --test tools/ghub-log-contract.test.mjs` is 22 pass / 0 fail, and
+  EVL-009/EVL-011 call `pageEvents` over stores that drop records. No change.
+- **`pageEvents` cursor targets.** The cursor after a file used to be built by
+  opening the next file and reading its size; it is now the first regular log
+  after it in the listing the page already made (`lstat`), so no file is opened
+  for the cursor and no cursor ever points at an entry that is not a regular
+  file. What the page steps over is counted in the page that steps over it, and
+  only when that page returns the cursor: the entries are counted once.
+
+Measured, RED (source at `7347f82`, only the three new cases added):
+`node --test tools/ghub-log-contract.test.mjs` -> 22 tests, 19 pass, 3 fail.
+EVL-020 failed on `overBound` undefined, EVL-021 on `EISDIR` from `readSync`
+over the directory with a log name, EVL-022 on the link's record being
+returned.
+
+Measured, GREEN:
+- `node --test tools/ghub-log-contract.test.mjs` -> 22 tests, 22 pass, 0 fail.
+- `node --test tools/ghub-log-contract.test.mjs tools/ghub-log.test.mjs
+  tools/ghub-log-tail.test.mjs tools/ghub-sessions.test.mjs
+  tools/ghub-dashboard.test.mjs` -> 110 tests, 110 pass, 0 fail (107 before,
+  +3; TMPDIR=/tmp).
+- `npx vitest run tests/event-log-contract-72/orca.test.ts --maxWorkers=1
+  --no-file-parallelism` -> 23 tests, 23 pass, 0 fail.
+- `orca verify event-log-contract-72` -> PASS, 22 of 22 scenarios.
+- On a store of regular files, `pageEvents` over 72 combinations (`maxBytes`
+  1/2/16/64/200/300/4096/65536 x `chunkBytes` 7/100/4096 x `limit` 1/2/50)
+  returns the same events, the same dropped count and the same page count as
+  `7347f82`, and `readEventsDetailed` at bounds 1..1 MiB returns the same
+  record, unreadable and dropped counts - the only difference is `overBound`
+  where the bound was passed.
+- `npm test` was not run (delegated scope: focused tests only).

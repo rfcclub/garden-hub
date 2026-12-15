@@ -113,6 +113,22 @@ reader MUST stay as they are.
 - **WHEN** a small store holds one oversized record and the total bound is not reached
 - **THEN** the result reports a dropped record with the oversized cause and no truncation
 
+#### Scenario: EVL-020 a bound smaller than one record still marks the read incomplete
+- **WHEN** the newest record alone is larger than `maxTotalBytes`
+- **THEN** the record is still returned whole, the result is marked incomplete (the `truncated` reason and an `overBound` marker), and `dropped.truncated` stays the count of records the bound withheld, so the count is not inflated by a record the caller received
+
+### Requirement: No reader follows a link or reads a non-regular file
+
+Every reader SHALL open a log-named entry only after proving it is a regular file: `lstat` before the open and `O_NOFOLLOW` on the open itself, with an `fstat` on what was opened, so a link planted in the store cannot become a read and a race that swaps the name between two checks is refused by the next one. A log-named entry that is not a regular file MUST NOT be read and MUST be reported by every reader: skipping it silently would certify a read that left part of the store out. A log that is simply gone when the reader reaches it is neither read nor counted as an omission.
+
+#### Scenario: EVL-021 the detailed reader does not follow a link and reports what it did not read
+- **WHEN** the store holds a legitimate log, a link named like a monthly log that points at another legitimate log, and a directory with a log name
+- **THEN** `readEventsDetailed` (and `readEvents` and `tailEvents` on it) returns only the records of the real log, counts both entries in `dropped.not_regular`, and names `not-regular-file` in `incomplete_reasons`; a link planted in place of a log read a moment ago is not read either, and a log that is simply gone is not an omission
+
+#### Scenario: EVL-022 the paged reader does not follow a link and reports what it did not read
+- **WHEN** `pageEvents` scans a store that holds a link or a non-regular entry with a log name, and when a log the sequence has not read yet is swapped for a link between two pages
+- **THEN** the link is never read, the entry is counted in `dropped` with the `not-regular-file` reason, and the page sequence still terminates
+
 ### Requirement: Historical records are counted, never repaired
 
 Existing oversized or schema-invalid records SHALL be counted and surfaced by

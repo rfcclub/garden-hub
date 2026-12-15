@@ -215,7 +215,45 @@ The RED suite pins these names, so the implementation follows them:
   sessions words (`invalid-record`, `oversized-record`, `truncated`).
 - `pageEvents(...)` returns `{ events, cursor, scannedBytes, dropped, incomplete_reasons }`:
   `dropped` is a count and the reasons are `oversized-record`, `invalid-record`,
-  `unfinished-write` and `page-cut-short` (a `maxBytes` too small for one record).
+  `unfinished-write`, `page-cut-short` (a `maxBytes` too small for one record)
+  and `not-regular-file` (a log-named entry that is not a regular file).
+- `readEventsDetailed` also carries `overBound`: true when the bound could not
+  be honoured because the newest record alone is larger than it. The record is
+  still returned whole and `dropped.truncated` still counts only the records the
+  bound withheld, so the count is never inflated by a record the caller got.
+
+## Review fixes (PR #77)
+
+Two findings of the aura/miriam review changed the contract above and were
+fixed RED-first:
+
+- **A bound below one record.** `maxTotalBytes` smaller than the newest record
+  stopped the trim loop with `dropped.truncated: 0` and an empty
+  `incomplete_reasons`: a read holding more than its bound allowed certified
+  itself complete. It is now marked (`overBound` and the `truncated` reason).
+  Reach: only a caller that passes a bound smaller than one record - the default
+  is 1 MiB and a line is capped at 4096 bytes.
+- **A planted link read by the detailed and the paged reader.** `scanLines`
+  opened with a plain `openSync(path, 'r')` and `pageEvents` listed with
+  `stat`; the tail reader already refused non-regular files with `lstat` +
+  `O_NOFOLLOW`. Both readers now open a log the same way (lstat, then
+  O_NOFOLLOW, then fstat on what was opened), and an entry that is not a regular
+  file is counted instead of dropped in silence: `dropped.not_regular` with the
+  reason `not-regular-file` in the detailed result, `dropped` with the same
+  reason in a page. A name that is gone by the time the reader reaches it is
+  neither read nor counted. `not-regular` is not a cursor cause (this reader
+  never stops inside such an entry) and a non-regular entry is never a cursor
+  target either - an offset in a file nobody read means nothing: the page that
+  steps over it counts it, once.
+- A failure to open a file that is a regular file (EACCES, EIO) is thrown, not
+  counted as an omission: it is an error of the read, not a silently skipped
+  entry. This is what the reader did before the change.
+- `readEvents` is unchanged and stays `readEventsDetailed(dir).records`: the
+  bound it inherits is what #72 asks for and what the CLI tail and the sessions
+  source already read.
+
+The scenarios that pin these are EVL-020..EVL-022 in the spec, bridged in
+`tests/event-log-contract-72/orca.test.ts` and mapped in the traceability file.
   The cursor carries the cause and the count, so a record read across a page
   boundary counts once over the sequence.
 - `/api/events` carries the same `dropped` and `incomplete_reasons` next to

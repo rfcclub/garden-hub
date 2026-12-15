@@ -40,6 +40,9 @@ test('the source file is unchanged after a read', () => runNodeCase('EVL-016'));
 test('a session whose only record was dropped has no row', () => runNodeCase('EVL-017'));
 test('a dropped line with no validatable session id is not turned into a row', () => runNodeCase('EVL-018'));
 test('readEvents no longer returns records the bounded readers reject', () => runNodeCase('EVL-019'));
+test('a bound smaller than one record still marks the read incomplete', () => runNodeCase('EVL-020'));
+test('the detailed reader does not follow a link or read a non-regular file', () => runNodeCase('EVL-021'));
+test('the paged reader does not follow a link or read a non-regular file', () => runNodeCase('EVL-022'));
 test('a missing Node case is an infrastructure failure', () => {
   expect(() => runNodeCase('EVL-DOES-NOT-EXIST')).toThrow();
 });

@@ -56,3 +56,12 @@ scenarios:
   - scenario: no-unvalidated-surface-is-presented-as-confirmed-events-evl-019-readevents-no-longer-returns-records-the-bounded-readers-reject
     test: tests/event-log-contract-72/orca.test.ts
     assertion: "readEvents no longer returns records the bounded readers reject"
+  - scenario: a-total-bytes-bound-for-the-detailed-read-path-evl-020-a-bound-smaller-than-one-record-still-marks-the-read-incomplete
+    test: tests/event-log-contract-72/orca.test.ts
+    assertion: "a bound smaller than one record still marks the read incomplete"
+  - scenario: no-reader-follows-a-link-or-reads-a-non-regular-file-evl-021-the-detailed-reader-does-not-follow-a-link-and-reports-what-it-did-not-read
+    test: tests/event-log-contract-72/orca.test.ts
+    assertion: "the detailed reader does not follow a link or read a non-regular file"
+  - scenario: no-reader-follows-a-link-or-reads-a-non-regular-file-evl-022-the-paged-reader-does-not-follow-a-link-and-reports-what-it-did-not-read
+    test: tests/event-log-contract-72/orca.test.ts
+    assertion: "the paged reader does not follow a link or read a non-regular file"

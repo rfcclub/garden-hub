@@ -21,7 +21,7 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, readdirSync, writeFileSync, existsSync, statSync } from 'node:fs';
+import { mkdtempSync, readFileSync, readdirSync, writeFileSync, existsSync, statSync, lstatSync, symlinkSync, mkdirSync, unlinkSync, utimesSync, lutimesSync } from 'node:fs';
 import { request } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -456,4 +456,109 @@ test('EVL-019: readEvents no longer returns records the bounded readers reject',
   assert.deepEqual(log.tailEvents(dir).map((event) => event.event_id), [valid.event_id]);
   const detailed = log.readEventsDetailed(dir);
   assert.equal(detailed.unreadable, 2, 'the count is available from the detailed reader');
+});
+
+// --- EVL-020..022: a bound that cannot hold one record, and no reader
+// follows a link -----------------------------------------------------------
+
+test('EVL-020: a bound smaller than one record still marks the read incomplete', () => {
+  const dir = storeDir();
+  const ev = eventWithBytes(512);
+  log.appendEvent(dir, ev);
+  const bytes = lineBytes(ev);
+
+  // The bound cannot be honoured: the newest record alone is larger than it.
+  // The record is still returned whole - a tail stays a tail - and the read
+  // says the bound was passed instead of reporting a complete read that held
+  // more than the bound allowed.
+  const over = log.readEventsDetailed(dir, { maxTotalBytes: bytes - 1 });
+  assert.deepEqual(over.records.map((record) => record.event_id), [ev.event_id], 'the newest record is kept whole');
+  assert.equal(over.overBound, true, 'the read says the record it kept alone passed the bound');
+  assert.ok(reasonsOf(over).includes('truncated'), 'reaching the bound marks the result incomplete');
+  assert.equal(over.dropped.truncated, 0, 'nothing was withheld, so the count is not inflated');
+
+  // Control: a bound that holds the record is not called over-bound, so the
+  // marker means the bound was passed and not merely reached.
+  const fits = log.readEventsDetailed(dir, { maxTotalBytes: bytes });
+  assert.equal(fits.overBound, false);
+  assert.equal(reasonsOf(fits).includes('truncated'), false);
+  assert.deepEqual(fits.records.map((record) => record.event_id), [ev.event_id]);
+});
+
+test('EVL-021: the detailed reader does not follow a link or read a non-regular file', () => {
+  // stat() follows the link, so isFile() is true for a link whose target is a
+  // legitimate log; lstat() is the check that cannot be fooled.
+  const outside = rawStore([JSON.stringify(validEvent())]);
+  const mine = validEvent();
+  const dir = rawStore([JSON.stringify(mine)]);
+  const link = join(dir, 'events-2026-11.jsonl');
+  symlinkSync(join(outside, MONTH_FILE), link);
+  mkdirSync(join(dir, 'events-2026-10.jsonl')); // a directory with a log name
+  assert.equal(statSync(link).isFile(), true, 'stat follows the link');
+  assert.equal(lstatSync(link).isFile(), false, 'lstat does not');
+
+  const detailed = log.readEventsDetailed(dir);
+  assert.deepEqual(detailed.records.map((record) => record.event_id), [mine.event_id], 'the link was not read');
+  assert.equal(detailed.dropped.not_regular, 2, 'both entries are reported, not silently skipped');
+  assert.ok(detailed.unreadable > 0, 'a caller checking only unreadable cannot certify this read');
+  assert.ok(reasonsOf(detailed).includes('not-regular-file'));
+  // readEvents and tailEvents are the same read.
+  assert.deepEqual(log.readEvents(dir).map((record) => record.event_id), [mine.event_id]);
+  assert.deepEqual(log.tailEvents(dir).map((record) => record.event_id), [mine.event_id]);
+
+  // A log read a moment ago and then replaced by a link is not read either:
+  // the check is on the name, not on anything cached from the earlier read.
+  unlinkSync(join(dir, MONTH_FILE));
+  symlinkSync(join(outside, MONTH_FILE), join(dir, MONTH_FILE));
+  assert.deepEqual(log.readEventsDetailed(dir).records, [], 'the swapped link was read');
+
+  // Control: a log that is simply gone is not an omission. If this reports a
+  // skipped entry, the count has stopped meaning anything.
+  const gone = rawStore([JSON.stringify(validEvent())]);
+  unlinkSync(join(gone, MONTH_FILE));
+  const empty = log.readEventsDetailed(gone);
+  assert.deepEqual(empty.records, []);
+  assert.equal(empty.dropped.not_regular, 0);
+  assert.deepEqual(reasonsOf(empty), []);
+});
+
+test('EVL-022: the paged reader does not follow a link or read a non-regular file', () => {
+  const outside = rawStore([JSON.stringify(validEvent())]);
+  const mine = validEvent();
+  const dir = rawStore([JSON.stringify(mine)]);
+  symlinkSync(join(outside, MONTH_FILE), join(dir, 'events-2026-11.jsonl'));
+  mkdirSync(join(dir, 'events-2026-10.jsonl'));
+
+  const page = log.pageEvents(dir);
+  assert.deepEqual(page.events.map((event) => event.event_id), [mine.event_id], 'the link was not read');
+  assert.equal(page.dropped, 2, 'both entries are reported in the dropped count');
+  assert.ok(reasonsOf(page).includes('not-regular-file'));
+  assert.equal(page.cursor, null, 'the page sequence terminates');
+
+  // The same across a page boundary: a log the sequence has not read yet is
+  // swapped for a link between two pages, and the page that reaches it must
+  // neither read the link nor leave the entry out of its count.
+  const swapped = storeDir();
+  const first = validEvent();
+  const second = validEvent();
+  writeFileSync(join(swapped, 'events-2026-12.jsonl'), JSON.stringify(first) + '\n');
+  writeFileSync(join(swapped, 'events-2026-11.jsonl'), JSON.stringify(second) + '\n');
+  utimesSync(join(swapped, 'events-2026-12.jsonl'), new Date('2026-12-15T12:00:00Z'), new Date('2026-12-15T12:00:00Z'));
+  utimesSync(join(swapped, 'events-2026-11.jsonl'), new Date('2026-11-15T12:00:00Z'), new Date('2026-11-15T12:00:00Z'));
+
+  const head = log.pageEvents(swapped, { limit: 1 });
+  assert.deepEqual(head.events.map((event) => event.event_id), [first.event_id]);
+  assert.ok(head.cursor, 'there is a second page to read');
+  unlinkSync(join(swapped, 'events-2026-11.jsonl'));
+  symlinkSync(join(outside, MONTH_FILE), join(swapped, 'events-2026-11.jsonl'));
+  // The link is stamped with the mtime of the log it replaced, so the cursor
+  // still points at that name: the page that reaches it is the one that has to
+  // refuse it.
+  lutimesSync(join(swapped, 'events-2026-11.jsonl'), new Date('2026-11-15T12:00:00Z'), new Date('2026-11-15T12:00:00Z'));
+
+  const tail = log.pageEvents(swapped, { limit: 1, cursor: head.cursor });
+  assert.deepEqual(tail.events, [], 'the swapped link was read');
+  assert.equal(tail.dropped, 1, 'the entry was left out of the count');
+  assert.ok(reasonsOf(tail).includes('not-regular-file'));
+  assert.equal(tail.cursor, null, 'the page sequence terminates');
 });
