@@ -7,7 +7,17 @@ const MAX_FALLBACK_MS = 60 * MIN_COOLDOWN_MS;
 const MAX_SERVER_WAIT_MS = 24 * MAX_FALLBACK_MS;
 const QUOTA_RESERVE = 6;
 const ENDPOINT = /^repos\/([A-Za-z0-9][A-Za-z0-9_.-]{0,98})\/([A-Za-z0-9._-]{1,100})\/(issues\?state=open&per_page=100|milestones\?state=all&per_page=100|pulls\/[1-9]\d{0,8}(?:\/reviews\?per_page=100|\/files\?per_page=100)?|contents\/openspec\/changes\/[A-Za-z0-9][A-Za-z0-9._-]{0,99}\/intent\.md\?ref=[a-f0-9]{40})$/;
-const failed = () => new Error('unavailable');
+const REASONS = new Set(['rate-limited', 'auth-failed', 'unavailable']);
+
+export class GithubTransportError extends Error {
+  constructor(reason = 'unavailable') {
+    super('unavailable');
+    this.name = 'GithubTransportError';
+    this.reason = REASONS.has(reason) ? reason : 'unavailable';
+  }
+}
+
+const failed = (reason = 'unavailable') => new GithubTransportError(reason);
 
 function seconds(value) {
   if (typeof value !== 'string' || !/^\d+$/.test(value)) return null;
@@ -59,7 +69,7 @@ export function createGithubTransport(repositories) {
   }
 
   return function get(args, limit) {
-    if (performance.now() < blockedUntil) return Promise.reject(failed());
+    if (performance.now() < blockedUntil) return Promise.reject(failed('rate-limited'));
     const [command, path, hostnameFlag, hostname, ...rest] = args;
     const match = typeof path === 'string' ? ENDPOINT.exec(path) : null;
     const diff = rest.length === 2 && rest[0] === '-H' && rest[1] === 'Accept: application/vnd.github.v3.diff';
@@ -88,7 +98,7 @@ export function createGithubTransport(repositories) {
         if (error) {
           response?.destroy();
           request?.destroy();
-          reject(failed());
+          reject(error instanceof GithubTransportError ? error : failed());
         } else resolve(value);
       }
       function complete(truncated) {
@@ -113,6 +123,12 @@ export function createGithubTransport(repositories) {
           if (res.statusCode === 429 || (res.statusCode === 403 &&
               (remaining(res.headers['x-ratelimit-remaining']) === 0 || res.headers['retry-after'] !== undefined))) {
             noteRateLimit(res.headers);
+            finish(failed('rate-limited'));
+            return;
+          }
+          if (res.statusCode === 401) {
+            finish(failed('auth-failed'));
+            return;
           }
           const encoding = res.headers['content-encoding'];
           if (res.statusCode !== 200 || res.headers['content-range'] !== undefined ||
