@@ -15,6 +15,7 @@
     projectAttempts: new Map(), reviewAttempts: new Map(),
     projectFlights: new Set(), reviewFlights: new Set(),
     events: [], works: [], focused: new Set(),
+    eventsWithheld: 0, eventLossReasons: new Set(),
   };
   const eventsBody = $('#events-body'), eventsStatus = $('#events-status'), eventsMore = $('#events-more');
   const worksBody = $('#works-body'), worksStatus = $('#works-status'), worksMore = $('#works-more');
@@ -535,7 +536,23 @@
         row.append(cell(formatTime(event.ts)), cell(event.type), cell(event.agent), cell(event.project));
         eventsBody.append(row); state.events.push(event);
       }
-      eventsStatus.textContent = 'Events shown newest first.';
+      // A page says what it withheld. "Events shown newest first." over a range
+      // the reader dropped records from would present a partial answer as the
+      // whole one, so the count and the causes are named in the panel.
+      //
+      // The panel keeps the rows of every page it loaded, so the loss it names
+      // covers the same range as the rows on screen: the count and the causes
+      // are accumulated across pages and start again with the first page. A
+      // later page that dropped nothing must not certify the pages still shown
+      // above it as complete.
+      if (!cursor) { state.eventsWithheld = 0; state.eventLossReasons.clear(); }
+      state.eventsWithheld += Number(page.dropped) || 0;
+      if (Array.isArray(page.incomplete_reasons)) {
+        for (const reason of page.incomplete_reasons) state.eventLossReasons.add(reason);
+      }
+      eventsStatus.textContent = state.eventsWithheld > 0
+        ? `Events shown newest first. ${state.eventsWithheld} record${state.eventsWithheld === 1 ? '' : 's'} withheld (${[...state.eventLossReasons].join(', ')}).`
+        : 'Events shown newest first.';
       eventsMore.hidden = !page.next;
       eventsMore.dataset.cursor = page.next || '';
       renderObservations();
