@@ -1,0 +1,58 @@
+scenarios:
+  - scenario: one-ceiling-on-the-serialized-event-line-evl-001-an-ascii-line-at-the-ceiling-is-accepted-and-one-byte-more-is-rejected
+    test: tests/event-log-contract-72/orca.test.ts
+    assertion: "a line at the ceiling is accepted and one byte more is rejected"
+  - scenario: one-ceiling-on-the-serialized-event-line-evl-002-a-multi-byte-payload-reaches-the-ceiling-by-bytes-not-characters
+    test: tests/event-log-contract-72/orca.test.ts
+    assertion: "a multi-byte payload reaches the ceiling by bytes"
+  - scenario: one-ceiling-on-the-serialized-event-line-evl-003-the-newline-delimiter-is-outside-the-ceiling
+    test: tests/event-log-contract-72/orca.test.ts
+    assertion: "the newline delimiter is outside the ceiling"
+  - scenario: write-time-rejection-before-the-caller-commits-its-own-effect-evl-004-append-rejects-an-over-limit-event-and-writes-no-bytes
+    test: tests/event-log-contract-72/orca.test.ts
+    assertion: "append rejects an over-limit event and writes no bytes"
+  - scenario: write-time-rejection-before-the-caller-commits-its-own-effect-evl-005-pre-flight-and-append-agree-including-a-mutation-between-them
+    test: tests/event-log-contract-72/orca.test.ts
+    assertion: "pre-flight and append agree across a mutation"
+  - scenario: write-time-rejection-before-the-caller-commits-its-own-effect-evl-006-the-rejection-message-never-carries-the-payload
+    test: tests/event-log-contract-72/orca.test.ts
+    assertion: "the rejection message never carries the payload"
+  - scenario: every-reader-agrees-on-what-a-valid-record-is-evl-007-three-read-paths-agree-on-a-mixed-store
+    test: tests/event-log-contract-72/orca.test.ts
+    assertion: "three read paths agree on a mixed store"
+  - scenario: every-reader-agrees-on-what-a-valid-record-is-evl-008-the-cli-tail-reports-the-count-instead-of-printing-unvalidated-lines
+    test: tests/event-log-contract-72/orca.test.ts
+    assertion: "the CLI tail reports the count instead of printing unvalidated lines"
+  - scenario: the-paged-path-can-report-a-loss-with-a-reason-across-pages-evl-009-a-dropped-record-in-the-range-is-reported-with-its-reason
+    test: tests/event-log-contract-72/orca.test.ts
+    assertion: "a dropped record in the range is reported with its reason"
+  - scenario: the-paged-path-can-report-a-loss-with-a-reason-across-pages-evl-010-unfinished-trailing-write-and-oversized-record-stay-distinguishable
+    test: tests/event-log-contract-72/orca.test.ts
+    assertion: "unfinished trailing write and oversized record stay distinguishable"
+  - scenario: the-paged-path-can-report-a-loss-with-a-reason-across-pages-evl-011-a-record-that-spans-a-page-boundary-is-counted-once
+    test: tests/event-log-contract-72/orca.test.ts
+    assertion: "a record that spans a page boundary is counted once"
+  - scenario: the-paged-path-can-report-a-loss-with-a-reason-across-pages-evl-012-a-page-cut-short-is-not-indistinguishable-from-an-empty-range
+    test: tests/event-log-contract-72/orca.test.ts
+    assertion: "a page cut short is not indistinguishable from an empty range"
+  - scenario: the-paged-path-can-report-a-loss-with-a-reason-across-pages-evl-013-the-events-endpoint-reports-the-loss-it-scanned
+    test: tests/event-log-contract-72/orca.test.ts
+    assertion: "the events endpoint reports the loss it scanned"
+  - scenario: a-total-bytes-bound-for-the-detailed-read-path-evl-014-the-total-bound-stops-the-detailed-read-and-says-so
+    test: tests/event-log-contract-72/orca.test.ts
+    assertion: "the total bound stops the detailed read and says so"
+  - scenario: a-total-bytes-bound-for-the-detailed-read-path-evl-015-a-per-record-oversize-is-not-reported-as-a-total-bound-truncation
+    test: tests/event-log-contract-72/orca.test.ts
+    assertion: "a per-record oversize is not reported as a total-bound truncation"
+  - scenario: historical-records-are-counted-never-repaired-evl-016-the-source-file-is-unchanged-after-a-read
+    test: tests/event-log-contract-72/orca.test.ts
+    assertion: "the source file is unchanged after a read"
+  - scenario: historical-records-are-counted-never-repaired-evl-017-a-session-whose-only-record-was-dropped-has-no-row
+    test: tests/event-log-contract-72/orca.test.ts
+    assertion: "a session whose only record was dropped has no row"
+  - scenario: historical-records-are-counted-never-repaired-evl-018-a-dropped-line-with-no-validatable-session-id-is-not-turned-into-a-row
+    test: tests/event-log-contract-72/orca.test.ts
+    assertion: "a dropped line with no validatable session id is not turned into a row"
+  - scenario: no-unvalidated-surface-is-presented-as-confirmed-events-evl-019-readevents-no-longer-returns-records-the-bounded-readers-reject
+    test: tests/event-log-contract-72/orca.test.ts
+    assertion: "readEvents no longer returns records the bounded readers reject"
