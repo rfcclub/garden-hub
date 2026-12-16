@@ -35,16 +35,20 @@ Issue: rfcclub/garden-hub#86. The issue body is the intent of record.
 
 ## Tests
 
-- [x] `tools/ghub-transport-harness.test.mjs` — HARNESS-1..11. The cases that
+- [x] `tools/ghub-transport-harness.test.mjs` — HARNESS-1..11, plus HARNESS-5b
+  (a complete over-bound line closes the peer), HARNESS-5c (a line exactly at
+  the bound is still delivered) and HARNESS-5d (a backpressured write is not a
+  closed peer). The cases that
   need a harness start a **real child process** that speaks ACP; the routes are
   reached over a Unix socket like the transport tests. HARNESS-9 proves a
   harness-initiated
   permission question reaches the hub and is answered; HARNESS-10 proves an
   operator-enabled `session-prompt` answers 200 end to end through a started
   harness; HARNESS-11 proves the no-peer disclosure and refusal.
-- [x] `tools/ghub-dashboard-startup.test.mjs` — two new cases spawn the entry
+- [x] `tools/ghub-dashboard-startup.test.mjs` — three new cases spawn the entry
   point: a harness that cannot start is one line, no URL, exit 1; a malformed
-  command line is reported without echoing it.
+  command line is reported without echoing it; a non-configuration start-up
+  failure after the harness spawned still stops the child.
 - [x] `tools/ghub-answer-disclosure.test.mjs` — updated to the additive
   `commands` field; `answer` is unchanged and the no-peer shape is asserted.
 - [x] `tools/ghub-transport.test.mjs` and `tools/ghub-transport-questions.test.mjs`

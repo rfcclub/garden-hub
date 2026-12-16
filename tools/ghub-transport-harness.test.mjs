@@ -8,10 +8,12 @@
 // does not need a loopback listener.
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
 import { mkdtempSync, writeFileSync } from 'node:fs';
 import { request } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { PassThrough } from 'node:stream';
 
 import { TransportError } from './ghub-transport.mjs';
 import {
@@ -211,6 +213,86 @@ test('HARNESS-5: a line beyond the bound closes the peer instead of buffering it
   await closed;
   assert.equal(peer.closed, true);
   assert.ok(MAX_STDIO_LINE_BYTES > 1024, 'the default bound is the one the peer would otherwise use');
+});
+
+// A fake harness that stays open: nothing it is sent ends the peer, so a test
+// observing `closed` is observing the peer's own decision and not a child that
+// happened to exit. `stdout` is fed by the test.
+function fakeChild({ backpressure = false } = {}) {
+  const stdin = new EventEmitter();
+  stdin.destroyed = false;
+  stdin.writableEnded = false;
+  stdin.written = [];
+  stdin.write = (text) => {
+    stdin.written.push(text);
+    return !backpressure;
+  };
+  stdin.end = () => { stdin.writableEnded = true; };
+  const stdout = new PassThrough();
+  stdout.setEncoding('utf8');
+  const child = new EventEmitter();
+  child.stdin = stdin;
+  child.stdout = stdout;
+  child.kill = () => true;
+  return child;
+}
+
+test('HARNESS-5b: a complete line past the bound closes the peer, not only a partial one', async () => {
+  // A line that arrives with its newline is a whole message, so the leftover
+  // check alone would hand it straight to JSON.parse. The child stays open, so
+  // a peer that accepts the message is not closed by anything else and the
+  // assertion below is about the bound, not about an exiting harness.
+  const child = fakeChild();
+  const peer = createStdioPeer({ command: 'harness', spawn: () => child, maxLineBytes: 1024 });
+  try {
+    const answer = peer.request('initialize', { protocolVersion: 1 });
+    const tooLong = JSON.stringify({ jsonrpc: '2.0', id: 1, result: 'x'.repeat(4096) });
+    child.stdout.write(`${tooLong}\n`);
+    await assert.rejects(
+      () => answer,
+      (error) => error instanceof TransportError && error.code === 'peer-closed',
+      'the over-bound message must not answer a request',
+    );
+    assert.equal(peer.closed, true, 'a complete over-bound line is a broken transport');
+  } finally {
+    peer.close();
+  }
+});
+
+test('HARNESS-5c: a complete line at the bound is still a message', async () => {
+  // The bound is a ceiling, not a margin: a message exactly at it is delivered.
+  const child = fakeChild();
+  const peer = createStdioPeer({ command: 'harness', spawn: () => child, maxLineBytes: 1024 });
+  try {
+    const line = JSON.stringify({ jsonrpc: '2.0', id: 1, result: 'x' });
+    const padded = `${line}${' '.repeat(1024 - Buffer.byteLength(line, 'utf8'))}`;
+    assert.equal(Buffer.byteLength(padded, 'utf8'), 1024);
+    const answer = peer.request('initialize', { protocolVersion: 1 });
+    child.stdout.write(`${padded}\n`);
+    assert.equal(await answer, 'x', 'the padded message is still that message');
+    assert.equal(peer.closed, false, 'a line at the bound does not close the peer');
+  } finally {
+    peer.close();
+  }
+});
+
+test('HARNESS-5d: a write that reports backpressure is not a closed peer', async () => {
+  // `write` returns false when the child's pipe is above its high-water mark,
+  // not when the peer is gone: the bytes are already accepted and flush on
+  // 'drain'. Treating that as a lost child would spuriously fail live requests.
+  const child = fakeChild({ backpressure: true });
+  const peer = createStdioPeer({ command: 'harness', spawn: () => child });
+  try {
+    const answer = peer.request('initialize', { protocolVersion: 1 });
+    // The request is in flight, not rejected: backpressure is flow control.
+    assert.equal(peer.closed, false);
+    assert.equal(child.stdin.written.length, 1, 'the bytes were accepted by the pipe');
+    child.stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: 1, result: { ok: true } })}\n`);
+    assert.deepEqual(await answer, { ok: true });
+    assert.equal(peer.closed, false);
+  } finally {
+    peer.close();
+  }
 });
 
 test('HARNESS-6: the peer refuses the adapter-shaped arguments it cannot honour', () => {

@@ -1803,6 +1803,11 @@ if (main) {
       } else if (error instanceof DashboardConfigError) {
         configError = error;
       } else {
+        // Any other failure reached us after `createHarnessTransport` may have
+        // spawned the child, and the re-throw below leaves the process: a
+        // harness started for a server that was never built would outlive the
+        // failure, so stop it before the error escapes.
+        if (transport) transport.peer.close();
         throw error;
       }
     }

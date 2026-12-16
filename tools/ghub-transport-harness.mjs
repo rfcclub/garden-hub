@@ -154,8 +154,13 @@ export function createStdioPeer({
   }
 
   function write(message) {
-    if (closed || child.stdin.destroyed) return false;
+    if (closed || child.stdin.destroyed || child.stdin.writableEnded) return false;
     try {
+      // `write` returns false when the child's pipe is above its high-water
+      // mark, not when the peer is gone: the bytes are already accepted and
+      // flush on 'drain'. Backpressure is flow control, so it is ignored here
+      // and a real end of the child still arrives through 'error', 'exit' or
+      // stdout 'end'.
       child.stdin.write(`${JSON.stringify(message)}\n`);
       return true;
     } catch {
@@ -228,6 +233,15 @@ export function createStdioPeer({
     while (newline !== -1) {
       const line = buffer.slice(0, newline);
       buffer = buffer.slice(newline + 1);
+      // The bound is on the message, not on what is left over between chunks:
+      // a chunk that arrives with its newline contains a whole line already,
+      // and handing it to `JSON.parse` without this check would accept a
+      // message the bound exists to refuse.
+      if (Buffer.byteLength(line, 'utf8') > maxLineBytes) {
+        buffer = '';
+        emitClose();
+        return;
+      }
       onLine(line);
       if (closed) return;
       newline = buffer.indexOf('\n');

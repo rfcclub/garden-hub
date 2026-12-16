@@ -83,7 +83,13 @@ ACM messages are newline-delimited JSON-RPC 2.0. The peer:
   replay peer's `requestFromAgent` models, and replies `-32601` when the hub
   has no handler (never leaves a request hanging);
 - refuses every outstanding request on close, exit, stdout end, or a line
-  beyond `MAX_STDIO_LINE_BYTES` (1 MiB), rather than buffering or hanging;
+  beyond `MAX_STDIO_LINE_BYTES` (1 MiB), rather than buffering or hanging. The
+  bound applies to a complete line as well as the partial one between chunks:
+  a message that arrives with its newline is a whole message, so it is measured
+  before `JSON.parse` sees it;
+- treats a stdin `write` that returns `false` as backpressure, not as a lost
+  child: the bytes are already accepted by the pipe and flush on `drain`, so a
+  real loss still arrives only through `error`, `exit` or stdout `end`;
 - inherits the child's stderr so the harness's own diagnostics reach the log.
 
 ## The dashboard UI answers nothing, stated rather than implied

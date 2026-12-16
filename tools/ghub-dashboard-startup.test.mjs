@@ -10,7 +10,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -295,6 +295,65 @@ test('a malformed transport harness command line is reported without echoing it'
     assert.match(run.stderr, /^Garden Hub dashboard: the transport harness command is invalid\n/m);
     assert.equal(run.stdout, '', 'an invalid command must not print a listening URL');
     assert.equal(run.stderr.includes('secret-not-to-echo'), false, 'the command line must not be echoed');
+  } finally {
+    await run.stop();
+    rmSync(env.HOME, { recursive: true, force: true });
+  }
+});
+
+/**
+ * Whether the harness at `script` is still running, judged by its own evidence:
+ * the script appends a heartbeat to a file on an interval, and a child that was
+ * stopped stops appending. The process table is not consulted — `ps` is not
+ * available in every sandbox this suite runs in — so the file is the witness.
+ */
+function heartbeatWrites(marker) {
+  try {
+    return readFileSync(marker, 'utf8').length;
+  } catch {
+    return 0;
+  }
+}
+
+// A start-up failure that is neither a configuration error nor an invalid
+// command reaches the `else` branch and is re-thrown, so the process leaves
+// with the module stack trace. `createHarnessTransport` has already spawned the
+// child by then: the harness must be stopped before the error escapes, or a
+// child started for a server that was never built outlives the failure.
+test('a start-up failure after the harness started does not leave the child behind', async () => {
+  const env = isolatedEnv({ GHUB_DASHBOARD_PORT: '0' });
+  const script = join(env.HOME, 'idle-harness.mjs');
+  const marker = join(env.HOME, 'harness-heartbeat');
+  // A harness that reports its own liveness: if it outlives the failed start it
+  // keeps appending, so a stopped child is visible as a file that stops growing.
+  writeFileSync(script, `
+import { appendFileSync } from 'node:fs';
+const marker = process.argv[2];
+appendFileSync(marker, 'x');
+setInterval(() => appendFileSync(marker, 'x'), 20);
+process.stdin.resume();
+`.trim(), 'utf8');
+  const run = runEntry({
+    ...env,
+    GHUB_TRANSPORT_HARNESS_CMD: `"${process.execPath}" "${script}" "${marker}"`,
+    // An enabled command type outside the known set is rejected by the
+    // transport host, which is neither a DashboardConfigError nor an
+    // invalid-command: exactly the re-thrown case.
+    GHUB_TRANSPORT_COMMANDS: 'not-a-command-type',
+  });
+  try {
+    const { code } = await withDeadline(run.exited, 10_000, () => 'the child did not exit');
+    assert.equal(code, 1, 'a re-thrown start-up failure exits 1');
+    assert.equal(run.stdout, '', 'a failed start must not print a listening URL');
+    // The failed start stops the child, so its heartbeats stop. Give a
+    // surviving child long enough to add several more, then require none.
+    const settled = heartbeatWrites(marker);
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    assert.equal(
+      heartbeatWrites(marker),
+      settled,
+      'the harness child must not outlive the failed start',
+    );
   } finally {
     await run.stop();
     rmSync(env.HOME, { recursive: true, force: true });
