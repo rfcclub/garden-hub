@@ -27,21 +27,90 @@ const DEFAULT_STALE_SECONDS = 900;
 // A record stamped further ahead than this is not an observation of the past.
 const FUTURE_SKEW_MS = 60_000;
 const HARNESS_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+// A source label is a name, not a path or a sentence: it becomes an id
+// namespace and crosses to the client, so it is validated on the way in.
+const SOURCE_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+// The namespace used for a record whose own source label is unusable. It names
+// no source, because there is no source name to name.
+const UNUSABLE_SOURCE = 'unusable-source';
+// A record from a source the page never declared is legible but not vouched
+// for; the row says so instead of the page certifying it.
+const UNTRUSTED_REASON = 'undeclared-source';
 
-// Event-log record type -> state. Only a record that states an outcome may
-// report it; an unrecognised type contributes no state of its own.
-const REPORTED_STATES = new Map([
+/**
+ * A source label is a name: it becomes an id namespace and crosses to the
+ * client, so a path, a sentence or anything else is not a label.
+ */
+function isSourceLabel(value) {
+  return typeof value === 'string' && SOURCE_PATTERN.test(value);
+}
+
+/**
+ * Resolve which source a record speaks for.
+ *
+ * A record without `source` belongs to the page's own adapter, which is
+ * slice 1's single-source behaviour. A record that names a source the page
+ * declared is trusted. A record that names a source the page did not declare is
+ * still *shown* — dropping it is the defect #90 reports — but as an incomplete
+ * row that the page does not claim. A label that cannot be a name never crosses
+ * the boundary: it is replaced by UNUSABLE_SOURCE and its digest keeps distinct
+ * bad labels from merging into one row.
+ */
+function attributeRecord(record, adapterId, declaredSources) {
+  const label = record.source;
+  if (label === undefined || label === null) {
+    return { key: adapterId, source: adapterId, trusted: true, labelUsable: true, digest: null };
+  }
+  if (!isSourceLabel(label)) {
+    const digest = createHash('sha256').update(String(label)).digest('hex').slice(0, 32);
+    return { key: `${UNUSABLE_SOURCE}:${digest}`, source: UNUSABLE_SOURCE, trusted: false, labelUsable: false, digest };
+  }
+  return {
+    key: label,
+    source: label,
+    trusted: declaredSources.has(label),
+    labelUsable: true,
+    digest: null,
+  };
+}
+
+// Event-log record type -> liveness state. Only a record that states an outcome
+// may report it; an unrecognised type contributes no liveness of its own.
+//
+// These say whether the process is working. A block is deliberately *not* here:
+// "the owner owes an answer" is a different fact from "the process is busy",
+// and folding the two is the defect #87 reports — a single ordered reduction
+// lets whichever record came last win, so a heartbeat after a block erases it.
+const LIVENESS_STATES = new Map([
   ['SESSION_STARTED', 'working'],
   ['HEARTBEAT', 'working'],
   ['TASK_CLAIMED', 'working'],
   ['TASK_COMPLETED', 'working'],
-  ['BLOCKER_REPORTED', 'waiting'],
   ['SESSION_ENDED', 'done'],
 ]);
-// Types that describe a session without changing its state (e.g. a handoff or
-// an insight) are deliberately not listed here: `reduceSession` advances
-// `observedAt` only for the state-reporting types in REPORTED_STATES, so a
-// fresh neutral record can never certify an older state as fresh.
+// Looks retained only for reporting about types that describe a session without
+// changing its state (e.g. a handoff or an insight). Reduction does not use
+// them: a neutral record never advances a liveness observation, so a fresh
+// neutral record can never certify an older state as fresh.
+//
+// An event schema predating this change calls `BLOCKER_REPORTED` a "state". It
+// is not one, for the reason above: it opens an attention item.
+
+// An attention item is opened by a record that says the owner owes an answer,
+// and (once a resolution record exists in the schema) closed by that resolution.
+// A liveness record never closes it, and it never expires: a wait is a fact
+// about the owner, not an observation of the process, so the staleness window
+// does not apply to it.
+const ATTENTION_KINDS = new Map([
+  // A block is the one attention type the event schema carries today. A
+  // permission request and a pending question arrive through a harness probe,
+  // not through this log, so they are not decoded from it here.
+  ['BLOCKER_REPORTED', 'blocker'],
+]);
+// Attention types whose meaning is "the wait is over". The current schema has
+// no such record, so this set is empty on purpose: a resolution must be named
+// deliberately when it exists, rather than inferred from unrelated activity.
+const ATTENTION_CLOSERS = new Set([]);
 
 /**
  * The stable, namespaced session identifier. The source's own identifier is
@@ -124,24 +193,76 @@ function orderedByTime(records) {
       : a.at - b.at));
 }
 
-// Reduce one session's records to a single state. `observedAt` is the instant
-// of the record that actually established the state. A neutral record
-// (handoff, insight) proves the session was active, but it does not report a
-// state, so it must never certify an older state as fresh: a one-day-old
-// SESSION_ENDED followed by a fresh HANDOFF_WRITTEN is still a stale done.
+// Reduce one session's records to the two axes the row reports.
+//
+// These are separate facts and are reduced separately:
+//
+// - `liveness` — is the process working, and when was that last observed. Only
+//   a liveness record advances it, so a neutral record cannot certify it and a
+//   block cannot erase it.
+// - `attention` — is the owner being waited on, and since when. Opened by an
+//   attention record, closed only by a resolution record. A liveness record
+//   never closes it, and `since` is never rewritten by later activity: the age
+//   of the wait is information, not an observation that can go stale.
+//
+// Before this split both facts went through one ordered reduction, so the last
+// record in time won: a heartbeat after a block replaced `waiting` with
+// `working`, and `since` had nowhere to live at all (#87).
+//
+// A third instant is returned and is not either axis: `seenAt`, the newest
+// record that reported *any* fact about the session. The row is as fresh as
+// that record, which is why a parked session only ever observed through its own
+// blocker is a current row rather than a stale one — while `liveness.observedAt`
+// stays null, because nothing ever reported what the process was doing. A
+// neutral record (handoff, insight) still advances neither: it reports no fact,
+// so it can never certify an older state as fresh.
 function reduceSession(records, nowMs) {
-  let state = 'unknown';
+  let livenessState = 'unknown';
   let kind = 'observed';
-  let observedAt = null;
+  let livenessObservedAt = null;
+  let attentionKind = null;
+  let attentionSince = null;
+  let seenAt = null;
+
   for (const { record, at } of orderedByTime(records)) {
     if (at > nowMs + FUTURE_SKEW_MS) continue;
-    if (REPORTED_STATES.has(record.type)) {
-      state = REPORTED_STATES.get(record.type);
+    // An attention close is applied first so that a record that both closes and
+    // reports (none today) cannot leave the item open by ordering accident.
+    if (ATTENTION_CLOSERS.has(record.type)) {
+      attentionKind = null;
+      attentionSince = null;
+    }
+    if (LIVENESS_STATES.has(record.type)) {
+      livenessState = LIVENESS_STATES.get(record.type);
       kind = 'reported';
-      observedAt = at;
+      livenessObservedAt = at;
+      seenAt = at;
+      // A session that ended is no longer waiting for anyone. This is the one
+      // place a liveness record may close an attention item, and it is not a
+      // heartbeat overriding a wait: it is the session itself reporting over.
+      // Only `done` can appear here: `stopped` is a client-facing state with no
+      // producing record in this schema, and `waiting` is no longer a liveness
+      // value at all — it is derived from the attention axis.
+      if (livenessState === 'done') {
+        attentionKind = null;
+        attentionSince = null;
+      }
+    }
+    if (ATTENTION_KINDS.has(record.type)) {
+      attentionKind = ATTENTION_KINDS.get(record.type);
+      // The first unresolved record is what the owner has been waiting since; a
+      // repeated block in the same wait must not reset the clock.
+      attentionSince = attentionSince ?? at;
+      // A block says a fact about the session, so the row is observed as of it.
+      seenAt = at;
     }
   }
-  return { state, kind, observedAt };
+
+  return {
+    liveness: { state: livenessState, kind, observedAt: livenessObservedAt },
+    attention: { open: attentionSince !== null, kind: attentionKind, since: attentionSince },
+    seenAt,
+  };
 }
 
 // Bounded maximum: spreading an unbounded instant array into Math.max blows
@@ -177,10 +298,21 @@ export function projectSessions({
   limit = MAX_SESSIONS,
   unreadable = 0,
   windowed = false,
+  sources = null,
 } = {}) {
   const clock = clockMillis(now);
   const observedMs = typeof observedAt === 'string' ? Date.parse(observedAt) : NaN;
   const reasons = [];
+
+  // One page can carry records from more than one source, and a session is
+  // identified by (source, instance_id), never by instance_id alone: two
+  // harnesses may each legitimately use "1". Only sources the page declares
+  // are trusted to speak; the page's own adapter id is always declared, so a
+  // single-source projection keeps slice 1's behaviour unchanged.
+  const declaredSources = new Set([adapterId]);
+  for (const label of Array.isArray(sources) ? sources : []) {
+    if (isSourceLabel(label)) declaredSources.add(label);
+  }
 
   const bySession = new Map();
   const unidentified = [];
@@ -190,6 +322,7 @@ export function projectSessions({
       unusable += 1;
       continue;
     }
+    const attribution = attributeRecord(record, adapterId, declaredSources);
     // The event schema accepts string or number instance_id (validateEvent).
     // A finite number is a valid identifier: normalise it to its stable string
     // form so 101 and 102 stay two sessions instead of collapsing into one
@@ -204,12 +337,22 @@ export function projectSessions({
       unidentified.push(record);
       continue;
     }
-    if (!bySession.has(sessionId)) bySession.set(sessionId, []);
-    bySession.get(sessionId).push(record);
+    // The group key is (source, session): two harnesses that each use "1" are
+    // two sessions, and an undeclared source is never folded into a declared
+    // one. The key itself never crosses; the row id is derived from it.
+    const key = `${attribution.key}\u0000${sessionId}`;
+    if (!bySession.has(key)) bySession.set(key, { attribution, sessionId, records: [] });
+    bySession.get(key).records.push(record);
   }
   if (unidentified.length > 0) reasons.push('missing-session-id');
   if (unusable > 0) reasons.push('unusable-record');
   if (Number.isSafeInteger(unreadable) && unreadable > 0) reasons.push('unreadable-record');
+  // A record from a source the page never declared is not evidence the page can
+  // use, so the page cannot certify itself. Naming the reason at page level is
+  // the same discipline `missing-session-id` follows.
+  if ([...bySession.values()].some((group) => group.attribution.trusted === false)) {
+    reasons.push(UNTRUSTED_REASON);
+  }
   // A bounded read that left bytes of history unread cannot call itself
   // complete: a session whose last record fell before the window would be
   // reported unknown (honestly) by a page that never said why.
@@ -223,27 +366,60 @@ export function projectSessions({
   const truncated = ids.length > limit;
   if (truncated) reasons.push('truncated');
 
-  const sessions = ids.slice(0, limit).map((sessionId) => {
-    const group = bySession.get(sessionId);
-    const { state, kind, observedAt: sessionObservedAt } = reduceSession(group, clock);
-    const stale = sessionObservedAt === null || clock - sessionObservedAt > staleAfterMs;
+  const sessions = ids.slice(0, limit).map((key) => {
+    const { attribution, sessionId, records: group } = bySession.get(key);
+    const { liveness, attention, seenAt } = reduceSession(group, clock);
+    const sessionObservedAt = liveness.observedAt;
+    // Two different questions, two different instants.
+    //
+    // `stale` (the row) asks "is this row a current picture of the session", so
+    // it follows the newest fact of any kind. A parked session whose only fact
+    // is its own blocker is current, not stale.
+    // `liveness.stale` asks "is the statement about what the process is doing
+    // recent", so it follows only liveness records and is stale when no
+    // liveness was ever reported — the doubt is about liveness alone.
+    // Neither one lets an open attention item expire: its age is information to
+    // display, not evidence that the fact lapsed (#87).
+    const stale = seenAt === null || clock - seenAt > staleAfterMs;
+    const livenessStale = sessionObservedAt === null || clock - sessionObservedAt > staleAfterMs;
     const latest = orderedByTime(group).at(-1)?.record;
-    const reason = sessionObservedAt === null ? 'observation-time-unknown'
-      : stale ? 'stale'
-        : null;
+    // A record from an undeclared source is legible but not vouched for: the
+    // row is shown (dropping it is the defect) with the state it reported and
+    // a provenance that says why the page does not certify it. The state is
+    // never overwritten to hide the row: an invisible blocker is the failure
+    // this projection exists to prevent. `stale` stays its own field, so a row
+    // that is both undeclared and stale says both.
+    const reason = attribution.trusted === false ? UNTRUSTED_REASON
+      : seenAt === null ? 'observation-time-unknown'
+        : stale ? 'stale'
+          : null;
     return {
-      id: sessionIdFor(adapterId, sessionId),
+      id: sessionIdFor(attribution.source, attribution.labelUsable ? sessionId : `${attribution.digest}:${sessionId}`),
       harness: harnessLabel(latest?.runtime, harnesses),
       // The event log carries no workspace label, so none is invented here.
       workspace: null,
-      // A state that could not be confirmed as recent is unknown, never done.
-      state: stale ? 'unknown' : state,
-      observed_at: isoOrNull(sessionObservedAt),
+      // The field the slice-1 client reads, derived from both axes so that
+      // client keeps working unmodified: an open item makes the session
+      // waiting, whatever the process is doing. Liveness that could not be
+      // confirmed as recent is unknown, never done.
+      state: attention.open ? 'waiting' : (livenessStale ? 'unknown' : liveness.state),
+      observed_at: isoOrNull(seenAt),
       stale,
-      provenance: {
-        source: adapterId,
-        kind,
+      liveness: {
+        state: livenessStale && liveness.state !== 'unknown' ? 'unknown' : liveness.state,
         observed_at: isoOrNull(sessionObservedAt),
+        stale: livenessStale,
+      },
+      attention: {
+        open: attention.open,
+        kind: attention.kind,
+        since: isoOrNull(attention.since),
+        summary: null,
+      },
+      provenance: {
+        source: attribution.source,
+        kind: liveness.kind,
+        observed_at: isoOrNull(seenAt),
         complete: reason === null,
         reason,
       },
@@ -319,6 +495,10 @@ export function projectSessions({
   return {
     source,
     adapter: adapterId,
+    // Which sources the page speaks for: a single-source projection names
+    // itself, and a composite one names the adapters that contributed. A client
+    // reading a row's `provenance.source` can check it against this list.
+    sources: [...declaredSources].sort(),
     observed_at: isoOrNull(observedMs),
     complete,
     incomplete_reasons: incompleteReasons,
@@ -370,6 +550,9 @@ export async function readSessions({ sessionSource, now = new Date(), staleAfter
       now,
       staleAfterSeconds,
       harnesses,
+      // A composite source names the adapters whose records it carries. A
+      // source that declares nothing keeps slice 1's single-source behaviour.
+      sources: Array.isArray(answer.sources) ? answer.sources : null,
       unreadable: Number.isSafeInteger(answer.unreadable) ? answer.unreadable : 0,
       windowed: answer.windowed === true,
     });
@@ -381,11 +564,10 @@ export async function readSessions({ sessionSource, now = new Date(), staleAfter
 
 // --- capability disclosure ------------------------------------------------
 
-// Slice 1 is read-only. Every later capability is reported as unsupported
-// rather than hidden, and none of these is backed by a route yet.
+// These surfaces are not backed by a route yet. Answer capability is reported
+// separately by the authenticated transport host.
 export function unsupportedCapabilities() {
   return [
-    { id: 'answer', label: 'Answer a question or permission prompt' },
     { id: 'interrupt', label: 'Interrupt and resume a session' },
     { id: 'changes', label: 'Changed files and diffs' },
     { id: 'terminal', label: 'Terminal attach' },

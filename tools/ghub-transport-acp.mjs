@@ -9,6 +9,8 @@
 //   peer.onMessage(handler)      - agent notifications (session updates)
 //   peer.onRequest(handler)      - agent requests (permission questions);
 //                                  the handler returns the result to send back
+//   peer.onClose(handler)        - the transport dropped (a lost harness);
+//                                  optional, like onRequest
 //   peer.close()
 //
 // A real harness process supplies a stdio peer; the tests substitute a replay
@@ -59,7 +61,14 @@ const PERMISSION_METHOD = 'session/request_permission';
 const QUESTION_ID_PATTERN = /^q-[A-Za-z0-9._-]{1,120}$/;
 const QUESTION_OPTION_KIND = /^(allow|reject)[a-z0-9_-]{0,31}$/;
 const MAX_QUESTION_FIELD = 256;
-const MAX_QUESTION_OPTION_NAME = 500;
+export const MAX_QUESTION_OPTION_NAME = 500;
+// A harness that asks more questions than the owner can answer must be
+// refused, not queued: the store is where an unanswered question lives until
+// it is answered or cancelled, so it is the place to bound. The option count
+// is bounded too, because a single question with thousands of options is the
+// amplification vector for the read route.
+export const MAX_PENDING_QUESTIONS = 32;
+export const MAX_QUESTION_OPTIONS = 32;
 
 // ACP session/update kinds that state a session or turn outcome. These are
 // the only updates this adapter projects as a status; every other update is
@@ -106,7 +115,8 @@ function requireSessionId(value) {
 export function createAcpAdapter({ peer, now = () => new Date() } = {}) {
   if (!peer || typeof peer.request !== 'function' || typeof peer.notify !== 'function'
     || typeof peer.onMessage !== 'function' || typeof peer.close !== 'function'
-    || (peer.onRequest !== undefined && typeof peer.onRequest !== 'function')) {
+    || (peer.onRequest !== undefined && typeof peer.onRequest !== 'function')
+    || (peer.onClose !== undefined && typeof peer.onClose !== 'function')) {
     throw new TransportError('invalid-adapter', 'ACP adapter needs a peer with request, notify, onMessage and close');
   }
 
@@ -129,6 +139,13 @@ export function createAcpAdapter({ peer, now = () => new Date() } = {}) {
   // answered.
   const questions = new Map();
   let questionSequence = 0;
+  // Turns in flight, per session. A question is only answerable while the turn
+  // that asked it is alive, so a turn's end, and a dropped transport, both
+  // have to reach the store. The turn is keyed by session because that is the
+  // provenance a question carries; the depth counts nested prompts so a turn
+  // still in flight on the same session is not ended by an earlier one.
+  const turnsInFlight = new Map();
+  let disconnected = false;
 
   function observedAt() {
     const value = typeof now === 'function' ? now() : now;
@@ -146,6 +163,47 @@ export function createAcpAdapter({ peer, now = () => new Date() } = {}) {
     eventsSeen += 1;
     lastEventAt = event.observed_at ?? null;
     for (const handler of eventHandlers) handler(event);
+  }
+
+  function beginTurn(sessionKey) {
+    turnsInFlight.set(sessionKey, (turnsInFlight.get(sessionKey) ?? 0) + 1);
+  }
+
+  // Every pending question in the store resolves as cancelled; used when a
+  // whole transport goes away or the adapter stops.
+  function cancelAllQuestions() {
+    for (const question of questions.values()) {
+      question.resolve({ outcome: { outcome: 'cancelled' } });
+    }
+    questions.clear();
+  }
+
+  // The turn that asked a question has ended, so the question is over: it
+  // resolves cancelled (the harness is told its request will not be answered)
+  // and leaves the store, so no read surface offers it and no answer can be
+  // accepted for a turn that no longer exists. A question is bound to the turn
+  // that was in flight for its session when it arrived; one turn ending never
+  // cancels another session's question, and a question asked outside any turn
+  // has no turn to end, so it stays until stop() or a dropped transport.
+  function endTurn(sessionKey) {
+    if (!sessionKey) return;
+    const depth = turnsInFlight.get(sessionKey);
+    if (depth === undefined) return;
+    if (depth > 1) {
+      turnsInFlight.set(sessionKey, depth - 1);
+      return;
+    }
+    turnsInFlight.delete(sessionKey);
+    // A question whose provenance is this session asked into this turn, so it
+    // ends with it. A question with no provenance (a harness holding several
+    // sessions that named none) cannot be attributed to a turn at all, so it is
+    // left for stop() or the transport dropping, rather than cancelled against
+    // a turn it may not belong to.
+    for (const [id, question] of questions) {
+      if (question.turnSession !== sessionKey) continue;
+      questions.delete(id);
+      question.resolve({ outcome: { outcome: 'cancelled' } });
+    }
   }
 
   // Session updates are the harness speaking about its own session: they are
@@ -196,6 +254,9 @@ export function createAcpAdapter({ peer, now = () => new Date() } = {}) {
   function questionOptions(params) {
     if (!Array.isArray(params?.options) || params.options.length === 0) {
       throw new TransportError('invalid-request', 'ACP permission request has no options');
+    }
+    if (params.options.length > MAX_QUESTION_OPTIONS) {
+      throw new TransportError('invalid-request', `ACP permission request has more than ${MAX_QUESTION_OPTIONS} options`);
     }
     const seen = new Set();
     const options = [];
@@ -248,6 +309,14 @@ export function createAcpAdapter({ peer, now = () => new Date() } = {}) {
     } catch (error) {
       return Promise.reject(error);
     }
+    // The store is bounded: a harness that outruns the owner is refused with a
+    // protocol error it can act on, instead of growing the store silently.
+    if (questions.size >= MAX_PENDING_QUESTIONS) {
+      return Promise.reject(new TransportError(
+        'too-many-questions',
+        `ACP adapter already holds ${MAX_PENDING_QUESTIONS} unanswered questions`,
+      ));
+    }
     const id = newQuestionId();
     const question = {
       id,
@@ -260,15 +329,36 @@ export function createAcpAdapter({ peer, now = () => new Date() } = {}) {
       options,
       observedAt: observedAt(),
     };
+    // What the question is bound to, recorded when it arrives: the session
+    // whose turn was in flight, or null if no turn was open. Internal
+    // bookkeeping — never part of a projection.
+    const turnSession = turnsInFlight.has(question.sessionId) ? question.sessionId : null;
     return new Promise((resolve) => {
-      questions.set(id, { ...question, resolve });
+      questions.set(id, { ...question, turnSession, resolve });
     });
+  }
+
+  // A dropped transport is not a stopped adapter: the harness is gone without
+  // a protocol goodbye, so every question it asked is unanswerable and the
+  // adapter must stop reporting a status it can no longer observe.
+  function onPeerClosed() {
+    // `stop()` closes the peer on purpose; that is an ordered shutdown, not a
+    // dropped harness, and it has already cancelled the questions.
+    if (disconnected || stopped) return;
+    disconnected = true;
+    started = false;
+    cancelAllQuestions();
+    turnsInFlight.clear();
+    emitStatus('failed');
   }
 
   peer.onMessage(onPeerMessage);
   // A peer that cannot carry agent requests (an older transport) leaves the
   // adapter read-only for questions instead of pretending they are handled.
   if (typeof peer.onRequest === 'function') peer.onRequest(onPeerRequest);
+  // A peer that cannot signal a drop leaves questions alive until stop(); that
+  // is the same read-only fallback, stated rather than assumed.
+  if (typeof peer.onClose === 'function') peer.onClose(onPeerClosed);
 
   return {
     capabilities: ACP_CAPABILITIES,
@@ -289,6 +379,12 @@ export function createAcpAdapter({ peer, now = () => new Date() } = {}) {
       protocolVersion = result.protocolVersion;
       started = true;
       stopped = false;
+      // A start is a new connection over this peer, so the drop that ended the
+      // last one no longer describes the current transport. Without this reset
+      // the second drop would be ignored and the very defect #83 reports —
+      // answerable questions on a dead harness, status stuck at `working` —
+      // would come back silently on a restarted adapter.
+      disconnected = false;
       emitStatus('ready');
       return { protocolVersion };
     },
@@ -302,10 +398,8 @@ export function createAcpAdapter({ peer, now = () => new Date() } = {}) {
       } finally {
         // A stopped adapter cannot answer, so resolve every outstanding
         // permission request as cancelled instead of leaving it hanging.
-        for (const question of questions.values()) {
-          question.resolve({ outcome: { outcome: 'cancelled' } });
-        }
-        questions.clear();
+        cancelAllQuestions();
+        turnsInFlight.clear();
         emitStatus('stopped');
       }
     },
@@ -337,8 +431,19 @@ export function createAcpAdapter({ peer, now = () => new Date() } = {}) {
           ? params.sessionId.trim()
           : null;
         const turnSessionId = requestedSessionId ?? soleSessionId();
-        const result = await peer.request(method, params);
+        // The turn is in flight from the moment its prompt is sent: that is the
+        // window in which a question asked for this session is answerable.
+        const turnKey = turnSessionId;
+        if (turnKey) beginTurn(turnKey);
+        let result;
+        try {
+          result = await peer.request(method, params);
+        } catch (error) {
+          if (turnKey) endTurn(turnKey);
+          throw error;
+        }
         if (!isObject(result) || typeof result.stopReason !== 'string' || result.stopReason.trim() === '') {
+          if (turnKey) endTurn(turnKey);
           throw new TransportError('invalid-response', 'ACP session/prompt response is missing stopReason');
         }
         const stopReason = result.stopReason.trim();
@@ -353,6 +458,11 @@ export function createAcpAdapter({ peer, now = () => new Date() } = {}) {
           observedAt: observedAt(),
         }));
         emitStatus(next);
+        // The turn the harness just reported as complete is over, so any
+        // question it was still holding resolves cancelled and leaves the
+        // store — before the caller sees the result, so a read that follows
+        // the turn's end can never offer an answerable question for it.
+        if (turnKey) endTurn(turnKey);
         return { stopReason };
       }
       return peer.request(method, params);
@@ -441,6 +551,7 @@ export function createAcpAdapter({ peer, now = () => new Date() } = {}) {
 export function createReplayPeer({ responses = {}, notifications = [] } = {}) {
   const handlers = new Set();
   const requestHandlers = new Set();
+  const closeHandlers = new Set();
   const calls = [];
   let closed = false;
   let notificationIndex = 0;
@@ -479,8 +590,23 @@ export function createReplayPeer({ responses = {}, notifications = [] } = {}) {
       requestHandlers.add(handler);
       return () => requestHandlers.delete(handler);
     },
+    // A real stdio peer signals the drop when the harness process goes away;
+    // the replay peer signals it on close so the same handler runs.
+    onClose(handler) {
+      closeHandlers.add(handler);
+      return () => closeHandlers.delete(handler);
+    },
     close() {
+      if (closed) return;
       closed = true;
+      for (const handler of closeHandlers) handler();
+    },
+    // Test driver: model a transport that is re-established over the same peer
+    // object (a peer the adapter keeps across a drop). A stdio peer would be a
+    // new object; a reconnecting peer is the same shape, and either way the
+    // adapter must treat the next close as a drop again.
+    reconnect() {
+      closed = false;
     },
     // Test driver: deliver an agent-initiated request (one that expects a
     // response) through the same inbound-request path a real transport uses.

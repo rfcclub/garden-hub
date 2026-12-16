@@ -687,6 +687,9 @@ export function createDashboardServer(options = {}) {
         if (readRoute.kind === 'list') {
           return json(res, 200, transportHost.listReceipts());
         }
+        if (readRoute.kind === 'capabilities') {
+          return json(res, 200, transportHost.capabilities());
+        }
         if (readRoute.kind === 'questions') {
           return json(res, 200, transportHost.listQuestions());
         }

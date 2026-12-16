@@ -15,8 +15,13 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { TransportError } from './ghub-transport.mjs';
-import { createAcpAdapter, createReplayPeer } from './ghub-transport-acp.mjs';
-import { TransportHostError, createTransportHost } from './ghub-transport-host.mjs';
+import {
+  MAX_PENDING_QUESTIONS, MAX_QUESTION_OPTION_NAME, MAX_QUESTION_OPTIONS,
+  createAcpAdapter, createReplayPeer,
+} from './ghub-transport-acp.mjs';
+import {
+  MAX_QUESTION_RESPONSE_BYTES, TransportHostError, createTransportHost,
+} from './ghub-transport-host.mjs';
 import { createDashboardServer } from './ghub-dashboard.mjs';
 
 const TOKEN = 'fixture-transport-token';
@@ -269,6 +274,8 @@ test('PERMISSION-4: an enabled session-answer command answers once and replays t
   assert.deepEqual(host.listQuestions(), {
     source: 'available',
     questions: [questionProjection(question.id)],
+    dropped: 0,
+    incomplete_reasons: [],
   });
 
   const first = await host.execute({
@@ -292,7 +299,9 @@ test('PERMISSION-4: an enabled session-answer command answers once and replays t
   assert.equal(replay.duplicate, true);
   assert.equal(replay.id, first.id);
   assert.deepEqual(replay.outcome, first.outcome);
-  assert.deepEqual(host.listQuestions(), { source: 'available', questions: [] });
+  assert.deepEqual(host.listQuestions(), {
+    source: 'available', questions: [], dropped: 0, incomplete_reasons: [],
+  });
   assert.equal(host.listReceipts().receipts.length, 1);
 });
 
@@ -394,13 +403,17 @@ test('PERMISSION-6: the question route is authenticated and the answer command i
       headers: { authorization: `Bearer ${TOKEN}` },
     });
     assert.equal(missingOrigin.status, 200);
-    assert.deepEqual(missingOrigin.body, { source: 'available', questions: [questionProjection(question.id)] });
+    assert.deepEqual(missingOrigin.body, {
+      source: 'available', questions: [questionProjection(question.id)], dropped: 0, incomplete_reasons: [],
+    });
 
     const listed = await http(running.socketPath, '/api/transport/questions', {
       headers: { authorization: `Bearer ${TOKEN}`, origin: ORIGIN },
     });
     assert.equal(listed.status, 200);
-    assert.deepEqual(listed.body, { source: 'available', questions: [questionProjection(question.id)] });
+    assert.deepEqual(listed.body, {
+      source: 'available', questions: [questionProjection(question.id)], dropped: 0, incomplete_reasons: [],
+    });
     // Only allowlisted question fields cross; no tool title or content.
     const wire = JSON.stringify(listed.body);
     assert.ok(!wire.includes('secret command text'));
@@ -422,7 +435,9 @@ test('PERMISSION-6: the question route is authenticated and the answer command i
     const empty = await http(running.socketPath, '/api/transport/questions', {
       headers: { authorization: `Bearer ${TOKEN}`, origin: ORIGIN },
     });
-    assert.deepEqual(empty.body, { source: 'available', questions: [] });
+    assert.deepEqual(empty.body, {
+      source: 'available', questions: [], dropped: 0, incomplete_reasons: [],
+    });
 
     // The question path is read-only: it has no POST route.
     const write = await http(running.socketPath, '/api/transport/questions', {
@@ -450,8 +465,472 @@ test('PERMISSION-7: without an adapter the read surface reports unavailable, not
       headers: { authorization: `Bearer ${TOKEN}`, origin: ORIGIN },
     });
     assert.equal(response.status, 200);
-    assert.deepEqual(response.body, { source: 'unavailable', questions: [] });
+    assert.deepEqual(response.body, {
+      source: 'unavailable', questions: [], dropped: 0, incomplete_reasons: [],
+    });
   } finally {
     await running.close();
   }
+});
+// --- a question lives only as long as the turn that asked it (issue #83) -----
+//
+// The pending store was bound to `stop()`, not to the turn or the connection
+// that asked the question. So a question stayed answerable after its turn
+// ended, after the hub cancelled the turn, and after the harness dropped — and
+// a dropped harness still reported `working`. These pin the lifecycle: the
+// question resolves as cancelled when its turn ends, when the peer closes, and
+// it leaves `pendingQuestions()` in the same breath. Only the protocol's own
+// turn end counts: a `session/cancel` that the harness has not confirmed is a
+// request, not an outcome.
+
+function deferred() {
+  let resolve;
+  let reject;
+  const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
+  return { promise, resolve, reject };
+}
+
+test('PERMISSION-12: a question is cancelled when its turn ends normally', async () => {
+  const turn = deferred();
+  const peer = replayPeer({ responses: { 'session/prompt': () => turn.promise } });
+  const adapter = await startedAdapter(peer);
+
+  const prompt = adapter.request('session/prompt', { sessionId: 'sess-1' });
+  const response = askPermission(peer);
+  const [question] = adapter.pendingQuestions();
+  assert.ok(question, 'a question asked during a turn is pending');
+
+  turn.resolve({ stopReason: 'end_turn' });
+  await prompt;
+
+  assert.deepEqual(await response, { outcome: { outcome: 'cancelled' } });
+  assert.deepEqual(adapter.pendingQuestions(), [], 'the question left the store with its turn');
+  assert.throws(
+    () => adapter.answerQuestion(question.id, 'allow-once'),
+    (error) => error instanceof TransportError && error.code === 'unknown-question',
+  );
+  await adapter.stop();
+});
+
+test('PERMISSION-13: a question is cancelled when the hub cancels the turn, but not before the harness confirms', async () => {
+  const turn = deferred();
+  const peer = replayPeer({ responses: { 'session/prompt': () => turn.promise } });
+  const adapter = await startedAdapter(peer);
+
+  const prompt = adapter.request('session/prompt', { sessionId: 'sess-1' });
+  const response = askPermission(peer);
+  const [question] = adapter.pendingQuestions();
+
+  // Asking the harness to cancel is a request. The turn is still alive until
+  // the harness answers, so the question must still be answerable here.
+  adapter.send('session/cancel', { sessionId: 'sess-1' });
+  assert.equal(adapter.pendingQuestions().length, 1, 'an unconfirmed cancel does not end the turn');
+  assert.deepEqual(adapter.answerQuestion(question.id, 'reject-once'), {
+    outcome: { outcome: 'selected', optionId: 'reject-once' },
+  });
+  await response;
+
+  // A second turn, this time cancelled by the harness.
+  const cancelledTurn = deferred();
+  const cancelledPeer = replayPeer({ responses: { 'session/prompt': () => cancelledTurn.promise } });
+  const cancelledAdapter = await startedAdapter(cancelledPeer);
+  const cancelledPrompt = cancelledAdapter.request('session/prompt', { sessionId: 'sess-1' });
+  const cancelledResponse = askPermission(cancelledPeer);
+  assert.equal(cancelledAdapter.pendingQuestions().length, 1);
+  cancelledAdapter.send('session/cancel', { sessionId: 'sess-1' });
+  cancelledTurn.resolve({ stopReason: 'cancelled' });
+  await cancelledPrompt;
+  assert.deepEqual(await cancelledResponse, { outcome: { outcome: 'cancelled' } });
+  assert.deepEqual(cancelledAdapter.pendingQuestions(), []);
+
+  turn.resolve({ stopReason: 'end_turn' });
+  await prompt;
+  await adapter.stop();
+  await cancelledAdapter.stop();
+});
+
+test('PERMISSION-14: a dropped peer cancels every question and stops claiming it is working', async () => {
+  const turn = deferred();
+  const peer = replayPeer({ responses: { 'session/prompt': () => turn.promise } });
+  const adapter = await startedAdapter(peer);
+
+  const prompt = adapter.request('session/prompt', { sessionId: 'sess-1' });
+  const response = askPermission(peer);
+  assert.equal(adapter.pendingQuestions().length, 1);
+  assert.equal(adapter.diagnostics().status, 'working');
+
+  peer.close();
+
+  assert.deepEqual(await response, { outcome: { outcome: 'cancelled' } });
+  assert.deepEqual(adapter.pendingQuestions(), [], 'a dropped harness leaves no answerable question');
+  const after = adapter.diagnostics();
+  assert.equal(after.status, 'failed', 'a dropped peer is not a working adapter');
+  assert.notEqual(after.status, 'working');
+  assert.equal(after.started, false);
+  // The turn cannot still be in flight either: the prompt never resolves, so
+  // the turn is over as far as this adapter can observe.
+  turn.resolve({ stopReason: 'end_turn' });
+  await prompt.catch(() => {});
+  assert.deepEqual(adapter.pendingQuestions(), []);
+});
+
+test('PERMISSION-15: one turn ending leaves another turn\'s question answerable', async () => {
+  let turnCount = 0;
+  const turns = new Map();
+  const peer = replayPeer({
+    responses: {
+      'session/new': () => ({ sessionId: `sess-${++turnCount}` }),
+      'session/prompt': (params) => turns.get(params.sessionId).promise,
+    },
+  });
+  const adapter = await startedAdapter(peer);
+  await adapter.request('session/new', {});
+
+  for (const id of ['sess-1', 'sess-2']) turns.set(id, deferred());
+  const first = adapter.request('session/prompt', { sessionId: 'sess-1' });
+  const second = adapter.request('session/prompt', { sessionId: 'sess-2' });
+
+  const askFirst = askPermission(peer, { ...PERMISSION_PARAMS, sessionId: 'sess-1' });
+  const askSecond = askPermission(peer, { ...PERMISSION_PARAMS, sessionId: 'sess-2' });
+  assert.equal(adapter.pendingQuestions().length, 2);
+
+  turns.get('sess-1').resolve({ stopReason: 'end_turn' });
+  await first;
+
+  const remaining = adapter.pendingQuestions();
+  assert.equal(remaining.length, 1, 'only the finished turn\'s question is gone');
+  assert.equal(remaining[0].sessionId, 'sess-2');
+  assert.deepEqual(await askFirst, { outcome: { outcome: 'cancelled' } });
+
+  adapter.answerQuestion(remaining[0].id, 'allow-once');
+  assert.deepEqual(await askSecond, { outcome: { outcome: 'selected', optionId: 'allow-once' } });
+  turns.get('sess-2').resolve({ stopReason: 'end_turn' });
+  await second;
+  await adapter.stop();
+});
+
+test('PERMISSION-16: a question asked outside any turn has no turn to end, and stop still cancels it', async () => {
+  const peer = replayPeer();
+  const adapter = await startedAdapter(peer);
+
+  // No prompt is in flight, so there is no turn this question can be bound to.
+  // It is kept (the adapter does not invent a turn) and it is ended only by
+  // stop() or a dropped transport.
+  const response = askPermission(peer);
+  assert.equal(adapter.pendingQuestions().length, 1);
+  assert.equal(adapter.diagnostics().started, true, 'an unattributed question does not end the adapter');
+
+  await adapter.stop();
+  assert.deepEqual(await response, { outcome: { outcome: 'cancelled' } });
+  assert.deepEqual(adapter.pendingQuestions(), []);
+});
+
+test('PERMISSION-17: a failed prompt ends its turn, so a stale question cannot outlive it', async () => {
+  const peer = replayPeer({
+    responses: {
+      'session/prompt': async () => {
+        throw new TransportError('replay-missing', 'harness died mid-turn');
+      },
+    },
+  });
+  const adapter = await startedAdapter(peer);
+
+  // The question arrives while the prompt is in flight, then the prompt itself
+  // fails: the turn is over either way.
+  const prompt = adapter.request('session/prompt', { sessionId: 'sess-1' });
+  prompt.catch(() => {});
+  const response = askPermission(peer).catch(() => null);
+  assert.equal(adapter.pendingQuestions().length, 1);
+
+  await assert.rejects(() => prompt);
+  assert.deepEqual(adapter.pendingQuestions(), [], 'a turn that failed is still a turn that ended');
+  await adapter.stop();
+  await response;
+});
+
+test('PERMISSION-18: an ordered stop reports stopped, not failed, and the close it causes is not a drop', async () => {
+  const peer = replayPeer();
+  const adapter = await startedAdapter(peer);
+
+  const response = askPermission(peer);
+  assert.equal(adapter.pendingQuestions().length, 1);
+
+  // stop() closes the peer on purpose. The replay peer fires onClose from
+  // close(), so this exercises the exact ordering a real peer would produce.
+  await adapter.stop();
+
+  assert.deepEqual(await response, { outcome: { outcome: 'cancelled' } });
+  const diagnostics = adapter.diagnostics();
+  assert.equal(diagnostics.status, 'stopped', 'an ordered shutdown is not a dropped harness');
+  assert.notEqual(diagnostics.status, 'failed');
+  assert.equal(diagnostics.started, false);
+  assert.deepEqual(adapter.pendingQuestions(), []);
+});
+
+test('PERMISSION-19: a peer that cannot signal a close still works, and stop still ends its questions', async () => {
+  // An older transport: no onClose at all. The adapter must accept it and fall
+  // back to stop() as the only ending, rather than refusing to start.
+  const peer = replayPeer();
+  delete peer.onClose;
+  const adapter = await startedAdapter(peer);
+  assert.equal(adapter.diagnostics().started, true, 'a peer without onClose is still a usable transport');
+
+  const prompt = adapter.request('session/prompt', { sessionId: 'sess-1' });
+  const response = askPermission(peer);
+  assert.equal(adapter.pendingQuestions().length, 1);
+
+  await adapter.stop();
+  assert.deepEqual(await response, { outcome: { outcome: 'cancelled' } });
+  prompt.catch(() => {});
+});
+
+test('PERMISSION-20: a restarted adapter treats the next drop as a drop, not as already handled', async () => {
+  // A restart over the same peer is a new connection: the first drop must not
+  // latch a flag that makes the second drop silent. Without the reset, the
+  // adapter reproduces #83 exactly — a pending question on a dead harness and a
+  // status still reading `working`.
+  const peer = replayPeer();
+  const adapter = await startedAdapter(peer);
+
+  peer.close();
+  assert.equal(adapter.diagnostics().status, 'failed');
+
+  peer.reconnect();
+  await adapter.start();
+  await adapter.request('session/new', {});
+  assert.equal(adapter.diagnostics().status, 'working');
+
+  const response = askPermission(peer);
+  const [question] = adapter.pendingQuestions();
+  assert.ok(question, 'a question asked after the restart is pending');
+
+  peer.close();
+
+  assert.deepEqual(await response, { outcome: { outcome: 'cancelled' } });
+  assert.deepEqual(adapter.pendingQuestions(), [], 'the second drop ends its questions too');
+  const after = adapter.diagnostics();
+  assert.equal(after.status, 'failed');
+  assert.notEqual(after.status, 'working');
+  assert.equal(after.started, false);
+  assert.throws(
+    () => adapter.answerQuestion(question.id, 'allow-once'),
+    (error) => error instanceof TransportError && error.code === 'unknown-question',
+  );
+});
+
+
+// --- bounds on the pending store and the read projection (issue #82) ---------
+//
+// Neither the store nor the read route had a bound: an agent asking more
+// questions than the owner could answer accumulated them, and one question
+// carrying many options amplified into a multi-megabyte response. These pin a
+// bound at both ends, and pin that a projection which cannot return everything
+// says what it withheld instead of growing silently — the discipline #72
+// established for the event log.
+
+function manyOptions(count) {
+  return Array.from({ length: count }, (_, index) => ({
+    optionId: `opt-${index}`,
+    name: `Option ${index} `.padEnd(MAX_QUESTION_OPTION_NAME, 'x'),
+    kind: 'allow_once',
+  }));
+}
+
+test('PERMISSION-8: the pending store is bounded and refuses instead of accumulating', async () => {
+  const peer = replayPeer();
+  const adapter = await startedAdapter(peer);
+
+  // The inbound handler registers a question synchronously, so the store's
+  // length after an attempt says which of the two things happened.
+  let held = 0;
+  let refused = null;
+  for (let i = 0; i < 200 && refused === null; i += 1) {
+    const attempt = askPermission(peer);
+    attempt.catch(() => {});
+    const now = adapter.pendingQuestions().length;
+    if (now === held + 1) held = now;
+    else if (now === held) refused = attempt;
+    else assert.fail(`the store changed by more than one: ${held} -> ${now}`);
+  }
+
+  assert.ok(held > 0, 'the store accepts questions until it is full');
+  assert.ok(held <= MAX_PENDING_QUESTIONS, `the store must hold at most ${MAX_PENDING_QUESTIONS}, held ${held}`);
+  assert.ok(refused !== null, 'the store must refuse once full rather than accumulate');
+  await assert.rejects(
+    () => refused,
+    (error) => error instanceof TransportError && error.code === 'too-many-questions',
+  );
+  assert.equal(adapter.pendingQuestions().length, held, 'a refused question is not queued');
+  await adapter.stop();
+});
+
+test('PERMISSION-9: one question cannot carry an unbounded number of options', async () => {
+  const peer = replayPeer();
+  const adapter = await startedAdapter(peer);
+
+  const attempt = askPermission(peer, { ...PERMISSION_PARAMS, options: manyOptions(MAX_QUESTION_OPTIONS + 1) });
+  attempt.catch(() => {});
+  assert.deepEqual(adapter.pendingQuestions(), [], 'an over-wide question is refused before it is queued');
+  await assert.rejects(
+    () => attempt,
+    (error) => error instanceof TransportError && error.code === 'invalid-request',
+  );
+
+  // A question within the bound is accepted and keeps every option it offered.
+  const accepted = askPermission(peer, { ...PERMISSION_PARAMS, options: manyOptions(MAX_QUESTION_OPTIONS) });
+  const [question] = adapter.pendingQuestions();
+  assert.equal(question.options.length, MAX_QUESTION_OPTIONS);
+  adapter.answerQuestion(question.id, 'opt-0');
+  await accepted;
+  await adapter.stop();
+});
+
+test('PERMISSION-10: the read projection is bounded and reports what it withheld', async () => {
+  const peer = replayPeer();
+  const adapter = await startedAdapter(peer);
+
+  // Fill the store with questions wide enough that a whole projection cannot
+  // fit the response bound.
+  const asked = [];
+  while (adapter.pendingQuestions().length < MAX_PENDING_QUESTIONS) {
+    const attempt = askPermission(peer, { ...PERMISSION_PARAMS, options: manyOptions(MAX_QUESTION_OPTIONS) });
+    attempt.catch(() => {});
+    asked.push(attempt);
+    if (adapter.pendingQuestions().length !== asked.length) break;
+  }
+  assert.ok(adapter.pendingQuestions().length >= 2, 'enough pending questions to exceed the bound');
+
+  const host = createTransportHost({
+    stateRoot: tmpdirFor('state'),
+    token: TOKEN,
+    enabledCommands: ['session-answer'],
+    adapter,
+    now: () => NOW,
+  });
+
+  const page = host.listQuestions();
+  assert.equal(page.source, 'available');
+  assert.ok(page.questions.length > 0, 'a bounded page still returns questions');
+  // The bound is on the body that leaves the host, so it is the whole envelope
+  // that has to fit -- not the sum of its parts. Measuring the array alone is
+  // what let the first version of this bound overshoot by the envelope's own
+  // bytes once `dropped` was counted.
+  const wire = Buffer.byteLength(JSON.stringify(page));
+  assert.ok(wire <= MAX_QUESTION_RESPONSE_BYTES, `the page must fit its budget, got ${wire} bytes`);
+  assert.equal(
+    page.questions.length + page.dropped,
+    adapter.pendingQuestions().length,
+    'every pending question is either returned or counted as dropped',
+  );
+  assert.ok(page.dropped > 0, 'the questions that do not fit are counted, not hidden');
+  assert.deepEqual(page.incomplete_reasons, ['response-byte-limit']);
+  await adapter.stop();
+});
+
+test('PERMISSION-10b: a single question wider than the budget is still returned whole and counted', async () => {
+  const peer = replayPeer();
+  const adapter = await startedAdapter(peer);
+
+  // One question carrying the widest option set the seam admits.
+  const response = askPermission(peer, { ...PERMISSION_PARAMS, options: manyOptions(MAX_QUESTION_OPTIONS) });
+  const host = createTransportHost({
+    stateRoot: tmpdirFor('state'),
+    token: TOKEN,
+    enabledCommands: ['session-answer'],
+    adapter,
+    now: () => NOW,
+  });
+
+  const belowBudget = host.listQuestions({ maxBytes: 1 });
+  assert.equal(belowBudget.questions.length, 1, 'a page never hides the only question it has');
+  assert.equal(belowBudget.dropped, 0);
+  assert.deepEqual(belowBudget.incomplete_reasons, []);
+  assert.ok(
+    Buffer.byteLength(JSON.stringify(belowBudget)) > 1,
+    'that question genuinely exceeds the budget it was measured against',
+  );
+
+  // With a budget smaller than the store but big enough for one question, the
+  // page still reports what it left behind.
+  const second = askPermission(peer, { ...PERMISSION_PARAMS, options: manyOptions(MAX_QUESTION_OPTIONS) });
+  second.catch(() => {});
+  const oneFits = host.listQuestions({ maxBytes: Buffer.byteLength(JSON.stringify(belowBudget)) });
+  assert.equal(oneFits.questions.length, 1);
+  assert.ok(oneFits.dropped >= 1, 'the question that did not fit is counted');
+  assert.deepEqual(oneFits.incomplete_reasons, ['response-byte-limit']);
+
+  adapter.answerQuestion(belowBudget.questions[0].id, 'opt-0');
+  await response;
+  await adapter.stop();
+});
+
+test('PERMISSION-10c: a page that exactly fills its budget is not shrunk by a byte', async () => {
+  const peer = replayPeer();
+  const adapter = await startedAdapter(peer);
+
+  // Three narrow questions: a page of all three fits the default bound, so the
+  // byte total of the whole page is a real budget rather than a truncated one.
+  const asked = [];
+  for (let index = 0; index < 3; index += 1) {
+    const attempt = askPermission(peer, {
+      ...PERMISSION_PARAMS,
+      toolCall: { toolCallId: `call-${index}`, title: 'Run a command', content: 'x' },
+    });
+    attempt.catch(() => {});
+    asked.push(attempt);
+  }
+  const host = createTransportHost({
+    stateRoot: tmpdirFor('state'),
+    token: TOKEN,
+    enabledCommands: ['session-answer'],
+    adapter,
+    now: () => NOW,
+  });
+
+  const whole = host.listQuestions();
+  assert.equal(whole.questions.length, 3, 'all three fit the default bound');
+  assert.equal(whole.dropped, 0);
+  // The budget is the body that leaves the host, so the exact byte total of
+  // this page is the smallest bound that must still return all of it. A fit
+  // test that reserves one byte too many -- `>= maxBytes` for `> maxBytes` --
+  // silently shrinks every page at its own boundary, and no test that only
+  // asserts `<= budget` notices.
+  const exact = Buffer.byteLength(JSON.stringify(whole));
+
+  const atExact = host.listQuestions({ maxBytes: exact });
+  assert.equal(atExact.questions.length, 3, `a page exactly at its budget must be returned whole`);
+  assert.equal(atExact.dropped, 0);
+  assert.equal(Buffer.byteLength(JSON.stringify(atExact)), exact);
+
+  const oneShort = host.listQuestions({ maxBytes: exact - 1 });
+  assert.equal(oneShort.questions.length, 2, 'one byte short of the budget admits one question fewer');
+  assert.equal(oneShort.dropped, 1);
+  assert.deepEqual(oneShort.incomplete_reasons, ['response-byte-limit']);
+  assert.equal(oneShort.questions.length + oneShort.dropped, 3);
+
+  for (const question of whole.questions) adapter.answerQuestion(question.id, 'allow-once');
+  await Promise.allSettled(asked);
+  await adapter.stop();
+});
+
+test('PERMISSION-11: a projection that fits reports nothing dropped', async () => {
+  const peer = replayPeer();
+  const adapter = await startedAdapter(peer);
+  const response = askPermission(peer);
+
+  const host = createTransportHost({
+    stateRoot: tmpdirFor('state'),
+    token: TOKEN,
+    enabledCommands: ['session-answer'],
+    adapter,
+    now: () => NOW,
+  });
+  const page = host.listQuestions();
+  assert.equal(page.dropped, 0);
+  assert.deepEqual(page.incomplete_reasons, []);
+  assert.equal(page.questions.length, 1);
+
+  adapter.answerQuestion(page.questions[0].id, 'allow-once');
+  await response;
+  await adapter.stop();
 });

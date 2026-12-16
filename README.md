@@ -372,28 +372,77 @@ event log, behind a neutral adapter interface (`{ id, read() }`). The dashboard
 serves them at `GET /api/sessions`; nothing is started, stopped, answered or
 resumed.
 
-Each session reports `id`, `harness`, `workspace`, `state` and `provenance`. A
-session id is `"<source>:<digest>"`, where the digest is derived from the
-source's own identifier so the raw identifier never crosses the boundary. The
-event log carries no workspace label, so `workspace` is `null` rather than a
-guess.
+Each session reports `id`, `harness`, `workspace`, `state`, `liveness`,
+`attention` and `provenance`. A session id is `"<source>:<digest>"`, where the
+digest is derived from the source's own identifier so the raw identifier never
+crosses the boundary. The event log carries no workspace label, so `workspace`
+is `null` rather than a guess.
+
+`state` is derived from two separate facts, each reduced on its own axis:
+
+| axis | question it answers | `observed_at` follows |
+| --- | --- | --- |
+| `liveness` | is the process working, and when was that last observed | the newest record that stated an outcome (`working`, `done`, `stopped`) |
+| `attention` | is the owner being waited on, and since when | `since` is the **first** unresolved block, never rewritten by later activity |
+
+`state` is `waiting` whenever an attention item is open, whatever the process is
+doing — a session that keeps heartbeating while it waits on its owner is both
+working and waiting, and a heartbeat is not an answer. Otherwise `state` is its
+liveness. Only a `done` liveness closes an attention item: a session that ended
+is no longer waiting for anyone. This split is why the fields exist: folding
+both facts into one ordered reduction let a later heartbeat erase a block, so a
+parked session read `working` for as long as it was parked, and a wait older
+than the staleness window collapsed to `unknown` — a nine-hour wait was
+guaranteed to be shown as a dead session.
+
+Staleness follows the same split, and the two answers are different:
+
+- the row is as fresh as its newest fact of *any* kind (`stale`), so a session
+  whose only fact is its own block is a current row rather than a stale one;
+- `liveness.stale` speaks only about liveness, and is `true` when no liveness
+  was ever reported — a row parked since it started has no liveness to be stale.
+
+Neither lets an open wait expire: the age of a wait is information to display,
+not evidence that the fact lapsed.
+
+A session is identified by `(source, instance_id)`, never by `instance_id`
+alone. One page may carry records from more than one source, and two harnesses
+may each legitimately use `"1"`: those are two sessions, and the row's
+`provenance.source` names which one it belongs to. Which sources a page speaks
+for is reported at page level as `sources`; a single-source projection is
+`[adapterId]`. The page's own adapter id is always declared, so a source that
+carries no per-record `source` keeps the single-source behaviour unchanged.
 
 `provenance` carries the `source`, a `kind` of `reported` or `observed`, the
 `observed_at` time and whether the observation is `complete`. Honest degradation
 is the rule:
 
 - a source whose newest record is older than the staleness window (900 seconds
-  by default, `sessionStaleAfterSeconds`) reports `source: "stale"` and every
-  state becomes `unknown`; a stale `done` is not a confirmed `done`;
+  by default, `sessionStaleAfterSeconds`) reports `source: "stale"`. Liveness
+  that cannot be confirmed as recent becomes `unknown` — a stale `done` is not a
+  confirmed `done` — while an open attention item stays `waiting`, because the
+  wait is a fact about the owner that activity cannot age out;
 - a record with no session identifier is never merged into another session; it
   appears once as an `unknown`, incomplete session with `id: null`;
+- a record whose `source` the page never declared is not folded into any other
+  session: it keeps its own row, with the state it reported and
+  `provenance.reason: "undeclared-source"`, and the page goes `complete: false`.
+  Dropping the row would hide the very session that most needs attention, so the
+  row is shown and the page refuses to vouch for it. A source label that is not
+  a name (a path, a sentence) never crosses the boundary at all;
 - a source that cannot be read reports `source: "unavailable"` with an empty
   list and `complete: false` — never a trusted empty list.
 
 Only an allowlisted field set is copied. Event payloads (prompts, transcripts,
 paths) are never read, and an unconfigured harness name becomes
-`Other harness`. Later capabilities (`answer`, `interrupt`, `changes`,
-`terminal`) are returned in an `unsupported` array with `status: "unsupported"`.
+`Other harness`. The unavailable surfaces (`interrupt`, `changes`, `terminal`)
+are returned in an `unsupported` array with `status: "unsupported"`. Answer
+capability is not reported by the dashboard. The authenticated
+`GET /api/transport/capabilities` reports `answer` as `unsupported` without a
+configured host or an adapter with `answerQuestion`, `available-but-disabled`
+when that method exists but `session-answer` is disabled, and `available` when
+the command is enabled. The transport read requires the bearer token and an
+exact origin when one is supplied; an unconfigured host returns 503.
 
 The route requires authentication: a bearer token in `Authorization`, compared in
 constant time against `GHUB_DASHBOARD_TOKEN` (or a test-injected token). A
@@ -406,6 +455,20 @@ host is still a different origin and is rejected.
 
 This slice is GET-only and does not implement the shared command-receipt
 contract from #23; it is designed to be re-based on that host when it lands.
+
+A pending permission question is bound to the turn that asked it, not to the
+adapter's lifetime. It stops being answerable the moment that turn ends — the
+prompt's own `stopReason`, including `cancelled`, or the prompt failing — and it
+leaves the read surface in the same step, so an answer never lands in a turn
+that is already over and a stale card cannot grant permission with a receipt
+saying it succeeded. Two endings are deliberately *not* turn ends: a
+`session/cancel` the hub sends stays a request until the harness confirms it with
+`stopReason: 'cancelled'`, and a question asked with no turn in flight is never
+attributed to some other turn. A dropped transport is distinct from `stop()`: the
+optional `peer.onClose` signal cancels every question, clears `started`, and
+reports status `failed` rather than continuing to claim `working`, while an
+ordered `stop()` reports `stopped`. A peer without `onClose` still works and falls
+back to `stop()` as the only ending.
 
 ## Dashboard service
 
