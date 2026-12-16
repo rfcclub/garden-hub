@@ -447,10 +447,22 @@ export function createAcpAdapter({ peer, now = () => new Date() } = {}) {
           result = await peer.request(method, params);
         } catch (error) {
           if (turnKey) endTurn(turnKey);
+          emitEvent(projectTransportEvent({
+            kind: 'authoritative',
+            type: 'session/prompt-failed',
+            ...(turnSessionId ? { sessionId: turnSessionId } : {}),
+            observedAt: observedAt(),
+          }));
           throw error;
         }
         if (!isObject(result) || typeof result.stopReason !== 'string' || result.stopReason.trim() === '') {
           if (turnKey) endTurn(turnKey);
+          emitEvent(projectTransportEvent({
+            kind: 'authoritative',
+            type: 'session/prompt-failed',
+            ...(turnSessionId ? { sessionId: turnSessionId } : {}),
+            observedAt: observedAt(),
+          }));
           throw new TransportError('invalid-response', 'ACP session/prompt response is missing stopReason');
         }
         const stopReason = result.stopReason.trim();
@@ -529,6 +541,15 @@ export function createAcpAdapter({ peer, now = () => new Date() } = {}) {
       const result = { outcome: { outcome: 'selected', optionId: selected } };
       question.resolve(result);
       return result;
+    },
+
+    isTurnInFlight(targetSessionId) {
+      const requested = typeof targetSessionId === 'string' && targetSessionId.trim() !== ''
+        ? targetSessionId.trim()
+        : null;
+      const key = requested ?? soleSessionId();
+      if (key) return (turnsInFlight.get(key) ?? 0) > 0;
+      return turnsInFlight.size > 0;
     },
 
     diagnostics() {
