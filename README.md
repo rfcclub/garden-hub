@@ -405,20 +405,6 @@ Staleness follows the same split, and the two answers are different:
 Neither lets an open wait expire: the age of a wait is information to display,
 not evidence that the fact lapsed.
 
-Sessions are ordered by what an owner can act on, not by identifier: rows with
-an open attention item come first (the longest wait is the most urgent), then
-sessions that are working (newest observation first), then `unknown`, then
-finished ones. The order and the 200-row cap (`MAX_SESSIONS`) are one total
-order, so the cap only ever removes rows from the end of it, and a page that
-shows a row could not have withheld one that outranks it. A capped page reports
-the count it withheld as `dropped` and names each withheld session, with its
-state, observation time and wait, in `dropped_sessions` — `sessions.length +
-dropped` is the whole observed set, and the panel states the count next to the
-rows it shows. Before this the list was sorted by the raw session key, which is
-hashed for the client: both the reading order and which sessions survived the
-cap were artefacts of a SHA-256 digest, so the row that most needed attention
-was exactly as likely to be cut as any other.
-
 A session is identified by `(source, instance_id)`, never by `instance_id`
 alone. One page may carry records from more than one source, and two harnesses
 may each legitimately use `"1"`: those are two sessions, and the row's
@@ -446,6 +432,44 @@ is the rule:
   a name (a path, a sentence) never crosses the boundary at all;
 - a source that cannot be read reports `source: "unavailable"` with an empty
   list and `complete: false` — never a trusted empty list.
+
+The list has a reading order, and the cap follows it. Both used to be decided by
+the raw session identifier: the rows were sorted by the source's own key and
+then sliced, so the order the owner read was the sort order of a digest and the
+cap dropped whichever rows the hash happened to put last — the row that most
+needed an answer was exactly as likely to be cut as an idle one.
+
+The order is a total order, so the same page orders the same way on every read:
+
+1. a source the page declares outranks one it never vouched for, so truncation
+   can never let an undeclared row displace a trusted one;
+2. then `waiting` before `working` before `done`/`stopped` before `unknown`;
+3. then the instant the rank is read by — a wait is read by how long it has
+   waited, so the **oldest** wait reads first, while every other rank is read
+   newest first;
+4. then the row id, purely as a tiebreak, never as the order itself.
+
+An instant that was never reported sorts last in both directions: an unknown age
+cannot claim to be the oldest wait or the newest sighting.
+
+`limit` (200 by default) caps by that order, and the page reports what it
+withheld as `dropped`:
+
+| field | meaning |
+| --- | --- |
+| `total` | how many rows the cap withheld, exactly |
+| `by_state` | how many of them by the `state` each reported |
+| `ids` | the withheld rows' opaque ids, up to 50 of them |
+| `ids_truncated` | `true` when the 50-name bound withheld names; a withheld row that has no id is counted in `total`/`by_state` and does not raise this |
+
+An untruncated page reports `total: 0` with empty `by_state`/`ids` rather than
+omitting the field, so a client never has to guess whether silence means "nothing
+was dropped" or "this build does not count drops". `ids` is bounded on purpose: a
+source far larger than the cap must not be able to turn attribution into the
+largest field on the page, and `total` stays exact past the bound so the loss is
+never under-reported. A withheld row is named in the same opaque id a shown row
+carries, so a reader can follow it across pages without a raw identifier
+crossing the boundary.
 
 Only an allowlisted field set is copied. Event payloads (prompts, transcripts,
 paths) are never read, and an unconfigured harness name becomes
