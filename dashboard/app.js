@@ -20,9 +20,91 @@
   const eventsBody = $('#events-body'), eventsStatus = $('#events-status'), eventsMore = $('#events-more');
   const worksBody = $('#works-body'), worksStatus = $('#works-status'), worksMore = $('#works-more');
   const sessionsBody = $('#sessions-body'), sessionsStatus = $('#sessions-status'), sessionsUnsupported = $('#sessions-unsupported');
+  const authBanner = $('#auth-banner'), authBannerText = $('#auth-banner-text'), sessionLogout = $('#session-logout');
   const repoSelect = $('#githubRepo'), projectStatus = $('#githubProjectStatus'), projectItems = $('#githubProjectItems');
   const reviewStatus = $('#githubReviewStatus'), reviewContent = $('#githubReviewContent');
   let refreshTimer = null;
+
+  const AUTH_FAILURE_REASONS = new Set([
+    'missing-session',
+    'tampered-session',
+    'session-expired',
+    'replayed-session',
+    'invalid-origin',
+    'invalid-credentials',
+  ]);
+
+  function authFailureMessage(status, reason) {
+    switch (reason) {
+      case 'session-expired':
+        return 'Session expired (401). Displayed data may be stale; sign in again to continue.';
+      case 'replayed-session':
+        return 'Session was signed out and cannot be reused (410). Sign in again to continue.';
+      case 'tampered-session':
+        return 'Session cookie is invalid (400). Sign in again to continue.';
+      case 'invalid-origin':
+        return 'Request origin or host was rejected (403). Open the dashboard from an allowed origin.';
+      case 'missing-session':
+        return 'Authentication required (401). Sign in to load dashboard data.';
+      case 'invalid-credentials':
+        return 'Authentication credentials were rejected (401). Sign in again.';
+      default:
+        return `Authentication required or session ended (${status}). Sign in to continue.`;
+    }
+  }
+
+  function showAuthBanner(status, reason) {
+    if (sessionLogout) sessionLogout.hidden = true;
+    if (!authBanner || !authBannerText) return;
+    authBannerText.textContent = authFailureMessage(status, reason);
+    authBanner.dataset.reason = reason || String(status);
+    authBanner.hidden = false;
+  }
+
+  function handleAuthResponse(response, body, { isSessionsRoute = false } = {}) {
+    const status = response && typeof response.status === 'number' ? response.status : 0;
+    if (status !== 400 && status !== 401 && status !== 403 && status !== 410) return;
+    const reason = body && typeof body.reason === 'string' ? body.reason : null;
+    if (reason && AUTH_FAILURE_REASONS.has(reason)) {
+      showAuthBanner(status, reason);
+      return;
+    }
+    if (!isSessionsRoute && (status === 401 || status === 403 || status === 410)) {
+      showAuthBanner(status, null);
+    }
+  }
+
+  if (sessionLogout) {
+    sessionLogout.addEventListener('click', async () => {
+      sessionLogout.disabled = true;
+      try {
+        const response = await fetch(new URL('/api/session/logout', window.location.origin), {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: { accept: 'application/json' },
+        });
+        const body = await response.json().catch(() => null);
+        if (response.ok) {
+          sessionLogout.hidden = true;
+          if (authBanner && authBannerText) {
+            authBannerText.textContent = 'Signed out. Session has been revoked.';
+            authBanner.dataset.reason = 'signed-out';
+            authBanner.hidden = false;
+          }
+          window.location.assign('/auth');
+          return;
+        }
+        handleAuthResponse(response, body);
+      } catch {
+        if (authBanner && authBannerText) {
+          authBannerText.textContent = 'Sign-out failed. Could not reach the dashboard server.';
+          authBanner.hidden = false;
+        }
+      } finally {
+        sessionLogout.disabled = false;
+      }
+    });
+  }
 
   function clearRefreshTimer() {
     if (refreshTimer !== null) clearTimeout(refreshTimer);
@@ -234,7 +316,12 @@
     const url = new URL(path, window.location.origin);
     if (cursor) url.searchParams.set('cursor', cursor);
     const response = await fetch(url, { headers: { accept: 'application/json' }, signal });
-    if (!response.ok) throw new Error('request failed');
+    if (!response.ok) {
+      let body = null;
+      try { body = await response.json(); } catch { /* ignore non-JSON error body */ }
+      handleAuthResponse(response, body);
+      throw new Error('request failed');
+    }
     return response.json();
   }
 
@@ -263,12 +350,14 @@
         const response = await fetch(url, { headers: { accept: 'application/json' }, signal: controller?.signal });
         if (!response.ok) {
           const error = new Error('request failed');
+          let body = null;
           try {
-            const body = await response.json();
+            body = await response.json();
             if (body && (body.reason === 'rate-limited' || body.reason === 'auth-failed')) {
               error.reason = body.reason;
             }
           } catch { /* ignore non-JSON error body */ }
+          handleAuthResponse(response, body);
           throw error;
         }
         return response.json();
@@ -602,7 +691,12 @@
         headers: { accept: 'application/json' }, signal: request.controller.signal,
       });
       if (sessionsRequest !== request) return;
-      if (!response.ok) throw new Error('sessions unavailable');
+      if (!response.ok) {
+        let body = null;
+        try { body = await response.json(); } catch { /* ignore non-JSON error body */ }
+        handleAuthResponse(response, body, { isSessionsRoute: true });
+        throw new Error('sessions unavailable');
+      }
       const page = await response.json();
       if (sessionsRequest !== request) return;
       if (!page || typeof page !== 'object' || !Array.isArray(page.sessions) ||
@@ -610,6 +704,7 @@
             !['working', 'waiting', 'done', 'stopped', 'unknown'].includes(session.state))) {
         throw new Error('invalid sessions response');
       }
+      if (sessionLogout) sessionLogout.hidden = false;
       sessionsBody.replaceChildren();
       for (const session of page.sessions) {
         const row = element('tr');

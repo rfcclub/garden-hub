@@ -245,8 +245,32 @@ The configuration file is JSON with optional lists. Every name in it is an allow
 | `ownerActionable` | Explicit regular expressions that select blocked work for the owner queue | No configured rule; queue is incomplete |
 | `queueStaleAfterSeconds` | Positive whole seconds used to flag old local source updates | `3600` |
 | `queueRefreshSeconds` | Whole seconds between refreshes, from 1 through 2,147,483 | `60` |
+| `allowedHosts` | Exact `Host` header allowlist for private-network access (no wildcards, schemes, paths, or whitespace) | Loopback only |
+| `allowedOrigins` | Exact `http://` or `https://` `Origin` allowlist (no wildcards, paths, or whitespace) | Loopback only |
+| `bindHost` | Interface/IP to bind (default `127.0.0.1`); non-loopback requires `allowedHosts` | `127.0.0.1` |
+| `tokenFile` | Path to a regular `0600`-or-stricter file containing the access token (no symlinks, empty files, or internal whitespace) | Unset |
+| `sessionTtlSeconds` | Positive whole seconds before an issued `ghub_session` cookie expires | `43200` |
+| `secureCookies` | Boolean; adds the `Secure` attribute to `ghub_session` cookies (also set automatically over TLS) | `false` |
 
 The file is validated when the server starts: wrong types, an invalid regular expression, or a repository that is not `owner/name` stops the server with a configuration error rather than silently widening what is shown.
+
+### Authenticated remote access (private network)
+
+By default the dashboard binds `127.0.0.1` and accepts only loopback `Host` and `Origin` headers. To expose it on a private network (for example over Tailscale or a LAN reverse proxy), configure an explicit host/origin allowlist and a token:
+
+```sh
+chmod 0600 /absolute/path/to/dashboard.token
+GHUB_DASHBOARD_BIND=100.64.0.1 \
+GHUB_DASHBOARD_ALLOWED_HOSTS=hub.tailnet.ts.net:47820 \
+GHUB_DASHBOARD_ALLOWED_ORIGINS=https://hub.tailnet.ts.net:47820 \
+GHUB_DASHBOARD_TOKEN_FILE=/absolute/path/to/dashboard.token \
+  node tools/ghub-dashboard.mjs
+```
+
+- **Fail-closed startup:** Non-loopback `bindHost` without `allowedHosts`, or any remote allowlist without a valid token (`options.sessionToken` > `tokenFile` > `GHUB_DASHBOARD_TOKEN`), exits with a configuration error before binding.
+- **Full-surface gate:** When a remote allowlist is configured, every route except `/auth`, `/auth.js`, `/auth.css`, `/api/session`, and `/api/session/logout` refuses unauthenticated requests before any handler runs.
+- **Session exchange:** Open `/auth` to exchange the token via same-origin `POST /api/session` for an HMAC-SHA256 signed `HttpOnly; SameSite=Strict; Path=/` cookie (`ghub_session`, with `Secure` over TLS or when `secureCookies: true`). Sign out via `POST /api/session/logout` to revoke the session id and clear the cookie.
+- **Distinct failure responses:** Missing session (`401 missing-session`), invalid credentials (`401 invalid-credentials`), expired session (`401 session-expired`), tampered cookie (`400 tampered-session`), replayed post-logout cookie (`410 replayed-session`), and wrong `Host`/`Origin` (`403 invalid-origin`).
 
 ### Operational overview
 
@@ -327,7 +351,9 @@ with an explicit reason.
 
 ### Endpoints
 
-- `GET /api/sessions` - the read-only session list (slice 1). Requires `Authorization: Bearer <token>`; see "Sessions" below.
+- `GET /auth`, `/auth.js`, `/auth.css` - strict-CSP sign-in page and assets for exchanging an access token for a session cookie.
+- `POST /api/session`, `GET /api/session`, `POST /api/session/logout` - same-origin session cookie exchange, status check, and revocation/logout.
+- `GET /api/sessions` - the read-only session list (slice 1). Accepts `Authorization: Bearer <token>` or a valid `ghub_session` cookie; see "Sessions" below.
 - `GET /api/events?limit=60&cursor=...` - bounded pages of the event log, newest first. Only `ts`, `type`, `agent` and `project` cross the boundary; event payloads are never returned.
 - `GET /api/works?limit=60&cursor=...` - bounded pages of blocked work, newest first. The cursor tracks a position in the ordering, not a snapshot: rows inserted or moved ahead of the cursor can be missed in that walk, and previously returned rows moved behind it can be repeated.
 - `GET /api/queue` - a read-only owner queue. It matches blocked reasons against `ownerActionable` and repositories against the allowlist, ignoring repository case. Unknown or future update times sort first, then the oldest updates, with rowid as a tie-breaker. The first 100 matches are returned; `truncated` marks further matches. The page refreshes every 60 seconds by default.
