@@ -123,6 +123,29 @@ test('CHANGES-7: a rename keeps both paths and is counted once', async () => {
   ]);
 });
 
+test('CHANGES-7b: a rename numstat record is keyed by its destination path', async () => {
+  // `git diff --numstat -z` writes a rename as `added<TAB>removed<TAB>` then
+  // an empty path field, then the source and destination as the next two
+  // NUL-delimited fields -- the same reversed order `status -z` uses. Reading
+  // it as a path-less row would silently drop the rename's line counts.
+  const page = await readSessionChanges({
+    workspace: '/work/repo', now: () => NOW,
+    runGit: runner({
+      status: porcelain('R  new.txt', 'old.txt'),
+      numstat: '4\t2\t\u0000old.txt\u0000new.txt\u0000',
+    }),
+  });
+  assert.deepEqual(page.files, [
+    { status: 'renamed', path: 'old.txt -> new.txt', added: 4, removed: 2 },
+  ]);
+});
+
+test('CHANGES-7c: parseNumstatZ keys a rename record by its destination path', () => {
+  const counts = parseNumstatZ('4\t2\t\u0000old.txt\u0000new.txt\u0000');
+  assert.deepEqual(counts.get('new.txt'), { added: 4, removed: 2 });
+  assert.equal(counts.get('old.txt'), undefined);
+});
+
 test('CHANGES-8: a bounded read reports what it withheld', async () => {
   const status = porcelain(...Array.from({ length: 5 }, (_, index) => `?? f${index}.txt`));
   const page = await readSessionChanges({

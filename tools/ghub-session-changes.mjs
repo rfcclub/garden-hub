@@ -91,9 +91,13 @@ function statusWord(code) {
  * Parse `git status --porcelain=v1 -z` output into `{ status, path }` rows.
  *
  * The `-z` form is NUL-delimited so a path with a space, a quote or a newline
- * is one record instead of several. A rename record carries the target path
- * first and the source second; both are kept, because dropping one half of a
- * rename is a change the owner would not see.
+ * is one record instead of several. For a rename/copy the `-z` format reverses
+ * the field order git prints without `-z`: the record after the status field is
+ * the *destination* and the next NUL-delimited field is the *source* (git-status
+ * documents this as "from -> to becomes to from"). The v1 format carries no
+ * similarity score, so the destination field has no score prefix to strip. Both
+ * paths are kept, because dropping one half of a rename is a change the owner
+ * would not see; the row is rendered `source -> destination`.
  */
 export function parsePorcelainZ(text) {
   if (typeof text !== 'string') throw new SessionChangesError('invalid-output', 'git status output must be a string');
@@ -105,7 +109,7 @@ export function parsePorcelainZ(text) {
     const path = record.slice(3);
     if (path === '') continue;
     if (code.startsWith('R') || code.startsWith('C')) {
-      // The next record is the source path of this rename/copy.
+      // `-z` writes the destination first, so the next record is the source.
       const source = records[index + 1];
       index += 1;
       files.push({ status: statusWord(code), path: source === undefined ? path : `${source} -> ${path}` });
@@ -122,19 +126,32 @@ export function parsePorcelainZ(text) {
  * A binary file is reported by git as `-\t-\t<path>`; that is a real change
  * whose size git will not count, so it is kept with null counts rather than
  * reported as zero (which would read as an empty edit).
+ *
+ * A rename (and, with `status.renames=copies`, a copy) carries its two paths
+ * in the following NUL-delimited fields, source first and destination second,
+ * with an empty path field of its own. The counts belong to the destination,
+ * which is the path the status row's `-> ...` half names; reading the record
+ * as path-less would drop the rename's line counts entirely.
  */
 export function parseNumstatZ(text) {
   if (typeof text !== 'string') throw new SessionChangesError('invalid-output', 'git diff output must be a string');
   const records = text.split('\u0000').filter((entry) => entry !== '');
   const counts = new Map();
-  for (const record of records) {
+  for (let index = 0; index < records.length; index += 1) {
+    const record = records[index];
     const firstTab = record.indexOf('\t');
     const secondTab = record.indexOf('\t', firstTab + 1);
     if (firstTab < 0 || secondTab < 0) continue;
     const added = record.slice(0, firstTab);
     const removed = record.slice(firstTab + 1, secondTab);
-    const path = record.slice(secondTab + 1);
-    if (path === '') continue;
+    let path = record.slice(secondTab + 1);
+    if (path === '') {
+      // A rename/copy record: the next two fields are source then destination.
+      const destination = records[index + 2];
+      if (destination === undefined) continue;
+      path = destination;
+      index += 2;
+    }
     counts.set(path, {
       added: added === '-' ? null : Number.parseInt(added, 10),
       removed: removed === '-' ? null : Number.parseInt(removed, 10),

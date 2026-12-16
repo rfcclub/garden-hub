@@ -28,6 +28,11 @@ const TOKEN = 'fixture-token';
 const HOST = '127.0.0.1:7000';
 const ORIGIN = `http://${HOST}`;
 const adapter = createAcpAdapter({ peer: createReplayPeer({}) });
+const peerWithoutRequests = createReplayPeer({
+  responses: { initialize: { protocolVersion: 1, agentCapabilities: {} } },
+});
+delete peerWithoutRequests.onRequest;
+const answerOnlyAdapter = createAcpAdapter({ peer: peerWithoutRequests });
 const base = { stateRoot: '/fixture', token: TOKEN, adapter };
 
 function tmpdirFor(name) {
@@ -86,6 +91,42 @@ test('DISCLOSURE-4: the policy layer exists whenever the host is configured', ()
   assert.equal(createTransportHost({ ...base, stateRoot: undefined }).capabilities().policy, 'unsupported');
 });
 
+test('permission-request disclosure follows the peer inbound-request handler, not answer availability', async () => {
+  const noRequestHost = createTransportHost({ ...base, adapter: answerOnlyAdapter, enabledCommands: ['session-answer'] });
+  const noRequest = noRequestHost.capabilities();
+  assert.equal(noRequest.answer, 'available');
+  assert.equal(noRequest.permissionRequests, 'unsupported');
+
+  const withRequests = createTransportHost({ ...base, enabledCommands: ['session-answer'] }).capabilities();
+  assert.equal(withRequests.answer, 'available');
+  assert.equal(withRequests.permissionRequests, 'available');
+
+  const unconfigured = createTransportHost({ ...base, stateRoot: undefined, enabledCommands: ['session-answer'] }).capabilities();
+  assert.equal(unconfigured.answer, 'unsupported');
+  assert.equal(unconfigured.permissionRequests, 'unsupported');
+
+  const noAdapter = createTransportHost({ ...base, adapter: null, enabledCommands: ['session-answer'] }).capabilities();
+  assert.equal(noAdapter.answer, 'unsupported');
+  assert.equal(noAdapter.permissionRequests, 'unsupported');
+
+  // The defect in issue #110: a peer without onRequest cannot create a
+  // question, and the disclosure must say so even though answer is available.
+  const peer = peerWithoutRequests;
+  const adapter = answerOnlyAdapter;
+  await adapter.start();
+  await assert.rejects(
+    () => peer.requestFromAgent('session/request_permission', {
+      sessionId: 'sess-1',
+      toolCall: { toolCallId: 'call-1', title: 'Run a command' },
+      options: [{ optionId: 'allow-once', name: 'Allow once', kind: 'allow_once' }],
+    }),
+    (error) => error.code === 'unsupported-request',
+  );
+  assert.deepEqual(adapter.pendingQuestions(), []);
+  assert.equal(noRequestHost.capabilities().answer, 'available');
+  await adapter.stop();
+});
+
 // --- authenticated route -----------------------------------------------------
 
 async function startServer(options) {
@@ -141,6 +182,10 @@ test('DISCLOSURE-5: the capabilities route reports host state and refuses unauth
       interrupt: 'available-but-disabled',
       policy: 'available',
       answer: 'available-but-disabled',
+      // Receiving permission requests is a separate fact from answering them
+      // (#110): the replay peer carries an inbound-request handler, so this
+      // transport can deliver an agent-initiated question.
+      permissionRequests: 'available',
     });
   } finally {
     await running.close();
@@ -160,4 +205,7 @@ test('DISCLOSURE-6: the dashboard footnote names the route owners, not a stale s
   // panel, so the copy does not claim a capability it cannot see.
   assert.match(text, /transport host/);
   assert.match(text, /start, interrupt, resume, the policy layer and answer/);
+  // Answer capability is the transport host's to report; the panel must not
+  // describe it as unsupported anywhere in the footnote (#84).
+  assert.doesNotMatch(text, /answer[^.]*unsupported/i);
 });

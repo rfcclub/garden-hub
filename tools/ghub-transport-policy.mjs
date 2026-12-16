@@ -31,17 +31,17 @@ export const DESTRUCTIVE_RULES = [
   {
     id: 'recursive-delete',
     label: 'recursive or forced delete (rm -r, rm -f)',
-    pattern: /(?:^|[\s;&|(`])rm\s+(?:-[a-z]*[rf][a-z]*\s+)+(?:--\s+)?\S/,
+    pattern: /(?:^|[\s;&|(`])rm\s+(?:(?:-[a-z]*[rf][a-z]*|--(?:recursive|force))\s+)+(?:--\s+)?\S/i,
   },
   {
     id: 'delete-directory',
     label: 'directory removal (rmdir)',
-    pattern: /(?:^|[\s;&|(`])rmdir\s+\S/,
+    pattern: /(?:^|[\s;&|(`])rmdir\s+\S/i,
   },
   {
     id: 'disk-write',
     label: 'raw disk write or partitioning (dd, mkfs, fdisk, parted)',
-    pattern: /(?:^|[\s;&|(`])(?:dd|mkfs(?:\.[a-z0-9]+)?|fdisk|parted)\s+\S/,
+    pattern: /(?:^|[\s;&|(`])(?:dd|mkfs(?:\.[a-z0-9]+)?|fdisk|parted)\s+\S/i,
   },
   {
     id: 'sql-destructive',
@@ -51,17 +51,17 @@ export const DESTRUCTIVE_RULES = [
   {
     id: 'pipe-to-shell',
     label: 'unreviewed script piped into a shell (curl | sh)',
-    pattern: /\b(?:curl|wget)\b[^\n|]*\|\s*(?:sudo\s+)?(?:ba|z|k)?sh\b/,
+    pattern: /\b(?:curl|wget)\b[^\n|]*\|\s*(?:sudo\s+)?(?:ba|z|k)?sh\b/i,
   },
   {
     id: 'force-push',
     label: 'forced push (git push --force, -f)',
-    pattern: /\bgit\s+push\b[^\n]*(?:--force|(?:^|\s)-f(?:\s|$))/,
+    pattern: /\bgit\s+push\b[^\n]*(?:--force|(?:^|\s)-f(?:\s|$))/i,
   },
   {
     id: 'history-rewrite',
     label: 'destructive history rewrite (git reset --hard, git clean -f)',
-    pattern: /\bgit\s+(?:reset\s+--hard|clean\s+-[a-z]*f)/,
+    pattern: /\bgit\s+(?:reset\s+--hard|clean\s+(?:-[a-z]*f|--force))/i,
   },
 ];
 

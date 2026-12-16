@@ -161,11 +161,27 @@ test('HOST-5b: interrupt records that it was requested, never that it happened',
   const adapter = fakeAdapter({ async send(method, params) { sent.push({ method, params }); } });
   const host = createTransportHost({ token: TOKEN, stateRoot: configuredStateRoot('cancel-live'), enabledCommands: ['session-cancel'], adapter, now: () => NOW });
   const receipt = await host.execute({ headers: { origin: ORIGIN, authorization: `Bearer ${TOKEN}` }, host: HOST, commandId: 'cmd-cancel-live', type: 'session-cancel', params: { sessionId: 'sess-1' } });
-  // The harness confirms with the prompt turn's stopReason, which the host
-  // cannot see at send time; claiming `cancelled: true` asserted an outcome
-  // it had not observed (#85).
-  assert.deepEqual(receipt.outcome, { requested: true });
+  // No turn is in flight for this session, so there is nothing for the
+  // harness to confirm: the receipt records the request and states it is
+  // neither pending nor cancelled (#85).
+  assert.deepEqual(receipt.outcome, { requested: true, pending: false, cancelled: false });
   assert.deepEqual(sent, [{ method: 'session/cancel', params: { sessionId: 'sess-1' } }]);
+});
+
+test('HOST-9b: session-answer on an adapter without answerQuestion is a clean 503, not a TypeError', async () => {
+  const { answerQuestion, ...plainAdapter } = fakeAdapter();
+  const host = createTransportHost({
+    token: TOKEN, stateRoot: configuredStateRoot('answer-unsupported'),
+    enabledCommands: ['session-answer'], adapter: plainAdapter, now: () => NOW,
+  });
+  await assert.rejects(
+    () => host.execute({
+      headers: { origin: ORIGIN, authorization: `Bearer ${TOKEN}` }, host: HOST,
+      commandId: 'cmd-answer-nope', type: 'session-answer', params: { questionId: 'q-1', optionId: 'allow-once' },
+    }),
+    (error) => error instanceof TransportHostError && error.status === 503
+      && error.message === 'Transport adapter unavailable',
+  );
 });
 
 // --- deterministic policy: refuse destructive commands ----------------------
@@ -225,7 +241,7 @@ test('HOST-14: the report names only what this host can answer', () => {
   // surface).
   const host = createTransportHost({ token: TOKEN, stateRoot: tmpdirFor('caps'), enabledCommands: ['session-start'], adapter: fakeAdapter(), now: () => NOW });
   const caps = host.capabilities();
-  assert.deepEqual(Object.keys(caps).sort(), ['answer', 'interrupt', 'policy', 'resume', 'start']);
+  assert.deepEqual(Object.keys(caps).sort(), ['answer', 'interrupt', 'permissionRequests', 'policy', 'resume', 'start']);
 });
 
 // --- idempotency: replaying a start command returns the first receipt ------
