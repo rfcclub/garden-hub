@@ -1,0 +1,225 @@
+// Transport host: command types, start, interrupt and honest refusal
+// (issue #94). Run: node --test tools/ghub-transport-host.test.mjs
+
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, mkdirSync, writeFileSync } from 'node:fs';
+import { request } from 'node:http';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+import { TransportHostError, createTransportHost, checkExactOrigin } from './ghub-transport-host.mjs';
+
+const TOKEN = 'fixture-transport-token';
+const HOST = '127.0.0.1:7000';
+const ORIGIN = `http://${HOST}`;
+const NOW = new Date('2026-12-13T10:00:00.000Z');
+
+function tmpdirFor(name) {
+  return mkdtempSync(join(tmpdir(), `ght-${name}-`));
+}
+
+function configuredStateRoot(name) {
+  const stateRoot = tmpdirFor(name);
+  mkdirSync(stateRoot, { recursive: true, mode: 0o700 });
+  writeFileSync(join(stateRoot, 'transport-commands.json'), JSON.stringify({ version: 1, receipts: {} }), 'utf8');
+  return stateRoot;
+}
+
+const FAKE_CAPABILITIES = {
+  options: { 'multi-session': true, 'session-cancel': true },
+  methods: { initialize: true, 'session-new': true, 'session-prompt': true, 'session-cancel': true, 'session-update': true, 'session-request-permission': true, 'session-load': true },
+};
+
+function fakeAdapter(overrides = {}) {
+  return {
+    capabilities: FAKE_CAPABILITIES,
+    async start() {},
+    async stop() {},
+    async request(method, params) {
+      if (method === 'session/new') return { sessionId: 'sess-1' };
+      if (method === 'session/load') throw new Error('unknown session');
+      return {};
+    },
+    async send() {},
+    onEvent() {},
+    onStatus() {},
+    async answerQuestion() { return {}; },
+    diagnostics() { return {}; },
+    ...overrides,
+  };
+}
+
+// --- command types and honest refusal ---------------------------------------
+
+test('HOST-1: session-start is unsupported when no adapter is wired', () => {
+  const host = createTransportHost({ token: TOKEN, stateRoot: tmpdirFor('types'), enabledCommands: ['session-start'], adapter: null, now: () => NOW });
+  assert.ok(host.capabilities().start === 'unsupported');
+  assert.deepEqual(host.enabledCommands, ['session-start']);
+});
+
+test('HOST-2: session-resume is unsupported when no adapter is wired', () => {
+  const host = createTransportHost({ token: TOKEN, stateRoot: tmpdirFor('types'), enabledCommands: ['session-resume'], adapter: null, now: () => NOW });
+  assert.ok(host.capabilities().resume === 'unsupported');
+  assert.deepEqual(host.enabledCommands, ['session-resume']);
+});
+
+test('HOST-3: unknown command type is refused', () => {
+  const host = createTransportHost({ token: TOKEN, stateRoot: tmpdirFor('types'), enabledCommands: [], adapter: null, now: () => NOW });
+  assert.rejects(() => host.execute({ headers: { origin: ORIGIN, authorization: `Bearer ${TOKEN}` }, host: HOST, commandId: 'cmd-1', type: 'session-start' }), (error) => error instanceof TransportHostError && error.status === 403 && error.message === 'Command type is disabled');
+});
+
+test('HOST-4: start without adapter returns a deterministic refusal, not 503', async () => {
+  const stateRoot = configuredStateRoot('start-refused');
+  const host = createTransportHost({ token: TOKEN, stateRoot, enabledCommands: ['session-start'], adapter: null, now: () => NOW });
+  const receipt = await host.execute({ headers: { origin: ORIGIN, authorization: `Bearer ${TOKEN}` }, host: HOST, commandId: 'cmd-start-1', type: 'session-start', params: {} });
+  assert.equal(receipt.outcome.status, 'refused');
+  assert.equal(receipt.outcome.reason, 'no-peer');
+  assert.equal(receipt.outcome.message, 'Transport adapter unavailable');
+  assert.equal(receipt.recorded_at, NOW.toISOString());
+});
+
+test('HOST-5: interrupt without adapter returns a deterministic refusal, not 503', async () => {
+  const stateRoot = configuredStateRoot('cancel-refused');
+  const host = createTransportHost({ token: TOKEN, stateRoot, enabledCommands: ['session-cancel'], adapter: null, now: () => NOW });
+  const receipt = await host.execute({ headers: { origin: ORIGIN, authorization: `Bearer ${TOKEN}` }, host: HOST, commandId: 'cmd-cancel-1', type: 'session-cancel', params: { sessionId: 'sess-1' } });
+  assert.equal(receipt.outcome.status, 'refused');
+  assert.equal(receipt.outcome.reason, 'no-peer');
+  assert.equal(receipt.outcome.message, 'Transport adapter unavailable');
+  assert.equal(receipt.recorded_at, NOW.toISOString());
+});
+
+// --- start command with a live adapter --------------------------------------
+
+test('HOST-6: start delegates to adapter.request with session/new', async () => {
+  const adapter = fakeAdapter({
+    async request(method, params) {
+      assert.equal(method, 'session/new');
+      assert.deepEqual(params, { label: 'example' });
+      return { sessionId: 'sess-new-1' };
+    },
+  });
+  const host = createTransportHost({ token: TOKEN, stateRoot: configuredStateRoot('start-live'), enabledCommands: ['session-start'], adapter, now: () => NOW });
+  const receipt = await host.execute({ headers: { origin: ORIGIN, authorization: `Bearer ${TOKEN}` }, host: HOST, commandId: 'cmd-start-live', type: 'session-start', params: { label: 'example' } });
+  assert.deepEqual(receipt.outcome, { sessionId: 'sess-new-1' });
+});
+
+test('HOST-7: start with empty params still delegates', async () => {
+  const adapter = fakeAdapter({
+    async request(method) { return { sessionId: 'sess-empty' }; },
+  });
+  const host = createTransportHost({ token: TOKEN, stateRoot: configuredStateRoot('start-empty'), enabledCommands: ['session-start'], adapter, now: () => NOW });
+  const receipt = await host.execute({ headers: { origin: ORIGIN, authorization: `Bearer ${TOKEN}` }, host: HOST, commandId: 'cmd-start-empty', type: 'session-start' });
+  assert.deepEqual(receipt.outcome, { sessionId: 'sess-empty' });
+});
+
+// --- resume command with unknown session ------------------------------------
+
+test('HOST-8: resume reports unknown when the adapter cannot resume', async () => {
+  const adapter = fakeAdapter({
+    async request(method, params) {
+      assert.equal(method, 'session/load');
+      throw new Error('unknown session');
+    },
+  });
+  const host = createTransportHost({ token: TOKEN, stateRoot: configuredStateRoot('resume-unknown'), enabledCommands: ['session-resume'], adapter, now: () => NOW });
+  const receipt = await host.execute({ headers: { origin: ORIGIN, authorization: `Bearer ${TOKEN}` }, host: HOST, commandId: 'cmd-resume-1', type: 'session-resume', params: { sessionId: 'missing' } });
+  assert.equal(receipt.outcome.status, 'unknown');
+  assert.equal(receipt.outcome.reason, 'not-found');
+  assert.equal(receipt.outcome.message, 'unknown session');
+  assert.equal(receipt.recorded_at, NOW.toISOString());
+});
+
+test('HOST-9: resume with missing sessionId is refused before the adapter', async () => {
+  const saw = [];
+  const adapter = fakeAdapter({
+    async request(method) { saw.push(method); return { sessionId: 'sess-1' }; },
+  });
+  const host = createTransportHost({ token: TOKEN, stateRoot: configuredStateRoot('resume-missing'), enabledCommands: ['session-resume'], adapter, now: () => NOW });
+  await assert.rejects(
+    () => host.execute({ headers: { origin: ORIGIN, authorization: `Bearer ${TOKEN}` }, host: HOST, commandId: 'cmd-resume-bad', type: 'session-resume', params: {} }),
+    (error) => error instanceof TransportHostError && error.status === 400 && error.message === 'Invalid session id',
+  );
+  assert.equal(saw.length, 0);
+});
+
+// --- deterministic policy: refuse destructive commands ----------------------
+
+test('HOST-10: session-start accepts a non-destructive label', async () => {
+  const adapter = fakeAdapter({
+    async request(method, params) { return { sessionId: 'sess-ok' }; },
+  });
+  const host = createTransportHost({ token: TOKEN, stateRoot: configuredStateRoot('policy-start'), enabledCommands: ['session-start'], adapter, now: () => NOW });
+  const receipt = await host.execute({ headers: { origin: ORIGIN, authorization: `Bearer ${TOKEN}` }, host: HOST, commandId: 'cmd-policy-start', type: 'session-start', params: { label: 'review auth changes' } });
+  assert.deepEqual(receipt.outcome, { sessionId: 'sess-ok' });
+});
+
+test('HOST-10b: destructive start label is refused with 422', async () => {
+  const adapter = fakeAdapter({
+    async request(method, params) { return { sessionId: 'sess-ok' }; },
+  });
+  const host = createTransportHost({ token: TOKEN, stateRoot: configuredStateRoot('policy-destructive'), enabledCommands: ['session-start'], adapter, now: () => NOW });
+  await assert.rejects(
+    () => host.execute({ headers: { origin: ORIGIN, authorization: `Bearer ${TOKEN}` }, host: HOST, commandId: 'cmd-destructive', type: 'session-start', params: { label: 'rm -rf /tmp' } }),
+    (error) => error instanceof TransportHostError && error.status === 422 && /not permitted/.test(error.message),
+  );
+});
+
+// --- capabilities report includes the new surfaces -------------------------
+
+test('HOST-11: capabilities report names start and resume availability', () => {
+  const adapter = fakeAdapter();
+  const host = createTransportHost({ token: TOKEN, stateRoot: tmpdirFor('caps'), enabledCommands: ['session-start', 'session-resume'], adapter, now: () => NOW });
+  const caps = host.capabilities();
+  assert.equal(caps.start, 'available');
+  assert.equal(caps.resume, 'available');
+  assert.equal(caps.interrupt, 'available-but-disabled');
+});
+
+test('HOST-12: capabilities report unsupported when no adapter', () => {
+  const host = createTransportHost({ token: TOKEN, stateRoot: tmpdirFor('caps'), enabledCommands: ['session-start', 'session-resume'], adapter: null, now: () => NOW });
+  const caps = host.capabilities();
+  assert.equal(caps.start, 'unsupported');
+  assert.equal(caps.resume, 'unsupported');
+  assert.equal(caps.interrupt, 'unsupported');
+});
+
+test('HOST-13: capabilities report disabled when not enabled', () => {
+  const adapter = fakeAdapter();
+  const host = createTransportHost({ token: TOKEN, stateRoot: tmpdirFor('caps'), enabledCommands: ['session-prompt'], adapter, now: () => NOW });
+  const caps = host.capabilities();
+  assert.equal(caps.start, 'available-but-disabled');
+  assert.equal(caps.resume, 'available-but-disabled');
+  assert.equal(caps.interrupt, 'available-but-disabled');
+});
+
+test('HOST-14: capabilities always report changes and terminal as unsupported', () => {
+  const host = createTransportHost({ token: TOKEN, stateRoot: tmpdirFor('caps'), enabledCommands: ['session-start'], adapter: fakeAdapter(), now: () => NOW });
+  assert.equal(host.capabilities().changes, 'unsupported');
+  assert.equal(host.capabilities().terminal, 'unsupported');
+});
+
+// --- idempotency: replaying a start command returns the first receipt ------
+
+test('HOST-15: replaying a start command returns the first receipt', async () => {
+  const adapter = fakeAdapter({
+    async request(method, params) { return { sessionId: 'sess-replay' }; },
+  });
+  const stateRoot = configuredStateRoot('replay');
+  const host = createTransportHost({ token: TOKEN, stateRoot, enabledCommands: ['session-start'], adapter, now: () => NOW });
+  const first = await host.execute({ headers: { origin: ORIGIN, authorization: `Bearer ${TOKEN}` }, host: HOST, commandId: 'cmd-replay-1', type: 'session-start', params: {} });
+  assert.deepEqual(first.outcome, { sessionId: 'sess-replay' });
+  const second = await host.execute({ headers: { origin: ORIGIN, authorization: `Bearer ${TOKEN}` }, host: HOST, commandId: 'cmd-replay-1', type: 'session-start', params: {} });
+  assert.deepEqual(second.outcome, { sessionId: 'sess-replay' });
+  assert.equal(second.duplicate, true);
+});
+
+// --- origin checks ---------------------------------------------------------
+
+test('HOST-16: checkExactOrigin accepts the exact loopback origin', () => {
+  checkExactOrigin({ origin: ORIGIN }, HOST);
+});
+
+test('HOST-17: checkExactOrigin refuses a wrong origin', () => {
+  assert.throws(() => checkExactOrigin({ origin: 'http://example.com' }, HOST), (error) => error instanceof TransportHostError && error.status === 403);
+});

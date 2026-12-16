@@ -37,7 +37,7 @@ const QUESTION_RESPONSE_DROP_REASON = 'response-byte-limit';
 
 // Command types the host knows about. Each starts disabled; enabling one is
 // an operator decision recorded in configuration, never a request default.
-export const COMMAND_TYPES = ['session-prompt', 'session-cancel', 'session-answer'];
+export const COMMAND_TYPES = ['session-prompt', 'session-cancel', 'session-answer', 'session-start', 'session-resume'];
 
 export class TransportHostError extends Error {
   constructor(status, message) {
@@ -199,10 +199,65 @@ export function createTransportHost({
     };
   }
 
+  // --- deterministic policy --------------------------------------------------
+  //
+  // A fixed deny-list of destructive commands, scoped to what the host
+  // actually controls: the command types the operator has enabled. Anything
+  // not named here is outside this layer's authority; the harness and the
+  // operator's own configuration own those decisions.
+  const DESTRUCTIVE_PATTERNS = [
+    /\brm\b/, /\brm\s+-/, /\brmdir\b/, /\brm\s+-rf\b/, /\brm\s+-fr\b/,
+    /\bdd\b/, /\bmkfs\b/, /\bmkfs\./, /\bfdisk\b/, /\bparted\b/,
+    /\bdrop\s+/, /\bdropdb\b/, /\bDROP\s+/, /\bTRUNCATE\s+/, /\bDELETE\s+FROM\s+/,
+    /curl\s*\|\s*sh/, /wget\s*\|\s*sh/, /\bbash\s+-c\b/, /\bsh\s+-c\b/,
+    /:\(\)\s*\{/, /fork\s+bomb/,
+  ];
+
+  function assertNotDestructive(label) {
+    if (typeof label !== 'string') return;
+    const lowered = label.trim().toLowerCase();
+    for (const pattern of DESTRUCTIVE_PATTERNS) {
+      if (pattern.test(lowered)) {
+        fail(422, `Refused: ${pattern.source} is not permitted`);
+      }
+    }
+  }
+
+  function applyPolicy(type, params) {
+    // The start command is the one surface the host can see the label of
+    // before it reaches the harness: a session description or label. That
+    // is the boundary where this layer can act without guessing what the
+    // harness will do.
+    if (type === 'session-start') {
+      const label = typeof params?.label === 'string' ? params.label : '';
+      assertNotDestructive(label);
+    }
+  }
+
   async function runCommand(type, params) {
-    if (!adapter) fail(503, 'Transport adapter unavailable');
+    if (!adapter) {
+      return { status: 'refused', reason: 'no-peer', message: 'Transport adapter unavailable' };
+    }
     if (type === 'session-prompt') {
       return adapter.request('session/prompt', params);
+    }
+    if (type === 'session-start') {
+      applyPolicy(type, params);
+      return adapter.request('session/new', params);
+    }
+    if (type === 'session-resume') {
+      applyPolicy(type, params);
+      const sessionId = typeof params?.sessionId === 'string' ? params.sessionId.trim() : '';
+      if (sessionId === '') fail(400, 'Invalid session id');
+      try {
+        return await adapter.request('session/load', params);
+      } catch (error) {
+        // A resume the harness cannot honour is reported as unknown, never
+        // as resumed. The adapter surfaces its own errors; anything unknown
+        // here is treated as not-found rather than swallowed.
+        if (error instanceof TransportError) throw error;
+        return { status: 'unknown', reason: 'not-found', message: error instanceof Error ? error.message : 'unknown session' };
+      }
     }
     if (type === 'session-cancel') {
       adapter.send('session/cancel', params);
@@ -373,8 +428,18 @@ export function createTransportHost({
 
   return {
     configured,
-    capabilities: () => ({ answer: !configured || typeof adapter?.answerQuestion !== 'function'
-      ? 'unsupported' : enabled.has('session-answer') ? 'available' : 'available-but-disabled' }),
+    capabilities: () => ({
+      start: !configured || typeof adapter?.request !== 'function' || !adapter.capabilities?.methods?.['session-new']
+        ? 'unsupported' : enabled.has('session-start') ? 'available' : 'available-but-disabled',
+      resume: !configured || typeof adapter?.request !== 'function' || !adapter.capabilities?.methods?.['session-load']
+        ? 'unsupported' : enabled.has('session-resume') ? 'available' : 'available-but-disabled',
+      interrupt: !configured || typeof adapter?.send !== 'function'
+        ? 'unsupported' : enabled.has('session-cancel') ? 'available' : 'available-but-disabled',
+      changes: 'unsupported',
+      terminal: 'unsupported',
+      answer: !configured || typeof adapter?.answerQuestion !== 'function'
+        ? 'unsupported' : enabled.has('session-answer') ? 'available' : 'available-but-disabled',
+    }),
     enabledCommands: [...enabled].sort(),
     execute,
     getReceipt,

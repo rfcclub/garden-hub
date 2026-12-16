@@ -110,7 +110,7 @@ export function assertTransportAdapter(adapter) {
   if (!adapter || typeof adapter !== 'object') {
     throw new TransportError('invalid-adapter', 'Adapter must be an object');
   }
-  for (const method of ['start', 'stop', 'request', 'send', 'onEvent', 'onStatus', 'diagnostics']) {
+  for (const method of TRANSPORT_METHODS) {
     if (typeof adapter[method] !== 'function') {
       throw new TransportError('invalid-adapter', `Adapter is missing ${method}()`);
     }
@@ -119,7 +119,8 @@ export function assertTransportAdapter(adapter) {
   return capabilities;
 }
 
-export const TRANSPORT_METHODS = ['start', 'stop', 'request', 'send', 'onEvent', 'onStatus', 'diagnostics'];
+export const TRANSPORT_METHODS = ['start', 'stop', 'request', 'send', 'onEvent', 'onStatus', 'diagnostics', 'answerQuestion'];
+export const TRANSPORT_CAPABILITY_OPTIONS = ['session-cancel', 'multi-session'];
 
 // The status vocabulary every adapter reports through onStatus. A status is
 // only ever what the adapter observed; the hub projects it with provenance.

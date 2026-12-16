@@ -81,11 +81,19 @@ test('TRANSPORT-3: assertOptionsSupported names the first offending option', () 
   );
   assertTransportAdapter({
     capabilities,
-    start() {}, stop() {}, request() {}, send() {}, onEvent() {}, onStatus() {}, diagnostics() {},
+    start() {}, stop() {}, request() {}, send() {}, onEvent() {}, onStatus() {}, diagnostics() {}, answerQuestion() {},
   });
   assert.throws(
     () => assertTransportAdapter({ capabilities }),
     (error) => error instanceof TransportError && error.message.includes('start'),
+  );
+  assert.throws(
+    () => assertTransportAdapter({
+      capabilities,
+      start() {}, stop() {}, request() {}, send() {}, onEvent() {}, onStatus() {}, diagnostics() {},
+      answerQuestion: 'not-a-function',
+    }),
+    (error) => error instanceof TransportError && error.message.includes('answerQuestion'),
   );
 });
 

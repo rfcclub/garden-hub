@@ -568,8 +568,10 @@ export async function readSessions({ sessionSource, now = new Date(), staleAfter
 // separately by the authenticated transport host.
 export function unsupportedCapabilities() {
   return [
+    { id: 'start', label: 'Start a new session' },
     { id: 'interrupt', label: 'Interrupt and resume a session' },
     { id: 'changes', label: 'Changed files and diffs' },
     { id: 'terminal', label: 'Terminal attach' },
+    { id: 'policy', label: 'Deterministic policy layer' },
   ].map((entry) => ({ ...entry, status: 'unsupported' }));
 }
