@@ -433,6 +433,44 @@ is the rule:
 - a source that cannot be read reports `source: "unavailable"` with an empty
   list and `complete: false` — never a trusted empty list.
 
+The list has a reading order, and the cap follows it. Both used to be decided by
+the raw session identifier: the rows were sorted by the source's own key and
+then sliced, so the order the owner read was the sort order of a digest and the
+cap dropped whichever rows the hash happened to put last — the row that most
+needed an answer was exactly as likely to be cut as an idle one.
+
+The order is a total order, so the same page orders the same way on every read:
+
+1. a source the page declares outranks one it never vouched for, so truncation
+   can never let an undeclared row displace a trusted one;
+2. then `waiting` before `working` before `done`/`stopped` before `unknown`;
+3. then the instant the rank is read by — a wait is read by how long it has
+   waited, so the **oldest** wait reads first, while every other rank is read
+   newest first;
+4. then the row id, purely as a tiebreak, never as the order itself.
+
+An instant that was never reported sorts last in both directions: an unknown age
+cannot claim to be the oldest wait or the newest sighting.
+
+`limit` (200 by default) caps by that order, and the page reports what it
+withheld as `dropped`:
+
+| field | meaning |
+| --- | --- |
+| `total` | how many rows the cap withheld, exactly |
+| `by_state` | how many of them by the `state` each reported |
+| `ids` | the withheld rows' opaque ids, up to 50 of them |
+| `ids_truncated` | `true` when the 50-name bound withheld names; a withheld row that has no id is counted in `total`/`by_state` and does not raise this |
+
+An untruncated page reports `total: 0` with empty `by_state`/`ids` rather than
+omitting the field, so a client never has to guess whether silence means "nothing
+was dropped" or "this build does not count drops". `ids` is bounded on purpose: a
+source far larger than the cap must not be able to turn attribution into the
+largest field on the page, and `total` stays exact past the bound so the loss is
+never under-reported. A withheld row is named in the same opaque id a shown row
+carries, so a reader can follow it across pages without a raw identifier
+crossing the boundary.
+
 Only an allowlisted field set is copied. Event payloads (prompts, transcripts,
 paths) are never read, and an unconfigured harness name becomes
 `Other harness`. The unavailable surfaces (`interrupt`, `changes`, `terminal`)
