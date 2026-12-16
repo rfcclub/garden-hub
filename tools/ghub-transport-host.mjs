@@ -199,14 +199,131 @@ export function createTransportHost({
     };
   }
 
-  async function runCommand(type, params) {
+  // Cancel notifications have no wire response, so a cancel receipt cannot
+  // assert cancellation at send time. While a turn is in flight it records
+  // `requested: true, pending: true, cancelled: false`, and resolves once the
+  // turn settles (with `cancelled: true` only on harness-confirmed `stopped`).
+  const pendingCancels = new Map();
+  const settledCancels = new Map();
+  const hostTurnsInFlight = new Map();
+  let hostTotalTurns = 0;
+
+  function sessionKeyFor(params) {
+    const requested = typeof params?.sessionId === 'string' && params.sessionId.trim() !== ''
+      ? params.sessionId.trim()
+      : null;
+    if (requested) return requested;
+    const sessions = adapter?.diagnostics?.()?.sessions;
+    if (Array.isArray(sessions) && sessions.length === 1 && typeof sessions[0] === 'string') {
+      return sessions[0];
+    }
+    return null;
+  }
+
+  function isTurnActive(sessionKey) {
+    if (typeof adapter?.isTurnInFlight === 'function') {
+      return adapter.isTurnInFlight(sessionKey)
+        || (sessionKey === null && hostTotalTurns > 0);
+    }
+    if (sessionKey !== null) return (hostTurnsInFlight.get(sessionKey) ?? 0) > 0;
+    if (hostTotalTurns > 0) return true;
+    const status = adapter?.diagnostics?.()?.status;
+    return status === 'working' || status === 'waiting';
+  }
+
+  function resolveCancels({ sessionId = null, cancelled = false, wildcard = false } = {}) {
+    if (pendingCancels.size === 0) return;
+    const matched = [];
+    for (const [id, entry] of pendingCancels) {
+      const matches = wildcard
+        || entry.sessionId === null
+        || sessionId === null
+        || entry.sessionId === sessionId;
+      if (!matches) continue;
+      matched.push(id);
+    }
+    if (matched.length === 0) return;
+    const nextOutcome = { requested: true, pending: false, cancelled: Boolean(cancelled) };
+    for (const id of matched) {
+      pendingCancels.delete(id);
+      settledCancels.set(id, nextOutcome);
+    }
+    if (!configured) return;
+    try {
+      const state = loadState();
+      let changed = false;
+      for (const id of matched) {
+        const existing = state.receipts[id];
+        if (!existing || existing.type !== 'session-cancel') continue;
+        state.receipts[id] = { ...existing, outcome: { ...nextOutcome } };
+        settledCancels.delete(id);
+        changed = true;
+      }
+      if (changed) saveState(state);
+    } catch {
+      // Keep the resolved outcome in settledCancels if disk state is temporarily unavailable.
+    }
+  }
+
+  if (adapter) {
+    adapter.onEvent((event) => {
+      if (!event || typeof event !== 'object') return;
+      if (event.type === 'session/prompt-complete') {
+        resolveCancels({
+          sessionId: typeof event.session_id === 'string' ? event.session_id : null,
+          cancelled: event.status === 'stopped',
+        });
+      } else if (event.type === 'session/prompt-failed') {
+        resolveCancels({
+          sessionId: typeof event.session_id === 'string' ? event.session_id : null,
+          cancelled: false,
+        });
+      }
+    });
+    adapter.onStatus((nextStatus) => {
+      if (nextStatus === 'failed' || nextStatus === 'stopped') {
+        resolveCancels({ cancelled: false, wildcard: true });
+      }
+    });
+  }
+
+  async function runCommand(type, params, commandId) {
     if (!adapter) fail(503, 'Transport adapter unavailable');
     if (type === 'session-prompt') {
-      return adapter.request('session/prompt', params);
+      const turnKey = sessionKeyFor(params);
+      hostTotalTurns += 1;
+      if (turnKey !== null) hostTurnsInFlight.set(turnKey, (hostTurnsInFlight.get(turnKey) ?? 0) + 1);
+      try {
+        const result = await adapter.request('session/prompt', params);
+        if (typeof adapter.isTurnInFlight !== 'function') {
+          const stopReason = typeof result?.stopReason === 'string' ? result.stopReason.trim() : '';
+          resolveCancels({ sessionId: turnKey, cancelled: stopReason === 'cancelled' });
+        }
+        return result;
+      } catch (error) {
+        if (typeof adapter.isTurnInFlight !== 'function') {
+          resolveCancels({ sessionId: turnKey, cancelled: false });
+        }
+        throw error;
+      } finally {
+        hostTotalTurns = Math.max(0, hostTotalTurns - 1);
+        if (turnKey !== null) {
+          const depth = hostTurnsInFlight.get(turnKey) ?? 0;
+          if (depth <= 1) hostTurnsInFlight.delete(turnKey);
+          else hostTurnsInFlight.set(turnKey, depth - 1);
+        }
+      }
     }
     if (type === 'session-cancel') {
+      const targetSession = sessionKeyFor(params);
+      const active = isTurnActive(targetSession);
       adapter.send('session/cancel', params);
-      return { cancelled: true };
+      if (!active) {
+        return { requested: true, pending: false, cancelled: false };
+      }
+      const initial = { requested: true, pending: true, cancelled: false };
+      pendingCancels.set(commandId, { commandId, sessionId: targetSession, outcome: initial });
+      return initial;
     }
     if (type === 'session-answer') {
       if (typeof adapter.answerQuestion !== 'function') fail(503, 'Transport adapter unavailable');
@@ -277,7 +394,7 @@ export function createTransportHost({
       }
       let outcome;
       try {
-        outcome = await runCommand(commandType, params);
+        outcome = await runCommand(commandType, params, id);
       } catch (error) {
         if (error instanceof TransportHostError) throw error;
         fail(502, 'Transport command failed');
@@ -294,6 +411,11 @@ export function createTransportHost({
         if (already) {
           if (already.type !== commandType) fail(409, 'Command id already used for a different type');
           return { ...already, duplicate: true };
+        }
+        const resolved = settledCancels.get(id);
+        if (resolved) {
+          settledCancels.delete(id);
+          receipt.outcome = { ...resolved };
         }
         state.receipts[id] = { ...receipt };
         saveState(state);

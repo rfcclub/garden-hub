@@ -533,3 +533,238 @@ test('TRANSPORT-21: prompting a second session labels provenance with that sessi
   assert.equal(adapter.diagnostics().sessionId, 'sess-b', 'the newest session is still reported as such');
   await adapter.stop();
 });
+
+// --- session-cancel confirmation lifecycle (issue #85) ----------------------
+
+function deferred() {
+  let resolve;
+  let reject;
+  const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
+  return { promise, resolve, reject };
+}
+
+test('TRANSPORT-22: session-cancel stays pending until turn ends and does not claim cancelled after end_turn', async () => {
+  const prompt = deferred();
+  const base = replayPeer();
+  const peer = {
+    ...base,
+    request(method, params) {
+      if (method === 'session/prompt') {
+        base.calls.push({ kind: 'request', method, params });
+        return prompt.promise;
+      }
+      return base.request(method, params);
+    },
+  };
+  const adapter = await startedAdapter(peer);
+  await adapter.request('session/new', {});
+  const host = createTransportHost({
+    stateRoot: tmpdirFor('state'),
+    token: TOKEN,
+    enabledCommands: ['session-cancel', 'session-prompt'],
+    adapter,
+    now: () => NOW,
+  });
+
+  const promptExec = host.execute({
+    headers: authorizedHeaders(), host: HOST, commandId: 'p-1', type: 'session-prompt',
+    params: { sessionId: 'sess-1' },
+  });
+  await Promise.resolve();
+
+  const cancelReceipt = await host.execute({
+    headers: authorizedHeaders(), host: HOST, commandId: 'c-1', type: 'session-cancel',
+    params: { sessionId: 'sess-1' },
+  });
+  assert.deepEqual(cancelReceipt.outcome, { requested: true, pending: true, cancelled: false });
+  assert.deepEqual(host.getReceipt('c-1').outcome, { requested: true, pending: true, cancelled: false });
+  assert.equal(adapter.diagnostics().status, 'working');
+
+  // Replaying c-1 while still in flight returns the pending receipt without a second notify.
+  const cancelsBefore = peer.calls.filter((call) => call.method === 'session/cancel').length;
+  const replayPending = await host.execute({
+    headers: authorizedHeaders(), host: HOST, commandId: 'c-1', type: 'session-cancel',
+    params: { sessionId: 'sess-1' },
+  });
+  assert.equal(replayPending.duplicate, true);
+  assert.deepEqual(replayPending.outcome, { requested: true, pending: true, cancelled: false });
+  assert.equal(peer.calls.filter((call) => call.method === 'session/cancel').length, cancelsBefore);
+
+  // When the turn finishes normally, the cancel receipt must not claim cancelled: true.
+  prompt.resolve({ stopReason: 'end_turn' });
+  const promptReceipt = await promptExec;
+  assert.deepEqual(promptReceipt.outcome, { stopReason: 'end_turn' });
+  assert.equal(adapter.diagnostics().status, 'done');
+  assert.deepEqual(host.getReceipt('c-1').outcome, { requested: true, pending: false, cancelled: false });
+
+  await adapter.stop();
+});
+
+test('TRANSPORT-23: session-cancel records cancelled: true only after the harness confirms stopReason cancelled', async () => {
+  const prompt = deferred();
+  const base = replayPeer();
+  const peer = {
+    ...base,
+    request(method, params) {
+      if (method === 'session/prompt') {
+        base.calls.push({ kind: 'request', method, params });
+        return prompt.promise;
+      }
+      return base.request(method, params);
+    },
+  };
+  const adapter = await startedAdapter(peer);
+  await adapter.request('session/new', {});
+  const host = createTransportHost({
+    stateRoot: tmpdirFor('state'),
+    token: TOKEN,
+    enabledCommands: ['session-cancel', 'session-prompt'],
+    adapter,
+    now: () => NOW,
+  });
+
+  const promptPromise = adapter.request('session/prompt', { sessionId: 'sess-1' });
+  const initial = await host.execute({
+    headers: authorizedHeaders(), host: HOST, commandId: 'c-2', type: 'session-cancel',
+    params: { sessionId: 'sess-1' },
+  });
+  assert.deepEqual(initial.outcome, { requested: true, pending: true, cancelled: false });
+
+  prompt.resolve({ stopReason: 'cancelled' });
+  await promptPromise;
+  assert.equal(adapter.diagnostics().status, 'stopped');
+  assert.deepEqual(host.getReceipt('c-2').outcome, { requested: true, pending: false, cancelled: true });
+
+  const replay = await host.execute({
+    headers: authorizedHeaders(), host: HOST, commandId: 'c-2', type: 'session-cancel',
+    params: { sessionId: 'sess-1' },
+  });
+  assert.equal(replay.duplicate, true);
+  assert.deepEqual(replay.outcome, { requested: true, pending: false, cancelled: true });
+
+  await adapter.stop();
+});
+
+test('TRANSPORT-24: session-cancel resolution stays isolated by session and handles idle, failed, or dropped turns', async () => {
+  const promptA = deferred();
+  const promptB = deferred();
+  const base = createReplayPeer({
+    responses: {
+      initialize: { protocolVersion: 1, agentCapabilities: {} },
+      'session/new': (params) => ({ sessionId: params.sessionId }),
+      'session/prompt': (params) => (params.sessionId === 'sess-a' ? promptA.promise : promptB.promise),
+    },
+  });
+  const adapter = await startedAdapter(base);
+  await adapter.request('session/new', { sessionId: 'sess-a' });
+  await adapter.request('session/new', { sessionId: 'sess-b' });
+  const host = createTransportHost({
+    stateRoot: tmpdirFor('state'),
+    token: TOKEN,
+    enabledCommands: ['session-cancel', 'session-prompt'],
+    adapter,
+    now: () => NOW,
+  });
+
+  // Cancel on an idle session resolves immediately as not cancelled and is not
+  // retroactively flipped by a later turn.
+  const idleCancel = await host.execute({
+    headers: authorizedHeaders(), host: HOST, commandId: 'c-idle', type: 'session-cancel',
+    params: { sessionId: 'sess-a' },
+  });
+  assert.deepEqual(idleCancel.outcome, { requested: true, pending: false, cancelled: false });
+
+  const runA = adapter.request('session/prompt', { sessionId: 'sess-a' });
+  const runB = adapter.request('session/prompt', { sessionId: 'sess-b' });
+  await host.execute({
+    headers: authorizedHeaders(), host: HOST, commandId: 'c-a', type: 'session-cancel',
+    params: { sessionId: 'sess-a' },
+  });
+
+  // Finishing sess-b must not resolve sess-a's pending cancel.
+  promptB.resolve({ stopReason: 'end_turn' });
+  await runB;
+  assert.deepEqual(host.getReceipt('c-a').outcome, { requested: true, pending: true, cancelled: false });
+
+  // Confirming sess-a resolves c-a without affecting c-idle.
+  promptA.resolve({ stopReason: 'cancelled' });
+  await runA;
+  assert.deepEqual(host.getReceipt('c-a').outcome, { requested: true, pending: false, cancelled: true });
+  assert.deepEqual(host.getReceipt('c-idle').outcome, { requested: true, pending: false, cancelled: false });
+
+  // A dropped transport clears any pending cancel as unconfirmed (cancelled: false).
+  const stuckPrompt = deferred();
+  const dropPeer = createReplayPeer({
+    responses: {
+      initialize: { protocolVersion: 1, agentCapabilities: {} },
+      'session/new': { sessionId: 'sess-drop' },
+      'session/prompt': () => stuckPrompt.promise,
+    },
+  });
+  const dropAdapter = await startedAdapter(dropPeer);
+  await dropAdapter.request('session/new', {});
+  const dropHost = createTransportHost({
+    stateRoot: tmpdirFor('state'),
+    token: TOKEN,
+    enabledCommands: ['session-cancel', 'session-prompt'],
+    adapter: dropAdapter,
+    now: () => NOW,
+  });
+  const dropRun = dropAdapter.request('session/prompt', { sessionId: 'sess-drop' });
+  await dropHost.execute({
+    headers: authorizedHeaders(), host: HOST, commandId: 'c-drop', type: 'session-cancel',
+    params: { sessionId: 'sess-drop' },
+  });
+  assert.deepEqual(dropHost.getReceipt('c-drop').outcome, { requested: true, pending: true, cancelled: false });
+  dropPeer.close();
+  assert.deepEqual(dropHost.getReceipt('c-drop').outcome, { requested: true, pending: false, cancelled: false });
+  stuckPrompt.resolve({ stopReason: 'end_turn' });
+  await dropRun;
+
+  await adapter.stop();
+});
+
+test('TRANSPORT-25: a rejected prompt or ordered adapter stop resolves pending cancel as unconfirmed', async () => {
+  const failingPrompt = deferred();
+  const base = replayPeer();
+  const peer = {
+    ...base,
+    request(method, params) {
+      if (method === 'session/prompt') return failingPrompt.promise;
+      return base.request(method, params);
+    },
+  };
+  const adapter = await startedAdapter(peer);
+  await adapter.request('session/new', {});
+  const host = createTransportHost({
+    stateRoot: tmpdirFor('state'),
+    token: TOKEN,
+    enabledCommands: ['session-cancel', 'session-prompt'],
+    adapter,
+    now: () => NOW,
+  });
+
+  const promptRun = adapter.request('session/prompt', { sessionId: 'sess-1' });
+  await host.execute({
+    headers: authorizedHeaders(), host: HOST, commandId: 'c-fail', type: 'session-cancel',
+    params: { sessionId: 'sess-1' },
+  });
+  assert.deepEqual(host.getReceipt('c-fail').outcome, { requested: true, pending: true, cancelled: false });
+  failingPrompt.reject(new TransportError('harness-error', 'boom'));
+  await assert.rejects(() => promptRun, /boom/);
+  assert.deepEqual(host.getReceipt('c-fail').outcome, { requested: true, pending: false, cancelled: false });
+
+  // Ordered stop while a turn is still in flight must not claim cancellation.
+  const hangingPrompt = deferred();
+  peer.request = (method, params) => (method === 'session/prompt' ? hangingPrompt.promise : base.request(method, params));
+  const hangingRun = adapter.request('session/prompt', { sessionId: 'sess-1' });
+  await host.execute({
+    headers: authorizedHeaders(), host: HOST, commandId: 'c-stop', type: 'session-cancel',
+    params: { sessionId: 'sess-1' },
+  });
+  assert.deepEqual(host.getReceipt('c-stop').outcome, { requested: true, pending: true, cancelled: false });
+  await adapter.stop();
+  assert.deepEqual(host.getReceipt('c-stop').outcome, { requested: true, pending: false, cancelled: false });
+  hangingPrompt.resolve({ stopReason: 'end_turn' });
+  await hangingRun;
+});
