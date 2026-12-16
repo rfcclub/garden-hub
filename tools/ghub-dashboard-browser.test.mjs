@@ -2,11 +2,12 @@
 // Skips explicitly if no Chrome/Chromium executable is installed.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawn } from 'node:child_process';
 import { createDashboardServer } from './ghub-dashboard.mjs';
+import { teardownChildTree } from './ghub-child-teardown.mjs';
 
 const ATTACK = '<img id="ui-attack" src=x onerror="window.uiAttack=true">';
 const HEAD = 'a'.repeat(40);
@@ -37,7 +38,7 @@ async function launchChrome(chromePath, profileDir) {
     '--remote-debugging-port=0',
     `--user-data-dir=${profileDir}`,
     'about:blank',
-  ], { stdio: ['ignore', 'pipe', 'pipe'] });
+  ], { stdio: ['ignore', 'pipe', 'pipe'], detached: true });
 
   let stderr = '';
   const debugPort = await new Promise((resolve, reject) => {
@@ -216,6 +217,7 @@ test('headless Chrome CDP end-to-end: Floor -> Project -> repo switch -> Review 
   const profileDir = mkdtempSync(join(tmpdir(), 'ghub-chrome-'));
   let proc = null;
   let ws = null;
+  let leftoverProfileDir = null;
 
   try {
     const launched = await launchChrome(chromePath, profileDir);
@@ -383,15 +385,15 @@ test('headless Chrome CDP end-to-end: Floor -> Project -> repo switch -> Review 
     );
   } finally {
     try { ws?.close(); } catch { /* ignore */ }
-    if (proc && proc.exitCode === null) {
-      proc.kill('SIGTERM');
-      await new Promise((resolve) => {
-        const timer = setTimeout(() => { proc.kill('SIGKILL'); resolve(); }, 3000);
-        proc.once('exit', () => { clearTimeout(timer); resolve(); });
-      });
-    }
+    // Kill Chrome's whole process group, not just the parent: helpers that
+    // outlive the parent keep writing into the profile dir (#91).
+    const teardown = await teardownChildTree({ proc, dir: profileDir });
     server.closeAllConnections();
     await new Promise((resolve) => server.close(resolve));
-    rmSync(profileDir, { recursive: true, force: true });
+    // Throwing from `finally` replaces whatever the body was already throwing,
+    // so a leaked profile dir must never mask the real failure. Record it and
+    // surface it only when the body itself succeeded.
+    if (!teardown.removed) leftoverProfileDir = profileDir;
   }
+  assert.equal(leftoverProfileDir, null, `could not remove the Chrome profile dir ${leftoverProfileDir}`);
 });
