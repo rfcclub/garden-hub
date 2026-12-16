@@ -14,12 +14,16 @@ const adapter = createAcpAdapter({ peer: createReplayPeer({}) });
 const base = { stateRoot: '/fixture', token: 'fixture-token', adapter };
 
 test('answer disclosure follows configured host, adapter method and enabled command', () => {
-  const plainAdapter = { ...adapter, answerQuestion: undefined };
+  const noAnswerAdapter = { ...adapter, answerQuestion: undefined };
+  const noPendingAdapter = { ...adapter, pendingQuestions: undefined };
+  const declaresFalseAdapter = { ...adapter, capabilities: { ...adapter.capabilities, methods: { ...adapter.capabilities.methods, 'session-answer': false } } };
   for (const [options, status] of [
     [{ ...base, stateRoot: undefined, enabledCommands: ['session-answer'] }, 'unsupported'],
     [{ ...base, token: undefined, enabledCommands: ['session-answer'] }, 'unsupported'],
     [{ ...base, adapter: null, enabledCommands: ['session-answer'] }, 'unsupported'],
-    [{ ...base, adapter: plainAdapter, enabledCommands: ['session-answer'] }, 'unsupported'],
+    [{ ...base, adapter: noAnswerAdapter, enabledCommands: ['session-answer'] }, 'unsupported'],
+    [{ ...base, adapter: noPendingAdapter, enabledCommands: ['session-answer'] }, 'unsupported'],
+    [{ ...base, adapter: declaresFalseAdapter, enabledCommands: ['session-answer'] }, 'unsupported'],
     [base, 'available-but-disabled'],
     [{ ...base, enabledCommands: ['session-answer'] }, 'available'],
   ]) {

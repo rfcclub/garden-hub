@@ -119,7 +119,7 @@ export function assertTransportAdapter(adapter) {
   return capabilities;
 }
 
-export const TRANSPORT_METHODS = ['start', 'stop', 'request', 'send', 'onEvent', 'onStatus', 'diagnostics'];
+export const TRANSPORT_METHODS = ['start', 'stop', 'request', 'send', 'onEvent', 'onStatus', 'diagnostics', 'pendingQuestions'];
 
 // The status vocabulary every adapter reports through onStatus. A status is
 // only ever what the adapter observed; the hub projects it with provenance.

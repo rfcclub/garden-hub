@@ -51,6 +51,7 @@ const ACP_CAPABILITIES = {
     'session-cancel': true,
     'session-update': true,
     'session-request-permission': true,
+    'session-answer': true,
   },
 };
 

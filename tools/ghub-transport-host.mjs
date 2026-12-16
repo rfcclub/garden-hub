@@ -373,8 +373,14 @@ export function createTransportHost({
 
   return {
     configured,
-    capabilities: () => ({ answer: !configured || typeof adapter?.answerQuestion !== 'function'
-      ? 'unsupported' : enabled.has('session-answer') ? 'available' : 'available-but-disabled' }),
+    capabilities: () => {
+      if (!configured || !adapter) return { answer: 'unsupported' };
+      const methodDeclaredFalse = adapter.capabilities?.methods?.['session-answer'] === false;
+      const canAnswer = typeof adapter.answerQuestion === 'function';
+      const canAsk = typeof adapter.pendingQuestions === 'function';
+      if (!canAsk || methodDeclaredFalse || !canAnswer) return { answer: 'unsupported' };
+      return { answer: enabled.has('session-answer') ? 'available' : 'available-but-disabled' };
+    },
     enabledCommands: [...enabled].sort(),
     execute,
     getReceipt,
