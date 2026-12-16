@@ -629,9 +629,22 @@
         sessionsBody.append(row);
       }
       const reasons = Array.isArray(page.incomplete_reasons) ? page.incomplete_reasons.filter((r) => typeof r === 'string') : [];
+      // A capped page must say what it withheld: "truncated" alone tells an
+      // owner the list is short, not what fell off it (#88).
+      const dropped = page.dropped && typeof page.dropped === 'object' ? page.dropped : null;
+      const withheld = dropped && Number.isSafeInteger(dropped.total) && dropped.total > 0
+        ? ' ' + String(dropped.total) + ' withheld' + (
+          dropped.by_state && typeof dropped.by_state === 'object'
+            ? ' (' + Object.entries(dropped.by_state)
+              .filter(([, count]) => Number.isSafeInteger(count) && count > 0)
+              .map(([state, count]) => String(count) + ' ' + state)
+              .join(', ') + ')'
+            : '') + '.'
+        : '';
       sessionsStatus.textContent =
         (page.source === 'available' ? 'Sessions observed.' : `Session source is ${String(page.source || 'unknown')}; this list may be incomplete.`) +
         (page.complete === true ? '' : ' Incomplete' + (reasons.length ? ` (${reasons.join(', ')})` : '') + '.') +
+        withheld +
         (page.sessions.length ? '' : ' No sessions in this result.');
       sessionsUnsupported.textContent = Array.isArray(page.unsupported) && page.unsupported.length
         ? 'Unsupported: ' + page.unsupported

@@ -23,6 +23,10 @@ export const NEUTRAL_HARNESS = 'Other harness';
 
 const SOURCE_ID = 'event-log';
 const MAX_SESSIONS = 200;
+// How many withheld row ids a capped page names. The count stays exact past
+// this bound; only the list of names stops, so a page with a very large source
+// cannot have its attribution grow without limit.
+const DROPPED_ID_LIMIT = 50;
 const DEFAULT_STALE_SECONDS = 900;
 // A record stamped further ahead than this is not an observation of the past.
 const FUTURE_SKEW_MS = 60_000;
@@ -36,6 +40,22 @@ const UNUSABLE_SOURCE = 'unusable-source';
 // A record from a source the page never declared is legible but not vouched
 // for; the row says so instead of the page certifying it.
 const UNTRUSTED_REASON = 'undeclared-source';
+// Reading order, most decision-worthy first. A cap has to drop something when
+// there are more sessions than slots, so it drops from the bottom: an owner who
+// reads only the top of the page reads the rows that need an answer, and an
+// idle or unobservable session is what falls off (#88).
+//
+// `unknown` is last on purpose. It is the least legible state a row can report —
+// nothing was observed, or what was observed is too old to trust — so it is the
+// row an owner can act on least.
+const STATE_RANK = new Map([
+  ['waiting', 0],
+  ['working', 1],
+  ['done', 2],
+  ['stopped', 2],
+  ['unknown', 3],
+]);
+const UNRANKED = 4;
 
 /**
  * A source label is a name: it becomes an id namespace and crosses to the
@@ -169,6 +189,14 @@ function recordInstant(record) {
 
 function isoOrNull(instant) {
   return Number.isFinite(instant) ? new Date(instant).toISOString() : null;
+}
+
+// The instant an ISO string names, or null when it names none. Used only to
+// order rows the projection already built, so it never decides what a row says.
+function instantOf(iso) {
+  if (typeof iso !== 'string') return null;
+  const ms = Date.parse(iso);
+  return Number.isFinite(ms) ? ms : null;
 }
 
 // The injected clock may be a Date, a number of milliseconds or a function.
@@ -362,11 +390,12 @@ export function projectSessions({
     ? staleAfterSeconds * 1000
     : DEFAULT_STALE_SECONDS * 1000;
 
-  const ids = [...bySession.keys()].sort();
-  const truncated = ids.length > limit;
-  if (truncated) reasons.push('truncated');
-
-  const sessions = ids.slice(0, limit).map((key) => {
+  // Every row is built before the page is ordered and capped, because the order
+  // depends on what each row turned out to report. Sorting the group keys first
+  // and slicing was the defect #88 reports: the sort key was the raw session
+  // identifier, so the reading order was the sort order of a digest and the cap
+  // dropped whichever rows the digest happened to put last.
+  const rows = [...bySession.keys()].map((key) => {
     const { attribution, sessionId, records: group } = bySession.get(key);
     const { liveness, attention, seenAt } = reduceSession(group, clock);
     const sessionObservedAt = liveness.observedAt;
@@ -393,7 +422,8 @@ export function projectSessions({
       : seenAt === null ? 'observation-time-unknown'
         : stale ? 'stale'
           : null;
-    return {
+    const state = attention.open ? 'waiting' : (livenessStale ? 'unknown' : liveness.state);
+    const row = {
       id: sessionIdFor(attribution.source, attribution.labelUsable ? sessionId : `${attribution.digest}:${sessionId}`),
       harness: harnessLabel(latest?.runtime, harnesses),
       // The event log carries no workspace label, so none is invented here.
@@ -402,7 +432,7 @@ export function projectSessions({
       // client keeps working unmodified: an open item makes the session
       // waiting, whatever the process is doing. Liveness that could not be
       // confirmed as recent is unknown, never done.
-      state: attention.open ? 'waiting' : (livenessStale ? 'unknown' : liveness.state),
+      state,
       observed_at: isoOrNull(seenAt),
       stale,
       liveness: {
@@ -424,6 +454,10 @@ export function projectSessions({
         reason,
       },
     };
+    // The sort keys stay inside the projection: none of them is a new field the
+    // client has to understand, and the identifier is used only as a tiebreak,
+    // never as the order itself.
+    return { row, trusted: attribution.trusted !== false, instant: seenAt, tie: row.id };
   });
 
   if (unidentified.length > 0) {
@@ -432,24 +466,108 @@ export function projectSessions({
     // still computed from its newest record: old unidentified events must not
     // masquerade as a fresh observation.
     const unidentifiedStale = observed === null || clock - observed > staleAfterMs;
-    sessions.push({
-      id: null,
-      harness: harnessLabel(orderedByTime(unidentified).at(-1)?.record?.runtime, harnesses),
-      workspace: null,
-      state: 'unknown',
-      observed_at: isoOrNull(observed),
-      stale: unidentifiedStale,
-      provenance: {
-        source: adapterId,
-        kind: 'observed',
+    rows.push({
+      row: {
+        id: null,
+        harness: harnessLabel(orderedByTime(unidentified).at(-1)?.record?.runtime, harnesses),
+        workspace: null,
+        state: 'unknown',
         observed_at: isoOrNull(observed),
-        complete: false,
-        reason: 'missing-session-id',
+        stale: unidentifiedStale,
+        provenance: {
+          source: adapterId,
+          kind: 'observed',
+          observed_at: isoOrNull(observed),
+          complete: false,
+          reason: 'missing-session-id',
+        },
       },
+      // A record with no session identifier is not a session, so it is neither
+      // trusted to displace a real row nor ever placed above one: its state is
+      // unknown, which is the last rank.
+      trusted: true,
+      instant: observed,
+      tie: '',
     });
   }
 
-  // The source as a whole is stale when its newest applicable record is old.
+  // Order for reading, then cap. The comparison is a total order, so the same
+  // page orders the same way on every read: trust tier first (a source the page
+  // declared outranks one it never vouched for), then state rank (waiting, then
+  // working, then done/stopped, then unknown), then the instant that rank is
+  // read by, and the hashed id only as a tiebreak that is not itself a reading
+  // order.
+  rows.sort((a, b) => {
+    if (a.trusted !== b.trusted) return a.trusted ? -1 : 1;
+    const rankA = STATE_RANK.get(a.row.state) ?? UNRANKED;
+    const rankB = STATE_RANK.get(b.row.state) ?? UNRANKED;
+    if (rankA !== rankB) return rankA - rankB;
+    // The instant a rank is read by is not the same question in every rank. A
+    // wait is read by how long it has waited, so the oldest wait is the most
+    // urgent and reads first — a two-minute wait is not more urgent than a
+    // nine-hour one. Every other rank is read by recency: the newest
+    // observation is the freshest thing an owner can act on, and inside
+    // done/stopped the most recent finish is the one still worth looking at.
+    let readByA = a.instant;
+    let readByB = b.instant;
+    let ascending = false;
+    if (a.row.attention.open && b.row.attention.open) {
+      readByA = instantOf(a.row.attention.since);
+      readByB = instantOf(b.row.attention.since);
+      ascending = true;
+    }
+    if (readByA !== readByB) {
+      // An instant that was never reported sorts last in both directions: an
+      // unknown age cannot claim to be the oldest wait or the newest sighting.
+      if (readByA === null) return 1;
+      if (readByB === null) return -1;
+      return ascending ? readByA - readByB : readByB - readByA;
+    }
+    return a.tie < b.tie ? -1 : a.tie > b.tie ? 1 : 0;
+  });
+
+  const truncated = rows.length > limit;
+  if (truncated) reasons.push('truncated');
+  const kept = truncated ? rows.slice(0, limit) : rows;
+  const sessions = kept.map((entry) => entry.row);
+
+  // A cap that only says "truncated" hides which rows it withheld. The same
+  // discipline #72 established for the event log applies here: the loss stays
+  // attributable. Two things are reported, because they answer different
+  // questions — `by_state` counts what kind of row fell off, and `ids` names
+  // which ones, in the same opaque id a shown row carries, so a reader can
+  // follow a withheld session across two pages without the raw identifier ever
+  // crossing the boundary.
+  //
+  // `ids` is bounded rather than unbounded: a source with far more sessions
+  // than the cap could otherwise turn the attribution into the largest field on
+  // the page. Past the bound the count stays exact and the ids stop, so the
+  // page never quietly under-reports what it dropped.
+  const dropped = { total: 0, by_state: {}, ids: [], ids_truncated: false };
+  if (truncated) {
+    // `ids_truncated` answers one question only: did the naming bound stop the
+    // list of ids. A withheld row that has no id is counted in `total` and
+    // `by_state` and is not a name the bound withheld, so comparing `total`
+    // against `ids.length` would report the bound as hit whenever any unnamed
+    // row fell off. The flag is raised by the bound itself, below.
+    let unnameable = 0;
+    for (const entry of rows.slice(limit)) {
+      dropped.total += 1;
+      dropped.by_state[entry.row.state] = (dropped.by_state[entry.row.state] ?? 0) + 1;
+      // A row with no session identifier has no id to name; `by_state` already
+      // counts it, and inventing an id here would claim an identity it has not.
+      if (entry.row.id === null) {
+        unnameable += 1;
+      } else if (dropped.ids.length < DROPPED_ID_LIMIT) {
+        dropped.ids.push(entry.row.id);
+      }
+    }
+    // The names ran out only if more nameable rows were withheld than the bound
+    // allows. `unnameable` is subtracted so that a page which withheld an
+    // unidentified row and nothing else does not claim its ids were capped.
+    dropped.ids_truncated = dropped.total - unnameable > dropped.ids.length;
+  }
+
   // An empty source has no newest record, so it is available (with whatever
   // other incompleteness reasons apply), not stale.
   const latestInstant = maxInstant((Array.isArray(records) ? records : [])
@@ -503,6 +621,11 @@ export function projectSessions({
     complete,
     incomplete_reasons: incompleteReasons,
     sessions,
+    // What the cap withheld, by the state each withheld row reported. A page
+    // under the cap reports `{ total: 0, by_state: {} }` rather than omitting
+    // the field, so a client never has to guess whether silence means "nothing
+    // dropped" or "this build does not count drops".
+    dropped,
     unsupported: unsupportedCapabilities(),
   };
 }
