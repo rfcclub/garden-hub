@@ -343,26 +343,32 @@ export function createTransportHost({
       if (typeof question.toolCallId === 'string') projected.tool_call_id = question.toolCallId;
       return projected;
     });
-    // Fill the page until the next question would exceed the budget. A single
-    // question wider than the whole budget is still returned on its own: a page
-    // that returns nothing is useless, and one bounded question is the caller's
-    // smallest meaningful unit. Every question not returned is counted, so a
-    // page never presents a partial list as a complete one.
-    const questions = [];
-    let used = 0;
-    for (const projected of pending) {
-      const bytes = Buffer.byteLength(JSON.stringify(projected)) + (questions.length > 0 ? 1 : 0);
-      if (questions.length > 0 && used + bytes > maxBytes) break;
-      questions.push(projected);
-      used += bytes;
-    }
-    const dropped = pending.length - questions.length;
-    return {
-      source: 'available',
-      questions,
-      dropped,
-      incomplete_reasons: dropped > 0 ? [QUESTION_RESPONSE_DROP_REASON] : [],
+    // The budget is on the body that leaves the host, so it is measured on the
+    // serialized envelope: `source`, the array's own brackets, and `dropped` --
+    // which depends on how many questions fit -- all count. A page is therefore
+    // measured as it would be written, not summed from its parts.
+    const page = (count) => {
+      const dropped = pending.length - count;
+      return {
+        source: 'available',
+        questions: pending.slice(0, count),
+        dropped,
+        incomplete_reasons: dropped > 0 ? [QUESTION_RESPONSE_DROP_REASON] : [],
+      };
     };
+    // A page that returns nothing tells the caller nothing: it cannot be told
+    // apart from "all clear". So one question is always returned whole, even
+    // when that single question is wider than the whole budget, and every
+    // question that stayed behind is counted rather than hidden.
+    let count = 0;
+    while (count < pending.length) {
+      if (Buffer.byteLength(JSON.stringify(page(count + 1))) > maxBytes) {
+        if (count === 0) count = 1;
+        break;
+      }
+      count += 1;
+    }
+    return page(count);
   }
 
   return {

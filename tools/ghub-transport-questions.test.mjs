@@ -811,10 +811,12 @@ test('PERMISSION-10: the read projection is bounded and reports what it withheld
   const page = host.listQuestions();
   assert.equal(page.source, 'available');
   assert.ok(page.questions.length > 0, 'a bounded page still returns questions');
-  assert.ok(
-    Buffer.byteLength(JSON.stringify(page.questions)) <= MAX_QUESTION_RESPONSE_BYTES,
-    `the page must fit its budget, got ${Buffer.byteLength(JSON.stringify(page.questions))} bytes`,
-  );
+  // The bound is on the body that leaves the host, so it is the whole envelope
+  // that has to fit -- not the sum of its parts. Measuring the array alone is
+  // what let the first version of this bound overshoot by the envelope's own
+  // bytes once `dropped` was counted.
+  const wire = Buffer.byteLength(JSON.stringify(page));
+  assert.ok(wire <= MAX_QUESTION_RESPONSE_BYTES, `the page must fit its budget, got ${wire} bytes`);
   assert.equal(
     page.questions.length + page.dropped,
     adapter.pendingQuestions().length,
@@ -822,6 +824,43 @@ test('PERMISSION-10: the read projection is bounded and reports what it withheld
   );
   assert.ok(page.dropped > 0, 'the questions that do not fit are counted, not hidden');
   assert.deepEqual(page.incomplete_reasons, ['response-byte-limit']);
+  await adapter.stop();
+});
+
+test('PERMISSION-10b: a single question wider than the budget is still returned whole and counted', async () => {
+  const peer = replayPeer();
+  const adapter = await startedAdapter(peer);
+
+  // One question carrying the widest option set the seam admits.
+  const response = askPermission(peer, { ...PERMISSION_PARAMS, options: manyOptions(MAX_QUESTION_OPTIONS) });
+  const host = createTransportHost({
+    stateRoot: tmpdirFor('state'),
+    token: TOKEN,
+    enabledCommands: ['session-answer'],
+    adapter,
+    now: () => NOW,
+  });
+
+  const belowBudget = host.listQuestions({ maxBytes: 1 });
+  assert.equal(belowBudget.questions.length, 1, 'a page never hides the only question it has');
+  assert.equal(belowBudget.dropped, 0);
+  assert.deepEqual(belowBudget.incomplete_reasons, []);
+  assert.ok(
+    Buffer.byteLength(JSON.stringify(belowBudget)) > 1,
+    'that question genuinely exceeds the budget it was measured against',
+  );
+
+  // With a budget smaller than the store but big enough for one question, the
+  // page still reports what it left behind.
+  const second = askPermission(peer, { ...PERMISSION_PARAMS, options: manyOptions(MAX_QUESTION_OPTIONS) });
+  second.catch(() => {});
+  const oneFits = host.listQuestions({ maxBytes: Buffer.byteLength(JSON.stringify(belowBudget)) });
+  assert.equal(oneFits.questions.length, 1);
+  assert.ok(oneFits.dropped >= 1, 'the question that did not fit is counted');
+  assert.deepEqual(oneFits.incomplete_reasons, ['response-byte-limit']);
+
+  adapter.answerQuestion(belowBudget.questions[0].id, 'opt-0');
+  await response;
   await adapter.stop();
 });
 
