@@ -426,3 +426,31 @@ test('SESSIONS-UI-3: an incomplete sessions page says so instead of claiming com
     assert.match(app.document.getElementById('sessions-body').textContent, /unknown \(stale\)/);
   } finally { app.close(); }
 });
+
+test('SESSIONS-UI-4: a capped sessions page says how many rows it withheld, and by state', async () => {
+  // A page under the cap reports `dropped: { total: 0, by_state: {} }`; a capped
+  // page reports what it withheld. Silence here would let the panel show a
+  // truncated list as if it were the whole picture (#88).
+  const page = sessionsPage({
+    complete: false,
+    incomplete_reasons: ['truncated'],
+    dropped: { total: 3, by_state: { done: 2, unknown: 1 } },
+  });
+  const app = setupWithSessions([queue([])], response(page));
+  try {
+    await flush();
+    const status = app.document.getElementById('sessions-status').textContent;
+    assert.match(status, /3 withheld/i);
+    assert.match(status, /done/);
+    assert.match(status, /unknown/);
+    assert.equal(app.document.getElementById('sessions-body').querySelectorAll('tr').length, 2,
+      'the rows that were kept still render');
+  } finally { app.close(); }
+
+  // A page that dropped nothing stays quiet about it.
+  const whole = setupWithSessions([queue([])], response(sessionsPage({ dropped: { total: 0, by_state: {} } })));
+  try {
+    await flush();
+    assert.doesNotMatch(whole.document.getElementById('sessions-status').textContent, /withheld/i);
+  } finally { whole.close(); }
+});
