@@ -225,6 +225,12 @@ export function createStdioPeer({
     handleMessage(message);
   }
 
+  // The stdout stream can fail on its own - Node surfaces a broken pipe as an
+  // `error` on the stream, not only on the child - and an unhandled `error`
+  // would throw out of the peer while its requests stayed pending. Listen
+  // before `setEncoding`/`data` are installed so the stream is never without a
+  // handler, and treat the failure like any other end of the harness.
+  child.stdout.on('error', emitClose);
   child.stdout.setEncoding('utf8');
   child.stdout.on('data', (chunk) => {
     if (closed) return;

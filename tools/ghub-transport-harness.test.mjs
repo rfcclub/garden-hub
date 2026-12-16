@@ -295,6 +295,25 @@ test('HARNESS-5d: a write that reports backpressure is not a closed peer', async
   }
 });
 
+test('HARNESS-5e: a stdout stream error closes the peer and rejects its requests', async () => {
+  // A broken pipe surfaces as an `error` on the stdout stream, not only on the
+  // child. Without a listener the emission throws out of the peer and the
+  // outstanding request is never settled, so the peer must treat it as an end.
+  const child = fakeChild();
+  const peer = createStdioPeer({ command: 'harness', spawn: () => child });
+  try {
+    const answer = peer.request('initialize', { protocolVersion: 1 });
+    child.stdout.emit('error', new Error('EPIPE'));
+    await assert.rejects(
+      () => answer,
+      (error) => error instanceof TransportError && error.code === 'peer-closed',
+    );
+    assert.equal(peer.closed, true, 'a broken stdout stream is a harness that went away');
+  } finally {
+    peer.close();
+  }
+});
+
 test('HARNESS-6: the peer refuses the adapter-shaped arguments it cannot honour', () => {
   assert.throws(() => createStdioPeer({ command: '' }), (error) => error.code === 'invalid-adapter');
   assert.throws(
