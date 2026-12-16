@@ -463,11 +463,10 @@ export async function readSessions({ sessionSource, now = new Date(), staleAfter
 
 // --- capability disclosure ------------------------------------------------
 
-// Slice 1 is read-only. Every later capability is reported as unsupported
-// rather than hidden, and none of these is backed by a route yet.
+// These surfaces are not backed by a route yet. Answer capability is reported
+// separately by the authenticated transport host.
 export function unsupportedCapabilities() {
   return [
-    { id: 'answer', label: 'Answer a question or permission prompt' },
     { id: 'interrupt', label: 'Interrupt and resume a session' },
     { id: 'changes', label: 'Changed files and diffs' },
     { id: 'terminal', label: 'Terminal attach' },

@@ -1,0 +1,37 @@
+## ADDED Requirements
+
+### Requirement: Host-derived answer capability
+
+The transport host SHALL report answer capability from its configuration and
+adapter, without asserting availability for an unconfigured host.
+
+#### Scenario: Unsupported
+- **WHEN** the host is unconfigured, has no adapter, or the adapter lacks `answerQuestion`
+- **THEN** `answer` = `unsupported`
+
+#### Scenario: Disabled
+- **WHEN** the host is configured and the adapter has `answerQuestion`, but `session-answer` is disabled
+- **THEN** `answer` = `available-but-disabled`
+
+#### Scenario: Enabled
+- **WHEN** the host is configured, the adapter has `answerQuestion`, and `session-answer` is enabled
+- **THEN** `answer` = `available`
+
+### Requirement: Authenticated disclosure
+
+The capabilities route SHALL use the existing transport read authentication and
+origin checks. An unconfigured transport host SHALL return 503.
+
+#### Scenario: Unauthorized read
+- **WHEN** a configured host receives a read without the correct bearer token
+- **THEN** the response status = 401
+
+### Requirement: Session and dashboard disclosure
+
+The session unsupported list SHALL contain `interrupt`, `changes` and
+`terminal`, not `answer`. The dashboard SHALL state that answer capability is
+not reported there and SHALL NOT receive a bearer token for this disclosure.
+
+#### Scenario: Static list
+- **WHEN** session capabilities are requested
+- **THEN** unsupported ids = [`changes`, `interrupt`, `terminal`]

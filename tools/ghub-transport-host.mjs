@@ -341,6 +341,8 @@ export function createTransportHost({
 
   return {
     configured,
+    capabilities: () => ({ answer: !configured || typeof adapter?.answerQuestion !== 'function'
+      ? 'unsupported' : enabled.has('session-answer') ? 'available' : 'available-but-disabled' }),
     enabledCommands: [...enabled].sort(),
     execute,
     getReceipt,
@@ -364,6 +366,7 @@ export function matchTransportWrite(url) {
 export function matchTransportRead(url) {
   if (url.pathname === TRANSPORT_COMMANDS_PATH) return { kind: 'list' };
   if (url.pathname === TRANSPORT_QUESTIONS_PATH) return { kind: 'questions' };
+  if (url.pathname === '/api/transport/capabilities') return { kind: 'capabilities' };
   const match = /^\/api\/transport\/commands\/([A-Za-z0-9][A-Za-z0-9._-]{0,127})$/.exec(url.pathname);
   if (match) return { kind: 'get', commandId: match[1] };
   return null;
