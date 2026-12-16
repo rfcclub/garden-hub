@@ -206,7 +206,7 @@ export function createTransportHost({
     }
     if (type === 'session-cancel') {
       adapter.send('session/cancel', params);
-      return { cancelled: true };
+      return { requested: true };
     }
     if (type === 'session-answer') {
       if (typeof adapter.answerQuestion !== 'function') fail(503, 'Transport adapter unavailable');
