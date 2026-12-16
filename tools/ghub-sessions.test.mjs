@@ -257,7 +257,7 @@ test('SESSION-8: later slices are reported as unsupported, not implied', async (
     const page = await sessions(running);
     assert.ok(Array.isArray(page.unsupported) && page.unsupported.length > 0);
     const ids = page.unsupported.map((entry) => entry.id).sort();
-    assert.deepEqual(ids, ['changes', 'interrupt', 'terminal']);
+    assert.deepEqual(ids, ['changes', 'interrupt', 'policy', 'start', 'terminal']);
     for (const entry of page.unsupported) {
       assert.equal(entry.status, 'unsupported');
       assert.equal(typeof entry.label, 'string');
