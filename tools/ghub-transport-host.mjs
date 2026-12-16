@@ -110,7 +110,7 @@ export function checkExactOrigin(headers, host) {
   if (normalized !== `http://${host.toLowerCase()}`) fail(403, 'Forbidden');
 }
 
-function assertCommandId(value, field = 'commandId') {
+export function assertCommandId(value, field = 'commandId') {
   if (typeof value !== 'string' || !COMMAND_ID_PATTERN.test(value)) {
     fail(400, `Invalid ${field}`);
   }
@@ -118,6 +118,20 @@ function assertCommandId(value, field = 'commandId') {
     fail(400, `Invalid ${field}`);
   }
   return value;
+}
+
+export function receiptFor(commandId, type, outcome, at) {
+  // The receipt id is derived from the command id so a retry can be matched
+  // to the first receipt without storing anything secret.
+  const digest = createHash('sha256').update(commandId).digest('hex').slice(0, 32);
+  return {
+    id: `rcpt-${digest}`,
+    command_id: commandId,
+    type,
+    outcome,
+    recorded_at: at,
+    duplicate: false,
+  };
 }
 
 function assertCommandType(value) {
@@ -183,20 +197,6 @@ export function createTransportHost({
   function saveState(state) {
     ensureDir(stateRoot);
     writeJsonAtomically(statePath(), state);
-  }
-
-  function receiptFor(commandId, type, outcome, at) {
-    // The receipt id is derived from the command id so a retry can be matched
-    // to the first receipt without storing anything secret.
-    const digest = createHash('sha256').update(commandId).digest('hex').slice(0, 32);
-    return {
-      id: `rcpt-${digest}`,
-      command_id: commandId,
-      type,
-      outcome,
-      recorded_at: at,
-      duplicate: false,
-    };
   }
 
   // Commands run concurrently, so the idempotency check cannot be a plain

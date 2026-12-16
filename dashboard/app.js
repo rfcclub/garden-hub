@@ -609,6 +609,7 @@
       if (active) node.setAttribute('aria-current', 'page'); else node.removeAttribute('aria-current');
     });
     if (view === 'floor') startOverview();
+    else if (view === 'mail') void loadMailView();
     else if (view === 'project') {
       if (!state.reposLoaded && !state.reposLoading) loadRepositories();
       else if (state.reposLoaded) loadProject();
@@ -1010,6 +1011,687 @@
     }
   }
   $('#githubReviewRefresh').addEventListener('click', () => loadReview(true));
+
+  // Owner Mail & Chat controller (#75).
+  // Untrusted message bodies, peer names, and thread ids are rendered via
+  // textContent only. Delivery states reflect recorded evidence only;
+  // 'delivered' and 'answered' are never claimed. Dropped or timed-out POSTs
+  // are never blindly retried; they reconcile via GET /api/mail/commands/:id.
+  const MAIL_MAX_BODY_CHARS = 20_000;
+  const MAIL_REQUEST_MS = 15_000;
+  const mailRefresh = $('#mail-refresh');
+  const mailStatus = $('#mail-status');
+  const mailUnavailableNotice = $('#mail-unavailable-notice');
+  const mailComposeForm = $('#mail-compose-form');
+  const mailRecipient = $('#mail-recipient');
+  const mailComposeBody = $('#mail-compose-body');
+  const mailComposeCount = $('#mail-compose-count');
+  const mailComposeSubmit = $('#mail-compose-submit');
+  const mailComposeStatus = $('#mail-compose-status');
+  const mailThreadsStatus = $('#mail-threads-status');
+  const mailThreadsList = $('#mail-threads-list');
+  const mailThreadsMore = $('#mail-threads-more');
+  const mailThreadTitle = $('#mail-thread-title');
+  const mailThreadStatus = $('#mail-thread-status');
+  const mailThreadMessages = $('#mail-thread-messages');
+  const mailThreadMore = $('#mail-thread-more');
+  const mailReplyForm = $('#mail-reply-form');
+  const mailReplyBody = $('#mail-reply-body');
+  const mailReplyCount = $('#mail-reply-count');
+  const mailReplySubmit = $('#mail-reply-submit');
+  const mailReplyStatus = $('#mail-reply-status');
+
+  const mailState = {
+    actor: '',
+    peers: [],
+    threads: [],
+    threadsNext: null,
+    threadsDropped: 0,
+    threadsReasons: new Set(),
+    selectedThreadId: null,
+    selectedThreadPeer: null,
+    messages: [],
+    messagesNext: null,
+    messagesDropped: 0,
+    messagesReasons: new Set(),
+    historyRequestToken: 0,
+    composeCommandId: null,
+    composeSending: false,
+    pendingUncertainCompose: null,
+    replyCommandId: null,
+    replySending: false,
+    pendingUncertainReply: null,
+  };
+
+  function generateMailCommandId() {
+    if (window.crypto && typeof window.crypto.randomUUID === 'function') {
+      return `mail-${window.crypto.randomUUID()}`;
+    }
+    return `mail-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+  }
+
+  function updateMailCounter(textarea, counter) {
+    if (!textarea || !counter) return;
+    const len = textarea.value.length;
+    counter.textContent = `${len.toLocaleString('en-US')} / ${MAIL_MAX_BODY_CHARS.toLocaleString('en-US')}`;
+    counter.classList.toggle('is-over', len > MAIL_MAX_BODY_CHARS);
+  }
+
+  function setMailActionStatus(node, text, kind = '') {
+    if (!node) return;
+    node.textContent = text;
+    node.classList.toggle('is-error', kind === 'error');
+    node.classList.toggle('is-uncertain', kind === 'uncertain');
+  }
+
+  function mailErrorMessage(status, body) {
+    const reason = body && typeof body.reason === 'string' ? body.reason : null;
+    switch (reason) {
+      case 'body-too-long':
+        return `Message body exceeds ${MAIL_MAX_BODY_CHARS.toLocaleString('en-US')} characters (body-too-long). Shorten the message and try again.`;
+      case 'empty-body':
+        return 'Message body must not be empty (empty-body).';
+      case 'self-addressed':
+        return 'Cannot send a message to yourself (self-addressed). Choose another recipient.';
+      case 'invalid-recipient':
+        return 'Selected recipient is not a configured peer (invalid-recipient).';
+      case 'recipient-mismatch':
+        return 'Recipient does not match the thread peer (recipient-mismatch).';
+      case 'thread-mismatch':
+        return 'Thread id does not match the original message (thread-mismatch).';
+      case 'message-not-found':
+        return 'Original message was not found (message-not-found).';
+      case 'command-id-conflict':
+        return 'Command id conflict (409): this command id was already used with a different message.';
+      case 'invalid-command-id':
+        return 'Invalid command id (invalid-command-id).';
+      case 'mail-unavailable':
+        return 'Mail store is unavailable (503).';
+      case 'auth-not-configured':
+        return 'Mail requires an authenticated host (503 auth-not-configured).';
+      case 'missing-session':
+      case 'session-expired':
+      case 'replayed-session':
+      case 'tampered-session':
+      case 'invalid-origin':
+      case 'invalid-credentials':
+        return authFailureMessage(status, reason);
+      default:
+        if (status === 413) return 'Request payload too large (413). Shorten the message and try again.';
+        if (body && typeof body.error === 'string' && body.error) return `${body.error} (${status}).`;
+        return `Mail request failed (${status}).`;
+    }
+  }
+
+  function mailDeliveryNote(deliveryState) {
+    switch (deliveryState) {
+      case 'queued':
+        return 'Unacknowledged: stored in mail store only; not read, delivered, or answered.';
+      case 'prompt-accepted':
+        return 'Prompt accepted by transport; not read, delivered, or answered.';
+      case 'acknowledged':
+        return 'Acknowledged by recipient; answered state is unavailable.';
+      case 'failed':
+        return 'Transport reported failure; not delivered or answered.';
+      default:
+        return 'Delivery state unknown (corrupt or unreadable acknowledgement); not delivered or answered.';
+    }
+  }
+
+  function updateUnavailableStatesNotice(unavailableStates) {
+    if (!mailUnavailableNotice) return;
+    const states = Array.isArray(unavailableStates) && unavailableStates.length
+      ? unavailableStates.filter((item) => typeof item === 'string')
+      : ['delivered', 'answered'];
+    mailUnavailableNotice.textContent =
+      `Delivery states reflect recorded evidence only (queued, acknowledged, prompt-accepted, failed, or unknown). ` +
+      `Unavailable states: ${states.join(', ')}. An unacknowledged or prompt-accepted message is not read or answered.`;
+  }
+
+  async function mailFetch(path, { method = 'GET', params = null, jsonBody = null, timeoutMs = MAIL_REQUEST_MS } = {}) {
+    const url = new URL(path, window.location.origin);
+    if (params) {
+      for (const [key, value] of Object.entries(params)) {
+        if (value !== null && value !== undefined && value !== '') url.searchParams.set(key, String(value));
+      }
+    }
+    const headers = { accept: 'application/json' };
+    const init = { method, credentials: 'same-origin', headers };
+    if (jsonBody !== null) {
+      headers['content-type'] = 'application/json';
+      init.body = JSON.stringify(jsonBody);
+    }
+    const controller = timeoutMs > 0 ? new AbortController() : null;
+    if (controller) init.signal = controller.signal;
+    let timer;
+    try {
+      const request = (async () => {
+        const response = await fetch(url, init);
+        const body = await response.json().catch(() => null);
+        handleAuthResponse(response, body);
+        if (response.ok && sessionLogout) sessionLogout.hidden = false;
+        return { ok: response.ok, status: response.status, body };
+      })();
+      if (!controller) return await request;
+      return await Promise.race([
+        request,
+        new Promise((_, reject) => {
+          timer = window.setTimeout(() => {
+            controller.abort();
+            reject(new Error('mail request timed out'));
+          }, timeoutMs);
+        }),
+      ]);
+    } finally {
+      if (timer !== undefined) window.clearTimeout(timer);
+    }
+  }
+
+  async function loadMailPeers() {
+    if (!mailRecipient) return;
+    try {
+      const res = await mailFetch('/api/mail/peers');
+      if (!res.ok) {
+        mailRecipient.replaceChildren(element('option', 'Peers unavailable'));
+        mailRecipient.disabled = true;
+        if (mailStatus) mailStatus.textContent = mailErrorMessage(res.status, res.body);
+        return;
+      }
+      const data = res.body;
+      if (!data || !Array.isArray(data.peers)) {
+        mailRecipient.replaceChildren(element('option', 'Peers unavailable'));
+        mailRecipient.disabled = true;
+        if (mailStatus) mailStatus.textContent = 'Mail peers response was invalid.';
+        return;
+      }
+      const previous = mailRecipient.value;
+      mailState.actor = typeof data.actor === 'string' ? data.actor : '';
+      mailState.peers = data.peers.filter((peer) => typeof peer === 'string' && peer !== '');
+      mailRecipient.replaceChildren();
+      if (!mailState.peers.length) {
+        mailRecipient.append(element('option', 'No peers configured'));
+        mailRecipient.disabled = true;
+        if (mailStatus) mailStatus.textContent = 'No recipient peers configured.';
+        return;
+      }
+      for (const peer of mailState.peers) {
+        const opt = element('option', peer);
+        opt.value = peer;
+        mailRecipient.append(opt);
+      }
+      if (previous && mailState.peers.includes(previous)) mailRecipient.value = previous;
+      mailRecipient.disabled = false;
+      if (mailStatus) {
+        mailStatus.textContent = mailState.actor
+          ? `Signed in as ${mailState.actor}. ${mailState.peers.length} peer${mailState.peers.length === 1 ? '' : 's'} available.`
+          : `${mailState.peers.length} peer${mailState.peers.length === 1 ? '' : 's'} available.`;
+      }
+    } catch {
+      mailRecipient.replaceChildren(element('option', 'Peers unavailable'));
+      mailRecipient.disabled = true;
+      if (mailStatus) mailStatus.textContent = 'Mail peers are unavailable (could not reach server).';
+    }
+  }
+
+  function renderMailThreads() {
+    if (!mailThreadsList) return;
+    mailThreadsList.replaceChildren();
+    if (!mailState.threads.length) {
+      mailThreadsList.append(element('p', 'No threads in this result.', 'meta'));
+      return;
+    }
+    for (const thread of mailState.threads) {
+      const btn = element('button', undefined, 'mail-thread-item');
+      btn.type = 'button';
+      btn.dataset.threadId = thread.thread_id;
+      if (thread.thread_id === mailState.selectedThreadId) btn.setAttribute('aria-current', 'true');
+      const head = element('div', undefined, 'mail-thread-head');
+      head.append(
+        element('span', thread.peer || 'Unknown peer', 'mail-thread-peer'),
+        element('span', `${thread.message_count || 0} msg · ${formatTime(thread.latest_at) || 'time unknown'}`, 'mail-thread-meta'),
+      );
+      const latest = thread.latest_message && typeof thread.latest_message === 'object' ? thread.latest_message : null;
+      const previewBody = latest && typeof latest.body === 'string'
+        ? (latest.body.length > 120 ? `${latest.body.slice(0, 120)}…` : latest.body)
+        : '';
+      const deliveryState = latest?.delivery?.state || 'unknown';
+      const metaLine = element('span', `Thread ${thread.thread_id} · latest: ${deliveryState}`, 'mail-thread-meta');
+      btn.append(head, metaLine);
+      if (previewBody) btn.append(element('p', previewBody, 'mail-thread-preview'));
+      btn.addEventListener('click', () => {
+        void selectMailThread(thread.thread_id, thread.peer || null);
+      });
+      mailThreadsList.append(btn);
+    }
+  }
+
+  async function loadMailThreads(cursor = null) {
+    if (!mailThreadsList || !mailThreadsStatus || !mailThreadsMore) return;
+    mailThreadsMore.disabled = true;
+    try {
+      const res = await mailFetch('/api/mail/threads', { params: cursor ? { cursor } : null });
+      if (!res.ok) {
+        mailThreadsStatus.textContent = mailErrorMessage(res.status, res.body);
+        mailThreadsMore.hidden = true;
+        return;
+      }
+      const page = res.body;
+      if (!page || page.source !== 'available' || !Array.isArray(page.threads)) {
+        mailThreadsStatus.textContent = 'Threads are unavailable.';
+        mailThreadsMore.hidden = true;
+        return;
+      }
+      updateUnavailableStatesNotice(page.unavailable_states);
+      if (!cursor) {
+        mailState.threads = [];
+        mailState.threadsDropped = 0;
+        mailState.threadsReasons.clear();
+      }
+      for (const thread of page.threads) {
+        if (!mailState.threads.some((existing) => existing.thread_id === thread.thread_id)) {
+          mailState.threads.push(thread);
+        }
+      }
+      mailState.threadsNext = typeof page.next === 'string' && page.next ? page.next : null;
+      mailState.threadsDropped += Number(page.dropped) || 0;
+      if (Array.isArray(page.incomplete_reasons)) {
+        for (const reason of page.incomplete_reasons) {
+          if (typeof reason === 'string' && reason) mailState.threadsReasons.add(reason);
+        }
+      }
+      if (!mailState.threadsNext) mailState.threadsReasons.delete('paginated');
+      else mailState.threadsReasons.add('paginated');
+
+      renderMailThreads();
+
+      const isComplete = page.complete === true && !mailState.threadsNext && mailState.threadsDropped === 0 && mailState.threadsReasons.size === 0;
+      if (isComplete) {
+        mailThreadsStatus.textContent = mailState.threads.length
+          ? `${mailState.threads.length} thread${mailState.threads.length === 1 ? '' : 's'} shown (complete).`
+          : 'No threads yet (complete).';
+      } else {
+        const reasons = [...mailState.threadsReasons];
+        const parts = [`Incomplete thread list${reasons.length ? ` (${reasons.join(', ')})` : ''}.`];
+        if (mailState.threadsDropped > 0) {
+          parts.push(`${mailState.threadsDropped} corrupt record${mailState.threadsDropped === 1 ? '' : 's'} withheld.`);
+        }
+        if (mailState.threadsNext) parts.push('More threads available.');
+        mailThreadsStatus.textContent = parts.join(' ');
+      }
+      mailThreadsMore.hidden = !mailState.threadsNext;
+      mailThreadsMore.dataset.cursor = mailState.threadsNext || '';
+    } catch {
+      mailThreadsStatus.textContent = 'Threads are unavailable (could not reach server).';
+      mailThreadsMore.hidden = true;
+    } finally {
+      mailThreadsMore.disabled = false;
+    }
+  }
+
+  function renderMailMessages() {
+    if (!mailThreadMessages) return;
+    mailThreadMessages.replaceChildren();
+    if (!mailState.messages.length) {
+      mailThreadMessages.append(element('p', 'No messages in this thread.', 'meta'));
+      return;
+    }
+    for (const msg of mailState.messages) {
+      const card = element('article', undefined, 'mail-message');
+      const head = element('div', undefined, 'mail-message-head');
+      head.append(
+        element('span', `${msg.from || 'unknown'} → ${msg.to || 'unknown'}`, 'mail-message-route'),
+        element('span', formatTime(msg.created_at) || 'time unknown'),
+      );
+      const body = element('p', msg.body == null ? '' : String(msg.body), 'mail-message-body');
+      const delivery = msg.delivery && typeof msg.delivery === 'object' ? msg.delivery : {};
+      const deliveryState = typeof delivery.state === 'string' && delivery.state ? delivery.state : 'unknown';
+      const provenance = typeof delivery.provenance === 'string' && delivery.provenance ? delivery.provenance : 'unknown';
+      const observed = formatTime(delivery.observed_at) || 'observation time unknown';
+      const deliveryRow = element('div', undefined, 'mail-delivery');
+      const badge = element('span', deliveryState, 'mail-delivery-badge');
+      badge.dataset.state = deliveryState;
+      deliveryRow.append(badge, element('span', `provenance: ${provenance} · observed: ${observed}`));
+      const note = element('p', mailDeliveryNote(deliveryState), 'mail-delivery-note');
+      card.append(head, body, deliveryRow, note);
+      mailThreadMessages.append(card);
+    }
+  }
+
+  async function selectMailThread(threadId, peer = null) {
+    mailState.selectedThreadId = threadId;
+    if (peer) mailState.selectedThreadPeer = peer;
+    mailState.replyCommandId = null;
+    mailState.pendingUncertainReply = null;
+    setMailActionStatus(mailReplyStatus, '');
+    if (mailThreadTitle) {
+      mailThreadTitle.textContent = mailState.selectedThreadPeer
+        ? `Thread with ${mailState.selectedThreadPeer} (${threadId})`
+        : `Thread ${threadId}`;
+    }
+    if (mailReplyForm) mailReplyForm.hidden = false;
+    renderMailThreads();
+    await loadMailThreadHistory(threadId, null);
+  }
+
+  async function loadMailThreadHistory(threadId, cursor = null) {
+    if (!threadId || !mailThreadMessages || !mailThreadStatus || !mailThreadMore) return;
+    const token = ++mailState.historyRequestToken;
+    mailThreadMore.disabled = true;
+    try {
+      const res = await mailFetch(`/api/mail/threads/${encodeURIComponent(threadId)}`, { params: cursor ? { cursor } : null });
+      if (token !== mailState.historyRequestToken || mailState.selectedThreadId !== threadId) return;
+      if (!res.ok) {
+        mailThreadStatus.textContent = mailErrorMessage(res.status, res.body);
+        mailThreadMore.hidden = true;
+        return;
+      }
+      const page = res.body;
+      if (!page || page.source !== 'available' || !Array.isArray(page.messages)) {
+        mailThreadStatus.textContent = 'Thread history is unavailable.';
+        mailThreadMore.hidden = true;
+        return;
+      }
+      updateUnavailableStatesNotice(page.unavailable_states);
+      if (!cursor) {
+        mailState.messages = [];
+        mailState.messagesDropped = 0;
+        mailState.messagesReasons.clear();
+      }
+      for (const msg of page.messages) {
+        if (!mailState.messages.some((existing) => existing.id === msg.id)) {
+          mailState.messages.push(msg);
+        }
+      }
+      if (!mailState.selectedThreadPeer && mailState.messages.length) {
+        const last = mailState.messages[mailState.messages.length - 1];
+        mailState.selectedThreadPeer = last.from === mailState.actor ? last.to : last.from;
+        if (mailThreadTitle && mailState.selectedThreadPeer) {
+          mailThreadTitle.textContent = `Thread with ${mailState.selectedThreadPeer} (${threadId})`;
+        }
+      }
+      mailState.messagesNext = typeof page.next === 'string' && page.next ? page.next : null;
+      mailState.messagesDropped += Number(page.dropped) || 0;
+      if (Array.isArray(page.incomplete_reasons)) {
+        for (const reason of page.incomplete_reasons) {
+          if (typeof reason === 'string' && reason) mailState.messagesReasons.add(reason);
+        }
+      }
+      if (!mailState.messagesNext) mailState.messagesReasons.delete('paginated');
+      else mailState.messagesReasons.add('paginated');
+
+      renderMailMessages();
+
+      const isComplete = page.complete === true && !mailState.messagesNext && mailState.messagesDropped === 0 && mailState.messagesReasons.size === 0;
+      if (isComplete) {
+        mailThreadStatus.textContent = `${mailState.messages.length} message${mailState.messages.length === 1 ? '' : 's'} shown (complete).`;
+      } else {
+        const reasons = [...mailState.messagesReasons];
+        const parts = [`Incomplete thread history${reasons.length ? ` (${reasons.join(', ')})` : ''}.`];
+        if (mailState.messagesDropped > 0) {
+          parts.push(`${mailState.messagesDropped} corrupt record${mailState.messagesDropped === 1 ? '' : 's'} withheld.`);
+        }
+        if (mailState.messagesNext) parts.push('More messages available.');
+        mailThreadStatus.textContent = parts.join(' ');
+      }
+      mailThreadMore.hidden = !mailState.messagesNext;
+      mailThreadMore.dataset.cursor = mailState.messagesNext || '';
+    } catch {
+      if (token !== mailState.historyRequestToken || mailState.selectedThreadId !== threadId) return;
+      mailThreadStatus.textContent = 'Thread history is unavailable (could not reach server).';
+      mailThreadMore.hidden = true;
+    } finally {
+      if (token === mailState.historyRequestToken) mailThreadMore.disabled = false;
+    }
+  }
+
+  async function reconcileUncertainMailCommand(mode, commandId) {
+    const isReply = mode === 'reply';
+    const textarea = isReply ? mailReplyBody : mailComposeBody;
+    const counter = isReply ? mailReplyCount : mailComposeCount;
+    const statusNode = isReply ? mailReplyStatus : mailComposeStatus;
+    try {
+      const probe = await mailFetch(`/api/mail/commands/${encodeURIComponent(commandId)}`);
+      if (probe.ok && probe.body && probe.body.receipt) {
+        const receipt = probe.body.receipt;
+        if (textarea) textarea.value = '';
+        updateMailCounter(textarea, counter);
+        if (isReply) {
+          mailState.replyCommandId = null;
+          mailState.pendingUncertainReply = null;
+        } else {
+          mailState.composeCommandId = null;
+          mailState.pendingUncertainCompose = null;
+        }
+        setMailActionStatus(
+          statusNode,
+          `Confirmed queued after reconnect (receipt ${receipt.id}). Stored in mail store; delivered and answered states are unavailable.`,
+        );
+        const threadId = receipt.outcome && typeof receipt.outcome.thread_id === 'string' ? receipt.outcome.thread_id : null;
+        const peer = receipt.outcome && typeof receipt.outcome.to === 'string' ? receipt.outcome.to : null;
+        if (threadId) {
+          mailState.selectedThreadId = threadId;
+          if (peer) mailState.selectedThreadPeer = peer;
+          if (mailThreadTitle) {
+            mailThreadTitle.textContent = mailState.selectedThreadPeer
+              ? `Thread with ${mailState.selectedThreadPeer} (${threadId})`
+              : `Thread ${threadId}`;
+          }
+          if (mailReplyForm) mailReplyForm.hidden = false;
+        }
+        await loadMailThreads(null);
+        if (mailState.selectedThreadId) await loadMailThreadHistory(mailState.selectedThreadId, null);
+        return 'confirmed';
+      }
+      if (probe.status === 404) {
+        if (isReply) mailState.pendingUncertainReply = null;
+        else mailState.pendingUncertainCompose = null;
+        setMailActionStatus(
+          statusNode,
+          `Not recorded by server (command ${commandId} not found). Your draft was kept; you can retry sending.`,
+          'error',
+        );
+        await loadMailThreads(null);
+        if (mailState.selectedThreadId) await loadMailThreadHistory(mailState.selectedThreadId, null);
+        return 'not-found';
+      }
+      setMailActionStatus(
+        statusNode,
+        `Send outcome uncertain: ${mailErrorMessage(probe.status, probe.body)} Draft kept.`,
+        'uncertain',
+      );
+      return 'uncertain';
+    } catch {
+      setMailActionStatus(
+        statusNode,
+        `Send outcome remains uncertain (unable to reach server for command ${commandId}). Draft kept; refresh to recheck or retry when reconnected.`,
+        'uncertain',
+      );
+      return 'offline';
+    }
+  }
+
+  async function submitMailMessage(mode) {
+    const isReply = mode === 'reply';
+    if (isReply ? mailState.replySending : mailState.composeSending) return;
+    const textarea = isReply ? mailReplyBody : mailComposeBody;
+    const counter = isReply ? mailReplyCount : mailComposeCount;
+    const submitBtn = isReply ? mailReplySubmit : mailComposeSubmit;
+    const statusNode = isReply ? mailReplyStatus : mailComposeStatus;
+    if (!textarea || !submitBtn || !statusNode) return;
+
+    const body = textarea.value;
+    if (!body.trim()) {
+      setMailActionStatus(statusNode, 'Message body must not be empty (empty-body).', 'error');
+      return;
+    }
+    if (body.length > MAIL_MAX_BODY_CHARS) {
+      setMailActionStatus(
+        statusNode,
+        `Message body exceeds ${MAIL_MAX_BODY_CHARS.toLocaleString('en-US')} characters (body-too-long). Shorten the message and try again.`,
+        'error',
+      );
+      return;
+    }
+
+    let to = '';
+    let threadId = null;
+    let replyTo = null;
+    if (isReply) {
+      if (!mailState.selectedThreadId) {
+        setMailActionStatus(statusNode, 'Select a thread before replying.', 'error');
+        return;
+      }
+      threadId = mailState.selectedThreadId;
+      const latestMsg = mailState.messages.length ? mailState.messages[mailState.messages.length - 1] : null;
+      if (latestMsg && typeof latestMsg.id === 'string') replyTo = latestMsg.id;
+      to = mailState.selectedThreadPeer || (latestMsg ? (latestMsg.from === mailState.actor ? latestMsg.to : latestMsg.from) : '');
+    } else {
+      to = mailRecipient ? mailRecipient.value : '';
+    }
+
+    if (!to) {
+      setMailActionStatus(statusNode, 'Select a recipient before sending.', 'error');
+      return;
+    }
+
+    let commandId = isReply ? mailState.replyCommandId : mailState.composeCommandId;
+    if (!commandId) {
+      commandId = generateMailCommandId();
+      if (isReply) mailState.replyCommandId = commandId;
+      else mailState.composeCommandId = commandId;
+    }
+
+    if (isReply) mailState.replySending = true;
+    else mailState.composeSending = true;
+    submitBtn.disabled = true;
+    setMailActionStatus(statusNode, 'Sending…');
+
+    const payload = { commandId, to, body };
+    if (threadId) payload.threadId = threadId;
+    if (replyTo) payload.replyTo = replyTo;
+
+    try {
+      const res = await mailFetch('/api/mail/messages', { method: 'POST', jsonBody: payload });
+      if (res.ok && res.body && res.body.receipt) {
+        const receipt = res.body.receipt;
+        textarea.value = '';
+        updateMailCounter(textarea, counter);
+        if (isReply) {
+          mailState.replyCommandId = null;
+          mailState.pendingUncertainReply = null;
+        } else {
+          mailState.composeCommandId = null;
+          mailState.pendingUncertainCompose = null;
+        }
+        const prefix = receipt.duplicate ? 'Already queued' : 'Queued';
+        setMailActionStatus(
+          statusNode,
+          `${prefix} (receipt ${receipt.id}). Stored in mail store; delivered and answered states are unavailable.`,
+        );
+        const createdThreadId = receipt.outcome && typeof receipt.outcome.thread_id === 'string' ? receipt.outcome.thread_id : threadId;
+        const createdPeer = receipt.outcome && typeof receipt.outcome.to === 'string' ? receipt.outcome.to : to;
+        if (createdThreadId) {
+          mailState.selectedThreadId = createdThreadId;
+          if (createdPeer) mailState.selectedThreadPeer = createdPeer;
+          if (mailThreadTitle) {
+            mailThreadTitle.textContent = mailState.selectedThreadPeer
+              ? `Thread with ${mailState.selectedThreadPeer} (${createdThreadId})`
+              : `Thread ${createdThreadId}`;
+          }
+          if (mailReplyForm) mailReplyForm.hidden = false;
+        }
+        await loadMailThreads(null);
+        if (mailState.selectedThreadId) await loadMailThreadHistory(mailState.selectedThreadId, null);
+        return;
+      }
+      if (res.status === 409) {
+        if (isReply) mailState.replyCommandId = null;
+        else mailState.composeCommandId = null;
+      }
+      setMailActionStatus(statusNode, mailErrorMessage(res.status, res.body), 'error');
+    } catch {
+      if (isReply) mailState.pendingUncertainReply = commandId;
+      else mailState.pendingUncertainCompose = commandId;
+      setMailActionStatus(
+        statusNode,
+        `Send outcome uncertain (connection lost or timed out). Checking command ${commandId}…`,
+        'uncertain',
+      );
+      await reconcileUncertainMailCommand(mode, commandId);
+    } finally {
+      if (isReply) mailState.replySending = false;
+      else mailState.composeSending = false;
+      submitBtn.disabled = false;
+    }
+  }
+
+  async function loadMailView() {
+    if (mailState.pendingUncertainCompose) {
+      await reconcileUncertainMailCommand('compose', mailState.pendingUncertainCompose);
+    }
+    if (mailState.pendingUncertainReply) {
+      await reconcileUncertainMailCommand('reply', mailState.pendingUncertainReply);
+    }
+    await Promise.all([
+      loadMailPeers(),
+      loadMailThreads(null),
+      mailState.selectedThreadId ? loadMailThreadHistory(mailState.selectedThreadId, null) : Promise.resolve(),
+    ]);
+  }
+
+  if (mailRefresh) {
+    mailRefresh.addEventListener('click', () => { void loadMailView(); });
+  }
+  if (mailComposeBody) {
+    mailComposeBody.addEventListener('input', () => {
+      updateMailCounter(mailComposeBody, mailComposeCount);
+      if (!mailState.composeSending) {
+        mailState.composeCommandId = null;
+        mailState.pendingUncertainCompose = null;
+      }
+    });
+  }
+  if (mailRecipient) {
+    mailRecipient.addEventListener('change', () => {
+      if (!mailState.composeSending) {
+        mailState.composeCommandId = null;
+        mailState.pendingUncertainCompose = null;
+      }
+    });
+  }
+  if (mailReplyBody) {
+    mailReplyBody.addEventListener('input', () => {
+      updateMailCounter(mailReplyBody, mailReplyCount);
+      if (!mailState.replySending) {
+        mailState.replyCommandId = null;
+        mailState.pendingUncertainReply = null;
+      }
+    });
+  }
+  if (mailComposeForm) {
+    mailComposeForm.addEventListener('submit', (event) => {
+      event.preventDefault();
+      void submitMailMessage('compose');
+    });
+  }
+  if (mailReplyForm) {
+    mailReplyForm.addEventListener('submit', (event) => {
+      event.preventDefault();
+      void submitMailMessage('reply');
+    });
+  }
+  if (mailThreadsMore) {
+    mailThreadsMore.addEventListener('click', () => {
+      if (mailThreadsMore.dataset.cursor) void loadMailThreads(mailThreadsMore.dataset.cursor);
+    });
+  }
+  if (mailThreadMore) {
+    mailThreadMore.addEventListener('click', () => {
+      if (mailState.selectedThreadId && mailThreadMore.dataset.cursor) {
+        void loadMailThreadHistory(mailState.selectedThreadId, mailThreadMore.dataset.cursor);
+      }
+    });
+  }
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'hidden') { clearRefreshTimer(); stopOverview(); return; }
     if (state.view === 'floor') startOverview();
