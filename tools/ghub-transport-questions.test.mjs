@@ -864,6 +864,55 @@ test('PERMISSION-10b: a single question wider than the budget is still returned 
   await adapter.stop();
 });
 
+test('PERMISSION-10c: a page that exactly fills its budget is not shrunk by a byte', async () => {
+  const peer = replayPeer();
+  const adapter = await startedAdapter(peer);
+
+  // Three narrow questions: a page of all three fits the default bound, so the
+  // byte total of the whole page is a real budget rather than a truncated one.
+  const asked = [];
+  for (let index = 0; index < 3; index += 1) {
+    const attempt = askPermission(peer, {
+      ...PERMISSION_PARAMS,
+      toolCall: { toolCallId: `call-${index}`, title: 'Run a command', content: 'x' },
+    });
+    attempt.catch(() => {});
+    asked.push(attempt);
+  }
+  const host = createTransportHost({
+    stateRoot: tmpdirFor('state'),
+    token: TOKEN,
+    enabledCommands: ['session-answer'],
+    adapter,
+    now: () => NOW,
+  });
+
+  const whole = host.listQuestions();
+  assert.equal(whole.questions.length, 3, 'all three fit the default bound');
+  assert.equal(whole.dropped, 0);
+  // The budget is the body that leaves the host, so the exact byte total of
+  // this page is the smallest bound that must still return all of it. A fit
+  // test that reserves one byte too many -- `>= maxBytes` for `> maxBytes` --
+  // silently shrinks every page at its own boundary, and no test that only
+  // asserts `<= budget` notices.
+  const exact = Buffer.byteLength(JSON.stringify(whole));
+
+  const atExact = host.listQuestions({ maxBytes: exact });
+  assert.equal(atExact.questions.length, 3, `a page exactly at its budget must be returned whole`);
+  assert.equal(atExact.dropped, 0);
+  assert.equal(Buffer.byteLength(JSON.stringify(atExact)), exact);
+
+  const oneShort = host.listQuestions({ maxBytes: exact - 1 });
+  assert.equal(oneShort.questions.length, 2, 'one byte short of the budget admits one question fewer');
+  assert.equal(oneShort.dropped, 1);
+  assert.deepEqual(oneShort.incomplete_reasons, ['response-byte-limit']);
+  assert.equal(oneShort.questions.length + oneShort.dropped, 3);
+
+  for (const question of whole.questions) adapter.answerQuestion(question.id, 'allow-once');
+  await Promise.allSettled(asked);
+  await adapter.stop();
+});
+
 test('PERMISSION-11: a projection that fits reports nothing dropped', async () => {
   const peer = replayPeer();
   const adapter = await startedAdapter(peer);
