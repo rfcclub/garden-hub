@@ -724,3 +724,23 @@ test('SESSION-30: every row carries both axes, and a quiet row carries neither',
   assert.equal(quiet.attention.since, null);
   assert.equal(quiet.state, 'unknown');
 });
+
+test('SESSION-31: a second block after the end reports its own since', async () => {
+  const { projectSessions } = await import('./ghub-sessions.mjs');
+  // The sequence production actually writes: block, then the session ends,
+  // then a second block in the same session. SESSION-29 covers the first two
+  // records and a block without a preceding one; neither measures the carry-over
+  // this one pins. The end closes the first wait, so the second wait must start
+  // its own clock rather than inherit the first block's `since`.
+  const [session] = projectSessions({
+    records: [
+      { instance_id: 's', type: 'BLOCKER_REPORTED', event_id: 'a', ts: iso(-30 * 60_000) },
+      { instance_id: 's', type: 'SESSION_ENDED', event_id: 'b', ts: iso(-20 * 60_000) },
+      { instance_id: 's', type: 'BLOCKER_REPORTED', event_id: 'c', ts: iso(-5 * 60_000) },
+    ],
+    observedAt: iso(0), now: () => NOW,
+  }).sessions;
+  assert.equal(session.attention.open, true, 'the second block opens a wait of its own');
+  assert.equal(session.attention.since, iso(-5 * 60_000), 'since is the second block, not the first');
+  assert.equal(session.state, 'waiting');
+});
