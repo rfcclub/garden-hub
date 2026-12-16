@@ -35,6 +35,7 @@ import {
   COMMAND_TYPES, TransportHostError, createTransportHost, matchTransportRead, matchTransportWrite,
 } from './ghub-transport-host.mjs';
 import { readBody as readTransportBody } from './ghub-assignment-api.mjs';
+import { createDashboardMail, DashboardMailError } from './ghub-dashboard-mail.mjs';
 
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
 const DASHBOARD_DIR = join(ROOT, 'dashboard');
@@ -85,6 +86,7 @@ const DEFAULT_SESSION_TTL_SECONDS = 43200;
 const MAX_ACTIVE_SESSIONS = 64;
 const MAX_REVOKED_SESSIONS = 2048;
 const MAX_TOKEN_FILE_BYTES = 4096;
+const MAX_MAIL_BODY_BYTES = 32 * 1024;
 const SESSION_COOKIE_NAME = 'ghub_session';
 const SESSION_COOKIE_PATTERN = /^([A-Za-z0-9_-]{16,64})\.([0-9]{1,15})\.([A-Za-z0-9_-]{43})$/;
 const HOSTNAME_HOST_PATTERN = /^[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?(?::([0-9]{1,5}))?$/;
@@ -318,6 +320,12 @@ function validateSecureCookies(value) {
   return value;
 }
 
+function validateOptionalNonEmptyString(value, field) {
+  if (value === undefined) return undefined;
+  if (typeof value !== 'string' || value.trim() === '') fail(`${field} must be a non-empty string`);
+  return value.trim();
+}
+
 export function readTokenFile(path) {
   if (typeof path !== 'string' || path.trim() === '') {
     fail('tokenFile must be a non-empty path');
@@ -386,6 +394,9 @@ export function normalizeConfig(raw) {
       tokenFile: undefined,
       sessionTtlSeconds: DEFAULT_SESSION_TTL_SECONDS,
       secureCookies: false,
+      mailDir: undefined,
+      mailActor: undefined,
+      mailPeers: [],
     };
   }
   if (typeof raw !== 'object' || Array.isArray(raw)) fail('configuration must be an object');
@@ -407,6 +418,9 @@ export function normalizeConfig(raw) {
     tokenFile: validateTokenFilePath(raw.tokenFile),
     sessionTtlSeconds: validateSessionTtlSeconds(raw.sessionTtlSeconds),
     secureCookies: validateSecureCookies(raw.secureCookies),
+    mailDir: validateOptionalNonEmptyString(raw.mailDir, 'mailDir'),
+    mailActor: validateOptionalNonEmptyString(raw.mailActor, 'mailActor'),
+    mailPeers: stringList(raw.mailPeers, 'mailPeers'),
   };
 }
 
@@ -467,6 +481,9 @@ function compileConfig(raw) {
     tokenFile: config.tokenFile,
     sessionTtlSeconds: config.sessionTtlSeconds,
     secureCookies: config.secureCookies,
+    mailDir: config.mailDir,
+    mailActor: config.mailActor,
+    mailPeers: config.mailPeers,
     // Every accepted pull-request URL is built from the repository allowlist.
     pullRequestPatterns: config.repositories.map(
       (repository) => new RegExp(`^https://github\\.com/${repository.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}/pull/[0-9]+$`, 'i'),
@@ -768,12 +785,42 @@ function json(res, status, value, extra) {
   respond(res, status, 'application/json; charset=utf-8', JSON.stringify(value), extra);
 }
 
-function pageParameter(searchParams) {
-  const limitText = searchParams.get('limit') ?? '60';
+function pageParameter(searchParams, defaultLimit = '60') {
+  const limitText = searchParams.get('limit') ?? defaultLimit;
   const cursor = searchParams.get('cursor');
   if (!PAGE_LIMIT_PATTERN.test(limitText)) return { error: true };
   if (cursor !== null && (cursor.length > 512 || !CURSOR_PATTERN.test(cursor))) return { error: true };
   return { limit: Number(limitText), cursor };
+}
+
+function readMailBody(req) {
+  return new Promise((resolve, reject) => {
+    let size = 0;
+    let settled = false;
+    const chunks = [];
+    req.on('data', (chunk) => {
+      if (settled) return;
+      size += chunk.length;
+      if (size > MAX_MAIL_BODY_BYTES) {
+        settled = true;
+        chunks.length = 0;
+        req.pause();
+        reject(new DashboardMailError(413, 'Request body too large', 'payload-too-large'));
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => {
+      if (settled) return;
+      settled = true;
+      resolve(Buffer.concat(chunks).toString('utf8'));
+    });
+    req.on('error', () => {
+      if (settled) return;
+      settled = true;
+      reject(new DashboardMailError(400, 'Invalid request', 'invalid-request'));
+    });
+  });
 }
 
 // The cursor carries only the ordering values of the last row shown, never a
@@ -950,6 +997,33 @@ export function createDashboardServer(options = {}) {
     ? validateSecureCookies(options.secureCookies)
     : config.secureCookies;
 
+  const envMailDir = process.env.GHUB_MAIL_DIR;
+  const resolvedMailDir = options.mailDir !== undefined
+    ? (options.mailDir === null ? undefined : validateOptionalNonEmptyString(options.mailDir, 'mailDir'))
+    : config.mailDir !== undefined
+      ? config.mailDir
+      : (envMailDir !== undefined && envMailDir !== ''
+        ? validateOptionalNonEmptyString(envMailDir, 'mailDir')
+        : undefined);
+
+  const envMailActor = process.env.GHUB_MAIL_ACTOR;
+  const resolvedMailActor = options.mailActor !== undefined
+    ? validateOptionalNonEmptyString(options.mailActor, 'mailActor')
+    : config.mailActor !== undefined
+      ? config.mailActor
+      : (envMailActor !== undefined && envMailActor !== ''
+        ? validateOptionalNonEmptyString(envMailActor, 'mailActor')
+        : 'owner');
+
+  const envMailPeers = process.env.GHUB_MAIL_PEERS;
+  const resolvedMailPeers = options.mailPeers !== undefined
+    ? stringList(options.mailPeers, 'mailPeers')
+    : config.mailPeers.length > 0
+      ? config.mailPeers
+      : (envMailPeers !== undefined && envMailPeers !== ''
+        ? stringList(envMailPeers.split(',').map((entry) => entry.trim()).filter(Boolean), 'mailPeers')
+        : []);
+
   if (!isLoopbackBindHost(resolvedBindHost) && resolvedAllowedHosts.length === 0) {
     fail('non-loopback bindHost requires allowedHosts');
   }
@@ -998,6 +1072,14 @@ export function createDashboardServer(options = {}) {
     token: transportToken,
     enabledCommands: injectedTransportCommands ?? config.transportCommands,
     adapter: transportAdapter,
+    ...(now === undefined ? {} : { now }),
+  });
+
+  const dashboardMail = createDashboardMail({
+    mailDir: resolvedMailDir,
+    actor: resolvedMailActor,
+    peers: resolvedMailPeers,
+    transportHost,
     ...(now === undefined ? {} : { now }),
   });
 
@@ -1278,6 +1360,143 @@ export function createDashboardServer(options = {}) {
     }
   }
 
+  function mailJsonError(res, error) {
+    if (error instanceof DashboardMailError) {
+      const extra = error.status === 413 ? { Connection: 'close' } : undefined;
+      return json(res, error.status, {
+        error: error.message,
+        ...(error.reason ? { reason: error.reason } : {}),
+      }, extra);
+    }
+    return json(res, 500, { error: 'Mail request failed' });
+  }
+
+  async function handleMailRequest(req, res, url, host, originHeader) {
+    if (req.method === 'POST' && url.pathname === '/api/mail/messages') {
+      if (originHeader === undefined || !isAllowedOrigin(originHeader, host, { requireHostMatch: true })) {
+        return json(res, 403, { error: 'Forbidden', reason: 'invalid-origin' });
+      }
+    } else if (originHeader !== undefined && !isAllowedOrigin(originHeader, host, { requireHostMatch: true })) {
+      return json(res, 403, { error: 'Forbidden', reason: 'invalid-origin' });
+    }
+
+    if (typeof sessionToken !== 'string' || sessionToken === '') {
+      return json(res, 503, { error: 'Mail requires an authenticated host', reason: 'auth-not-configured' });
+    }
+
+    const cookieResult = verifySessionCookie(req);
+    if (!cookieResult.ok) {
+      if (cookieResult.reason !== 'missing-session') {
+        return json(res, cookieResult.status, {
+          error: cookieResult.error,
+          reason: cookieResult.reason,
+        });
+      }
+      if (!tokenMatches(req.headers.authorization, sessionToken)) {
+        const hasAuthHeader = typeof req.headers.authorization === 'string' && req.headers.authorization !== '';
+        return json(res, 401, {
+          error: 'Unauthorized',
+          reason: hasAuthHeader ? 'invalid-credentials' : 'missing-session',
+        }, { 'WWW-Authenticate': 'Bearer' });
+      }
+    }
+
+    const threadMatch = /^\/api\/mail\/threads\/([^/]+)$/.exec(url.pathname);
+    const commandMatch = /^\/api\/mail\/commands\/([^/]+)$/.exec(url.pathname);
+
+    if (url.pathname === '/api/mail/peers') {
+      if (req.method !== 'GET') return json(res, 405, { error: 'Method not allowed' }, { Allow: 'GET' });
+      if (!dashboardMail.configured) return json(res, 503, { error: 'Mail store unavailable', reason: 'mail-unavailable' });
+      try {
+        return json(res, 200, dashboardMail.listPeers());
+      } catch (error) {
+        return mailJsonError(res, error);
+      }
+    }
+
+    if (url.pathname === '/api/mail/threads') {
+      if (req.method !== 'GET') return json(res, 405, { error: 'Method not allowed' }, { Allow: 'GET' });
+      if (!dashboardMail.configured) return json(res, 503, { error: 'Mail store unavailable', reason: 'mail-unavailable' });
+      const page = pageParameter(url.searchParams, '20');
+      if (page.error) return json(res, 400, { error: 'Invalid page', reason: 'invalid-page' });
+      try {
+        return json(res, 200, dashboardMail.listThreads(page));
+      } catch (error) {
+        return mailJsonError(res, error);
+      }
+    }
+
+    if (threadMatch) {
+      if (req.method !== 'GET') return json(res, 405, { error: 'Method not allowed' }, { Allow: 'GET' });
+      if (!dashboardMail.configured) return json(res, 503, { error: 'Mail store unavailable', reason: 'mail-unavailable' });
+      let threadId;
+      try {
+        threadId = decodeURIComponent(threadMatch[1]);
+      } catch {
+        return json(res, 400, { error: 'Invalid threadId', reason: 'invalid-thread-id' });
+      }
+      const page = pageParameter(url.searchParams, '20');
+      if (page.error) return json(res, 400, { error: 'Invalid page', reason: 'invalid-page' });
+      try {
+        return json(res, 200, dashboardMail.getThreadHistory(threadId, page));
+      } catch (error) {
+        return mailJsonError(res, error);
+      }
+    }
+
+    if (commandMatch) {
+      if (req.method !== 'GET') return json(res, 405, { error: 'Method not allowed' }, { Allow: 'GET' });
+      if (!dashboardMail.configured) return json(res, 503, { error: 'Mail store unavailable', reason: 'mail-unavailable' });
+      let commandId;
+      try {
+        commandId = decodeURIComponent(commandMatch[1]);
+      } catch {
+        return json(res, 400, { error: 'Invalid commandId', reason: 'invalid-command-id' });
+      }
+      try {
+        const receipt = dashboardMail.getReceipt(commandId);
+        if (!receipt) return json(res, 404, { error: 'Not found', reason: 'receipt-not-found' });
+        return json(res, 200, { source: 'available', receipt });
+      } catch (error) {
+        return mailJsonError(res, error);
+      }
+    }
+
+    if (url.pathname === '/api/mail/messages') {
+      if (req.method !== 'POST') return json(res, 405, { error: 'Method not allowed' }, { Allow: 'POST' });
+      if (!dashboardMail.configured) return json(res, 503, { error: 'Mail store unavailable', reason: 'mail-unavailable' });
+      let bodyText;
+      try {
+        bodyText = await readMailBody(req);
+      } catch (error) {
+        return mailJsonError(res, error);
+      }
+      let input;
+      try {
+        input = JSON.parse(bodyText);
+      } catch {
+        return json(res, 400, { error: 'Invalid request body', reason: 'invalid-body' });
+      }
+      if (!input || typeof input !== 'object' || Array.isArray(input)) {
+        return json(res, 400, { error: 'Invalid request body', reason: 'invalid-body' });
+      }
+      try {
+        const receipt = await dashboardMail.sendMessage({
+          commandId: input.commandId,
+          to: input.to,
+          body: input.body,
+          threadId: input.threadId,
+          replyTo: input.replyTo,
+        });
+        return json(res, 200, { source: 'available', receipt });
+      } catch (error) {
+        return mailJsonError(res, error);
+      }
+    }
+
+    return json(res, 404, { error: 'Not found' });
+  }
+
   const server = createServer((req, res) => {
     const host = req.headers.host;
     const origin = req.headers.origin;
@@ -1341,6 +1560,10 @@ export function createDashboardServer(options = {}) {
           }, { 'WWW-Authenticate': 'Bearer' });
         }
       }
+    }
+
+    if (url.pathname.startsWith('/api/mail/')) {
+      return void handleMailRequest(req, res, url, host, origin);
     }
 
     // Assignment writes and transport commands are the only non-GET routes.
