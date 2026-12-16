@@ -199,3 +199,19 @@ td:first-child { color: var(--muted); }
 .queue-item, .queue-category { border-bottom: 1px solid var(--line); padding: 6px 0; }
 .queue-item p, .queue-category p { margin: 4px 0; }
 .queue .status { color: var(--muted); font-size: 12px; line-height: 1.55; }
+.top-logout { min-height: 30px; margin-left: 6px; padding: 0 11px; font-size: 11px; }
+.auth-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 26px;
+  border-bottom: 1px solid #5b3b12;
+  border-left: 3px solid var(--amber);
+  background: #271a0b;
+  color: var(--amber);
+  font-size: 12px;
+  font-weight: 600;
+}
+.auth-banner a { color: var(--blue); white-space: nowrap; }

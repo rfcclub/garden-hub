@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="referrer" content="no-referrer" />
+  <title>Garden Hub - Sign in</title>
+  <link rel="stylesheet" href="/auth.css" />
+  <script src="/auth.js" defer></script>
+</head>
+<body>
+  <main class="auth-shell">
+    <section class="auth-card" aria-labelledby="auth-heading">
+      <p class="overline">GARDEN HUB · PRIVATE NETWORK</p>
+      <h1 id="auth-heading">Dashboard sign in</h1>
+      <p class="subhead">Exchange your access token for an HttpOnly session cookie scoped to this host.</p>
+
+      <p id="auth-status" class="auth-status" role="status" aria-live="polite">Checking session status…</p>
+
+      <form id="auth-form" class="auth-form" novalidate>
+        <label for="auth-token">Access token</label>
+        <input
+          id="auth-token"
+          name="token"
+          type="password"
+          autocomplete="current-password"
+          spellcheck="false"
+          required
+        />
+        <div class="auth-actions">
+          <button id="auth-submit" class="primary-button" type="submit">Sign in</button>
+          <a id="auth-open-dashboard" class="secondary-link" href="/" hidden>Open dashboard</a>
+          <button id="auth-logout" class="secondary-button" type="button" hidden>Sign out</button>
+        </div>
+      </form>
+
+      <p class="auth-footnote">The token is sent once over a same-origin request and is never stored in browser storage or URLs.</p>
+    </section>
+  </main>
+</body>
+</html>

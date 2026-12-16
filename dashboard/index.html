@@ -29,8 +29,9 @@
       <header class="topbar">
         <button class="mobile-brand" type="button" data-go="floor" aria-label="Garden Hub floor">⬡</button>
         <div class="wordmark"><strong>Garden</strong><span>hub</span><em>Read-only</em></div>
-        <div class="top-status"><span class="status-dot" aria-hidden="true"></span> Local dashboard</div>
+        <div class="top-status"><span class="status-dot" aria-hidden="true"></span> Local dashboard<button type="button" id="session-logout" class="secondary-button top-logout" hidden>Sign out</button></div>
       </header>
+      <div id="auth-banner" class="auth-banner" role="alert" hidden><span id="auth-banner-text"></span> <a id="auth-banner-link" href="/auth">Sign in</a></div>
 
       <div class="surface-stack">
         <section class="surface" data-view="floor" aria-labelledby="floorTitle">
