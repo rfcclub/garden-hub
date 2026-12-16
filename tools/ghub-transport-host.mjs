@@ -28,6 +28,13 @@ const LOOPBACK_ORIGIN = /^http:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::[0-9]{1
 const COMMAND_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const RECEIPT_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 
+// The question read is bounded in bytes, not in count: how many questions fit
+// depends on how wide each one is, and the operator's reader is the thing that
+// must not be handed a body larger than it can hold. A projection that cannot
+// return everything says so, the same way a page over the event log does.
+export const MAX_QUESTION_RESPONSE_BYTES = 65536;
+const QUESTION_RESPONSE_DROP_REASON = 'response-byte-limit';
+
 // Command types the host knows about. Each starts disabled; enabling one is
 // an operator decision recorded in configuration, never a request default.
 export const COMMAND_TYPES = ['session-prompt', 'session-cancel', 'session-answer'];
@@ -317,11 +324,11 @@ export function createTransportHost({
   // Pending questions are transient adapter state, not receipt state. The
   // read surface is explicitly unavailable when no adapter is configured; an
   // empty list from a live adapter means the adapter knows of no question.
-  function listQuestions() {
+  function listQuestions({ maxBytes = MAX_QUESTION_RESPONSE_BYTES } = {}) {
     if (!adapter || typeof adapter.pendingQuestions !== 'function') {
-      return { source: 'unavailable', questions: [] };
+      return { source: 'unavailable', questions: [], dropped: 0, incomplete_reasons: [] };
     }
-    const questions = adapter.pendingQuestions().map((question) => {
+    const pending = adapter.pendingQuestions().map((question) => {
       const projected = {
         id: question.id,
         kind: 'permission',
@@ -336,7 +343,32 @@ export function createTransportHost({
       if (typeof question.toolCallId === 'string') projected.tool_call_id = question.toolCallId;
       return projected;
     });
-    return { source: 'available', questions };
+    // The budget is on the body that leaves the host, so it is measured on the
+    // serialized envelope: `source`, the array's own brackets, and `dropped` --
+    // which depends on how many questions fit -- all count. A page is therefore
+    // measured as it would be written, not summed from its parts.
+    const page = (count) => {
+      const dropped = pending.length - count;
+      return {
+        source: 'available',
+        questions: pending.slice(0, count),
+        dropped,
+        incomplete_reasons: dropped > 0 ? [QUESTION_RESPONSE_DROP_REASON] : [],
+      };
+    };
+    // A page that returns nothing tells the caller nothing: it cannot be told
+    // apart from "all clear". So one question is always returned whole, even
+    // when that single question is wider than the whole budget, and every
+    // question that stayed behind is counted rather than hidden.
+    let count = 0;
+    while (count < pending.length) {
+      if (Buffer.byteLength(JSON.stringify(page(count + 1))) > maxBytes) {
+        if (count === 0) count = 1;
+        break;
+      }
+      count += 1;
+    }
+    return page(count);
   }
 
   return {

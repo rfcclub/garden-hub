@@ -61,7 +61,14 @@ const PERMISSION_METHOD = 'session/request_permission';
 const QUESTION_ID_PATTERN = /^q-[A-Za-z0-9._-]{1,120}$/;
 const QUESTION_OPTION_KIND = /^(allow|reject)[a-z0-9_-]{0,31}$/;
 const MAX_QUESTION_FIELD = 256;
-const MAX_QUESTION_OPTION_NAME = 500;
+export const MAX_QUESTION_OPTION_NAME = 500;
+// A harness that asks more questions than the owner can answer must be
+// refused, not queued: the store is where an unanswered question lives until
+// it is answered or cancelled, so it is the place to bound. The option count
+// is bounded too, because a single question with thousands of options is the
+// amplification vector for the read route.
+export const MAX_PENDING_QUESTIONS = 32;
+export const MAX_QUESTION_OPTIONS = 32;
 
 // ACP session/update kinds that state a session or turn outcome. These are
 // the only updates this adapter projects as a status; every other update is
@@ -248,6 +255,9 @@ export function createAcpAdapter({ peer, now = () => new Date() } = {}) {
     if (!Array.isArray(params?.options) || params.options.length === 0) {
       throw new TransportError('invalid-request', 'ACP permission request has no options');
     }
+    if (params.options.length > MAX_QUESTION_OPTIONS) {
+      throw new TransportError('invalid-request', `ACP permission request has more than ${MAX_QUESTION_OPTIONS} options`);
+    }
     const seen = new Set();
     const options = [];
     for (const entry of params.options) {
@@ -298,6 +308,14 @@ export function createAcpAdapter({ peer, now = () => new Date() } = {}) {
       options = questionOptions(message.params);
     } catch (error) {
       return Promise.reject(error);
+    }
+    // The store is bounded: a harness that outruns the owner is refused with a
+    // protocol error it can act on, instead of growing the store silently.
+    if (questions.size >= MAX_PENDING_QUESTIONS) {
+      return Promise.reject(new TransportError(
+        'too-many-questions',
+        `ACP adapter already holds ${MAX_PENDING_QUESTIONS} unanswered questions`,
+      ));
     }
     const id = newQuestionId();
     const question = {
