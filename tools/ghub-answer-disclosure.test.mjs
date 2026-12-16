@@ -11,6 +11,11 @@ import { createDashboardServer } from './ghub-dashboard.mjs';
 import { unsupportedCapabilities } from './ghub-sessions.mjs';
 
 const adapter = createAcpAdapter({ peer: createReplayPeer({}) });
+const peerWithoutRequests = createReplayPeer({
+  responses: { initialize: { protocolVersion: 1, agentCapabilities: {} } },
+});
+delete peerWithoutRequests.onRequest;
+const answerOnlyAdapter = createAcpAdapter({ peer: peerWithoutRequests });
 const base = { stateRoot: '/fixture', token: 'fixture-token', adapter };
 
 test('answer disclosure follows configured host, adapter method and enabled command', () => {
@@ -25,6 +30,40 @@ test('answer disclosure follows configured host, adapter method and enabled comm
   ]) {
     assert.equal(createTransportHost(options).capabilities().answer, status);
   }
+});
+
+test('permission-request disclosure follows the peer inbound-request handler, not answer availability', async () => {
+  const noRequestHost = createTransportHost({ ...base, adapter: answerOnlyAdapter, enabledCommands: ['session-answer'] });
+  const noRequest = noRequestHost.capabilities();
+  assert.equal(noRequest.answer, 'available');
+  assert.equal(noRequest.permissionRequests, 'unsupported');
+
+  const withRequests = createTransportHost({ ...base, enabledCommands: ['session-answer'] }).capabilities();
+  assert.equal(withRequests.answer, 'available');
+  assert.equal(withRequests.permissionRequests, 'available');
+
+  const unconfigured = createTransportHost({ ...base, stateRoot: undefined, enabledCommands: ['session-answer'] }).capabilities();
+  assert.deepEqual(unconfigured, { answer: 'unsupported', permissionRequests: 'unsupported' });
+
+  const noAdapter = createTransportHost({ ...base, adapter: null, enabledCommands: ['session-answer'] }).capabilities();
+  assert.deepEqual(noAdapter, { answer: 'unsupported', permissionRequests: 'unsupported' });
+
+  // The defect in issue #110: a peer without onRequest cannot create a
+  // question, and the disclosure must say so even though answer is available.
+  const peer = peerWithoutRequests;
+  const adapter = answerOnlyAdapter;
+  await adapter.start();
+  await assert.rejects(
+    () => peer.requestFromAgent('session/request_permission', {
+      sessionId: 'sess-1',
+      toolCall: { toolCallId: 'call-1', title: 'Run a command' },
+      options: [{ optionId: 'allow-once', name: 'Allow once', kind: 'allow_once' }],
+    }),
+    (error) => error.code === 'unsupported-request',
+  );
+  assert.deepEqual(adapter.pendingQuestions(), []);
+  assert.equal(noRequestHost.capabilities().answer, 'available');
+  await adapter.stop();
 });
 
 test('static unsupported capabilities do not assert answer', () => {
@@ -54,7 +93,10 @@ test('authenticated transport capability route reports host state and refuses un
       assert.equal((await get({ authorization: `Bearer ${base.token}`, origin: 'http://127.0.0.1:1' })).status, 403);
       const response = await get({ authorization: `Bearer ${base.token}` });
       assert.equal(response.status, 200);
-      assert.deepEqual(response.body, { answer: expected });
+      assert.deepEqual(response.body, {
+        answer: expected,
+        permissionRequests: expected === 'unsupported' ? 'unsupported' : 'available',
+      });
     } finally {
       if (server.listening) await new Promise((resolve) => server.close(resolve));
       rmSync(dir, { recursive: true, force: true });
@@ -96,7 +138,7 @@ test('DISCLOSURE-97-1: an unconfigured host is refused over HTTP before any func
   // HTTP for an unconfigured host: the read is refused with 503 first.
   const unconfigured = createTransportHost({ token: 'fixture-token', adapter, enabledCommands: ['session-answer'] });
   assert.equal(unconfigured.configured, false);
-  assert.deepEqual(unconfigured.capabilities(), { answer: 'unsupported' });
+  assert.deepEqual(unconfigured.capabilities(), { answer: 'unsupported', permissionRequests: 'unsupported' });
   assert.deepEqual(unconfigured.listReceipts(), { source: 'unavailable', receipts: [] });
   assert.deepEqual(createTransportHost({}).listQuestions(), {
     source: 'unavailable', questions: [], dropped: 0, incomplete_reasons: [],
@@ -137,8 +179,13 @@ test('DISCLOSURE-97-2: README names both layers and lists every transport route'
   // the other.
   assert.match(readme, /`503`[^\n]*\{"error":"Transport commands unavailable"\}/);
   assert.match(readme, /function level/i);
-  assert.match(readme, /unconfigured host reports `\{ "answer": "unsupported" \}`/);
+  assert.match(readme, /unconfigured host reports\s+`\{ "answer": "unsupported", "permissionRequests": "unsupported" \}`/);
   assert.match(readme, /source: "unavailable"/);
   // The decision is stated, not implied: the capability keeps its own word.
   assert.match(readme, /capabilities\(\)` keeps `unsupported`/);
+  // Origin is not one rule for both directions: a write has no "when
+  // present", so the README must say a missing Origin is refused there.
+  assert.match(readme, /a read also accepts an exact origin when it sends one, and a write requires one/i);
+  assert.match(readme, /Writes\*\* \(`POST \/api\/transport\/commands`\) have no "when present"/);
+  assert.match(readme, /A missing `Origin` is refused with `403`/);
 });

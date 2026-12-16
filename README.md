@@ -337,7 +337,7 @@ with an explicit reason.
 - `GET /api/github/project?repo=...` - bounded open issues and pull requests.
 - `GET /api/github/review?repo=...&number=...` - bounded review context for one pull request.
 - `GET /`, `/app.js`, `/styles.css` - the static page and its assets.
-- `GET /api/transport/capabilities`, `GET /api/transport/questions`, `GET /api/transport/commands`, `GET /api/transport/commands/<id>`, `POST /api/transport/commands` - the transport command surface. Every route requires the bearer token and, when sent, an exact origin; see "Transport commands" below.
+- `GET /api/transport/capabilities`, `GET /api/transport/questions`, `GET /api/transport/commands`, `GET /api/transport/commands/<id>`, `POST /api/transport/commands` - the transport command surface. Every route requires the bearer token; a read also accepts an exact origin when it sends one, and a write requires one. See "Transport commands" below.
 
 `rule-missing`, `unavailable`, `stale` and `unknown` mean the queue is not complete. The works database has no upstream synchronization checkpoint: even recent file or row activity cannot prove the source is current, so the queue reports `unknown` unless local evidence is old enough to report `stale`. Item age is the time since the source update, not the time a decision has been waiting. Row-based queue identifiers may change after VACUUM, a rebuild, or deletion and reinsertion.
 
@@ -434,6 +434,44 @@ is the rule:
 - a source that cannot be read reports `source: "unavailable"` with an empty
   list and `complete: false` — never a trusted empty list.
 
+The list has a reading order, and the cap follows it. Both used to be decided by
+the raw session identifier: the rows were sorted by the source's own key and
+then sliced, so the order the owner read was the sort order of a digest and the
+cap dropped whichever rows the hash happened to put last — the row that most
+needed an answer was exactly as likely to be cut as an idle one.
+
+The order is a total order, so the same page orders the same way on every read:
+
+1. a source the page declares outranks one it never vouched for, so truncation
+   can never let an undeclared row displace a trusted one;
+2. then `waiting` before `working` before `done`/`stopped` before `unknown`;
+3. then the instant the rank is read by — a wait is read by how long it has
+   waited, so the **oldest** wait reads first, while every other rank is read
+   newest first;
+4. then the row id, purely as a tiebreak, never as the order itself.
+
+An instant that was never reported sorts last in both directions: an unknown age
+cannot claim to be the oldest wait or the newest sighting.
+
+`limit` (200 by default) caps by that order, and the page reports what it
+withheld as `dropped`:
+
+| field | meaning |
+| --- | --- |
+| `total` | how many rows the cap withheld, exactly |
+| `by_state` | how many of them by the `state` each reported |
+| `ids` | the withheld rows' opaque ids, up to 50 of them |
+| `ids_truncated` | `true` when the 50-name bound withheld names; a withheld row that has no id is counted in `total`/`by_state` and does not raise this |
+
+An untruncated page reports `total: 0` with empty `by_state`/`ids` rather than
+omitting the field, so a client never has to guess whether silence means "nothing
+was dropped" or "this build does not count drops". `ids` is bounded on purpose: a
+source far larger than the cap must not be able to turn attribution into the
+largest field on the page, and `total` stays exact past the bound so the loss is
+never under-reported. A withheld row is named in the same opaque id a shown row
+carries, so a reader can follow it across pages without a raw identifier
+crossing the boundary.
+
 Only an allowlisted field set is copied. Event payloads (prompts, transcripts,
 paths) are never read, and an unconfigured harness name becomes
 `Other harness`. The unavailable surfaces (`interrupt`, `changes`, `terminal`)
@@ -464,7 +502,10 @@ authenticated routes, matched before the dashboard's static assets:
   question. `answer` is `unsupported` without a configured host, without an
   adapter, or without an adapter exposing `answerQuestion`; it is
   `available-but-disabled` when the adapter can answer but `session-answer` is
-  not enabled, and `available` when the command is enabled.
+  not enabled, and `available` when the command is enabled. It also reports
+  `permissionRequests` as `available` only when the adapter declares the
+  `session-request-permission` transport method; otherwise that fact is
+  `unsupported`.
 - `GET /api/transport/questions` - the pending-question projection, bounded in
   bytes. A page that cannot return every question reports `dropped` and
   `incomplete_reasons: ["response-byte-limit"]`.
@@ -481,7 +522,8 @@ because they answer different questions. Both are named here so neither is
 read as the other:
 
 - **Function level.** `capabilities()` answers "can this host act", so at
-  function level an unconfigured host reports `{ "answer": "unsupported" }`.
+  function level an unconfigured host reports
+  `{ "answer": "unsupported", "permissionRequests": "unsupported" }`.
   The read methods answer a different question — "was this read available" — so
   a state that cannot be served is `source: "unavailable"` with an empty list
   rather than a trusted empty list: `listReceipts()` says so when the host is
@@ -503,11 +545,19 @@ The transport routes require authentication: a bearer token in `Authorization`,
 compared in constant time against `GHUB_DASHBOARD_TOKEN` (or a test-injected
 token). A missing or wrong token is `401`. When no token is configured the
 routes answer `503` and serve nothing. The loopback `Host`/`Origin` check is
-origin discipline, **not** authentication. An `Origin`, when present, must be
-loopback and exactly the request `Host` origin — scheme, host and port
-compared after normalisation — so a same-port origin on a different loopback
-host is still a different origin and is rejected. A same-origin browser `GET`
-omits `Origin`, and is served on its token.
+origin discipline, **not** authentication. Its two directions differ, because a
+read and a write are asked different questions:
+
+- **Reads** (`GET`) treat `Origin` as optional. When it is present it must be
+  loopback and exactly the request `Host` origin — scheme, host and port
+  compared after normalisation — so a same-port origin on a different loopback
+  host is still a different origin and is rejected. A same-origin browser `GET`
+  omits `Origin`, and is served on its token.
+- **Writes** (`POST /api/transport/commands`) have no "when present": an exact
+  `Origin` is required. A missing `Origin` is refused with `403`, not accepted,
+  so a non-browser client cannot omit the header to bypass the same-origin
+  check. The same exactness rule applies: loopback, and scheme, host and port
+  equal to the request `Host` origin after normalisation.
 
 ## Dashboard service
 
