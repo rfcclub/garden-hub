@@ -262,3 +262,41 @@ test('a configuration file that is not valid JSON or has an invalid entry is rep
     }
   }
 });
+
+// The production peer (#86): the operator names a harness, and the entry point
+// starts it once, so a harness that cannot start must fail like any other
+// start-up problem — one line, no URL, no stack trace, exit 1 — instead of
+// looking like a transient command fault over HTTP later.
+
+test('a transport harness that cannot start is reported and exits 1 without a URL', async () => {
+  const env = isolatedEnv({ GHUB_DASHBOARD_PORT: '0' });
+  const run = runEntry({ ...env, GHUB_TRANSPORT_HARNESS_CMD: '/nonexistent-harness-for-test --acp' });
+  try {
+    const { code } = await withDeadline(run.exited, 10_000, () => 'the child did not exit');
+    assert.equal(code, 1);
+    assert.match(run.stderr, /^Garden Hub dashboard: the transport harness could not start\n/m);
+    assert.equal(run.stdout, '', 'a harness failure must not print a listening URL');
+    assert.doesNotMatch(run.stderr, /\n\s+at /, 'the cause must not be reported as a stack trace');
+  } finally {
+    await run.stop();
+    rmSync(env.HOME, { recursive: true, force: true });
+  }
+});
+
+test('a malformed transport harness command line is reported without echoing it', async () => {
+  const env = isolatedEnv({ GHUB_DASHBOARD_PORT: '0' });
+  const run = runEntry({
+    ...env,
+    GHUB_TRANSPORT_HARNESS_CMD: 'hs "--secret-not-to-echo',
+  });
+  try {
+    const { code } = await withDeadline(run.exited, 10_000, () => 'the child did not exit');
+    assert.equal(code, 1);
+    assert.match(run.stderr, /^Garden Hub dashboard: the transport harness command is invalid\n/m);
+    assert.equal(run.stdout, '', 'an invalid command must not print a listening URL');
+    assert.equal(run.stderr.includes('secret-not-to-echo'), false, 'the command line must not be echoed');
+  } finally {
+    await run.stop();
+    rmSync(env.HOME, { recursive: true, force: true });
+  }
+});

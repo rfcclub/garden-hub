@@ -36,6 +36,8 @@ import {
 } from './ghub-transport-host.mjs';
 import { readBody as readTransportBody } from './ghub-assignment-api.mjs';
 import { createDashboardMail, DashboardMailError } from './ghub-dashboard-mail.mjs';
+import { createHarnessTransport } from './ghub-transport-harness.mjs';
+import { TransportError } from './ghub-transport.mjs';
 
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
 const DASHBOARD_DIR = join(ROOT, 'dashboard');
@@ -1770,30 +1772,74 @@ if (main) {
     process.exitCode = 1;
   } else {
     let server;
+    let transport = null;
     let configError = null;
+    let transportError = null;
     try {
       const transportStateDir = process.env.GHUB_TRANSPORT_STATE_DIR || undefined;
       const transportCommands = (process.env.GHUB_TRANSPORT_COMMANDS || '')
         .split(',').map((entry) => entry.trim()).filter(Boolean);
+      // The production owner of the peer (issue #86). The hub never starts a
+      // harness on demand: the operator names one out of band, and an unset
+      // variable is the honest "no peer" state that the capability read and
+      // the command refusal both report.
+      // A command line that cannot be split is a start-up failure like a
+      // rejected configuration: one line and no URL, never a stack trace.
+      transport = createHarnessTransport();
       server = createDashboardServer({
         configPath: process.env.GHUB_DASHBOARD_CONFIG || undefined,
         dbPath: process.env.GHUB_WORK_DB || undefined,
         ...(transportStateDir ? { transportStateDir } : {}),
         ...(transportCommands.length > 0 ? { transportCommands } : {}),
+        ...(transport ? { transportAdapter: transport.adapter } : {}),
       });
     } catch (error) {
       // A first run fails here when the configuration file is missing,
       // unparseable or invalid. Report the one-line cause instead of an
-      // uncaught throw and a module stack trace, and never print a URL.
-      if (!(error instanceof DashboardConfigError)) throw error;
-      configError = error;
+      // uncaught throw and a module stack trace, and never print a URL. A
+      // harness command line that cannot be split fails the same way.
+      if (error instanceof TransportError && error.code === 'invalid-command') {
+        transportError = 'invalid-command';
+      } else if (error instanceof DashboardConfigError) {
+        configError = error;
+      } else {
+        throw error;
+      }
+    }
+    // A harness the operator named is started before the route serves anything,
+    // so a harness that cannot start is a start-up failure rather than a
+    // command that fails later. The adapter's own start is the ACP handshake.
+    if (!configError && transport && !transportError) {
+      try {
+        await transport.adapter.start();
+      } catch {
+        transportError = true;
+      }
     }
     if (configError) {
+      // The configuration is rejected before anything serves; a harness that
+      // was already started has nothing to serve and must not be left running.
+      if (transport) transport.peer.close();
       console.error(`Garden Hub dashboard: ${configError.message}`);
+      process.exitCode = 1;
+    } else if (transportError === 'invalid-command') {
+      // The command line itself is malformed; there is no child to stop and
+      // the harness output never crossed a boundary, so nothing else is said.
+      console.error('Garden Hub dashboard: the transport harness command is invalid');
+      process.exitCode = 1;
+    } else if (transportError) {
+      // One line, no URL, and no command line or harness output: the message
+      // names the component that failed, which is what the operator can act on.
+      console.error('Garden Hub dashboard: the transport harness could not start');
+      transport.peer.close();
       process.exitCode = 1;
     } else {
       const listenHost = server.dashboardBindHost ?? DEFAULT_BIND_HOST;
       const displayHost = listenHost.includes(':') ? `[${listenHost}]` : listenHost;
+      // A harness child outlives neither a failed bind nor an ordered close.
+      const stopTransport = () => {
+        if (transport) transport.peer.close();
+      };
       server
         .listen(port, listenHost, function ready() {
           console.log(`Garden Hub dashboard: http://${displayHost}:${this.address().port}/`);
@@ -1801,7 +1847,12 @@ if (main) {
         .on('error', () => {
           console.error(`Garden Hub dashboard could not start on ${listenHost === DEFAULT_BIND_HOST ? 'loopback' : listenHost}`);
           process.exitCode = 1;
+          stopTransport();
         });
+      // The dashboard installs no signal handler (SIGTERM ends it outright, as
+      // documented); a killed hub leaves the child to see its stdin close,
+      // which is the protocol's own EOF.
+      server.on('close', stopTransport);
     }
   }
 }
