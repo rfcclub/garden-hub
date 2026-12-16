@@ -924,3 +924,23 @@ test('SESSION-36: a withheld row stays attributable by id, and the count stays e
     'the bound withheld no name here: every nameable withheld row is named');
   assert.deepEqual(withGhost.dropped.by_state, { working: 48, unknown: 1 });
 });
+
+test('SESSION-37: a new block after session-ended reports its own since rather than the earlier wait', async () => {
+  const { projectSessions } = await import('./ghub-sessions.mjs');
+  const t1 = iso(-30 * 60_000);
+  const t2 = iso(-20 * 60_000);
+  const t3 = iso(-5 * 60_000);
+  const page = projectSessions({
+    records: [
+      { instance_id: 's', type: 'BLOCKER_REPORTED', event_id: 'a', ts: t1 },
+      { instance_id: 's', type: 'SESSION_ENDED', event_id: 'b', ts: t2 },
+      { instance_id: 's', type: 'BLOCKER_REPORTED', event_id: 'c', ts: t3 },
+    ],
+    observedAt: iso(0),
+    now: () => NOW,
+  });
+  const [session] = page.sessions;
+  assert.equal(session.state, 'waiting');
+  assert.equal(session.attention.open, true);
+  assert.equal(session.attention.since, t3);
+});
