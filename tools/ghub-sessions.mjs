@@ -282,6 +282,78 @@ function harnessLabel(value, harnesses) {
   return harnesses.get(value.toLowerCase()) ?? NEUTRAL_HARNESS;
 }
 
+// Which rows an owner should read first. The projection used to sort by its own
+// grouping key — the source's session identifier — and then slice to the page
+// limit, so both the reading order and which rows survived the cap were decided
+// by the identifier's SHA-256 digest (#88). Urgency is the only ordering an
+// owner can act on:
+//
+//   0. waiting — the owner owes an answer, and the longest wait is the one that
+//      has been blocked in front of a person;
+//   1. working — the process is demonstrably alive;
+//   2. unknown — the state could not be confirmed as current;
+//   3. done/stopped — nothing is expected from the owner.
+const ORDER_WAITING = 0;
+const ORDER_WORKING = 1;
+const ORDER_UNKNOWN = 2;
+const ORDER_FINISHED = 3;
+
+// The unidentified pseudo-row (a record that could not name its session) has
+// no axes to read, so every access here is optional: it reports `unknown` and
+// is ordered as such rather than throwing the whole projection away.
+function isWaiting(session) {
+  return session.attention?.open === true;
+}
+
+function orderRank(session) {
+  if (isWaiting(session)) return ORDER_WAITING;
+  if (session.state === 'working') return ORDER_WORKING;
+  if (session.state === 'unknown') return ORDER_UNKNOWN;
+  return ORDER_FINISHED;
+}
+
+function instantOrZero(value) {
+  const parsed = typeof value === 'string' ? Date.parse(value) : NaN;
+  return Number.isFinite(parsed) ? parsed : 0;
+}
+
+// One total order, so the cap only ever removes rows from the end of it: a
+// page with a larger limit shows the same rows in the same order, and a page
+// that shows a row could never have withheld one that outranks it.
+function orderedSessions(sessions) {
+  return sessions.slice().sort((a, b) => {
+    const rank = orderRank(a) - orderRank(b);
+    if (rank !== 0) return rank;
+    if (isWaiting(a) && isWaiting(b)) {
+      // The longest wait is the most urgent.
+      const waited = instantOrZero(a.attention.since) - instantOrZero(b.attention.since);
+      if (waited !== 0) return waited;
+    } else {
+      // Everything else reads newest first.
+      const recency = instantOrZero(b.observed_at) - instantOrZero(a.observed_at);
+      if (recency !== 0) return recency;
+    }
+    // A row is either shown or withheld, never both, so the remaining ties are
+    // broken on the stable id rather than on the grouping key's digest order.
+    return String(a.id).localeCompare(String(b.id));
+  });
+}
+
+// A row the cap withheld stays attributable: which session it was, what it
+// reported and when. The full row is not returned (that is what the cap is
+// for), but "200 shown, nothing said" is not an honest page either — the same
+// discipline the event log follows for records it dropped (#72).
+function withheldRow(session) {
+  return {
+    id: session.id,
+    harness: session.harness,
+    state: session.state,
+    observed_at: session.observed_at,
+    attention_since: session.attention?.since ?? null,
+    reason: 'truncated',
+  };
+}
+
 /**
  * Project session records into the list the dashboard reads.
  *
@@ -362,11 +434,11 @@ export function projectSessions({
     ? staleAfterSeconds * 1000
     : DEFAULT_STALE_SECONDS * 1000;
 
-  const ids = [...bySession.keys()].sort();
-  const truncated = ids.length > limit;
-  if (truncated) reasons.push('truncated');
-
-  const sessions = ids.slice(0, limit).map((key) => {
+  // Every session is projected first, then ordered by what an owner can act on,
+  // and only then capped. Ordering after the reduction is what lets staleness
+  // and attention decide which rows survive: sorting the raw keys before them
+  // made the order and the cap artefacts of the identifier's digest (#88).
+  const rows = [...bySession.keys()].map((key) => {
     const { attribution, sessionId, records: group } = bySession.get(key);
     const { liveness, attention, seenAt } = reduceSession(group, clock);
     const sessionObservedAt = liveness.observedAt;
@@ -432,7 +504,7 @@ export function projectSessions({
     // still computed from its newest record: old unidentified events must not
     // masquerade as a fresh observation.
     const unidentifiedStale = observed === null || clock - observed > staleAfterMs;
-    sessions.push({
+    rows.push({
       id: null,
       harness: harnessLabel(orderedByTime(unidentified).at(-1)?.record?.runtime, harnesses),
       workspace: null,
@@ -448,6 +520,15 @@ export function projectSessions({
       },
     });
   }
+
+  const ordered = orderedSessions(rows);
+  const truncated = ordered.length > limit;
+  if (truncated) reasons.push('truncated');
+  const sessions = ordered.slice(0, limit);
+  // A row the cap withheld is still attributable: which session it was, what it
+  // reported and when. Saying "truncated" alone leaves the owner unable to tell
+  // which session needs attention but did not fit on the page.
+  const droppedSessions = truncated ? ordered.slice(limit).map(withheldRow) : [];
 
   // The source as a whole is stale when its newest applicable record is old.
   // An empty source has no newest record, so it is available (with whatever
@@ -503,6 +584,10 @@ export function projectSessions({
     complete,
     incomplete_reasons: incompleteReasons,
     sessions,
+    // Every session is either returned or counted: length + dropped is the
+    // whole observed set, and each withheld row is named in `dropped_sessions`.
+    dropped: droppedSessions.length,
+    dropped_sessions: droppedSessions,
     unsupported: unsupportedCapabilities(),
   };
 }
@@ -520,6 +605,10 @@ export function unavailableSessions(observedAt = new Date().toISOString()) {
     complete: false,
     incomplete_reasons: ['source-unavailable'],
     sessions: [],
+    // One shape for a caller: an unavailable source withheld nothing, it saw
+    // nothing.
+    dropped: 0,
+    dropped_sessions: [],
     unsupported: unsupportedCapabilities(),
   };
 }

@@ -426,3 +426,25 @@ test('SESSIONS-UI-3: an incomplete sessions page says so instead of claiming com
     assert.match(app.document.getElementById('sessions-body').textContent, /unknown \(stale\)/);
   } finally { app.close(); }
 });
+
+test('SESSIONS-UI-4: a capped sessions page names how many rows the limit withheld', async () => {
+  // The projection caps the list (#88). A panel that shows the rows of a
+  // truncated page and says nothing would present a partial list as the whole
+  // one, so the count it withheld is stated next to the rows it shows.
+  const page = sessionsPage({ complete: false, incomplete_reasons: ['truncated'], dropped: 3 });
+  const app = setupWithSessions([queue([])], response(page));
+  try {
+    await flush();
+    const status = app.document.getElementById('sessions-status').textContent;
+    assert.match(status, /3 sessions withheld/i);
+    assert.equal(app.document.getElementById('sessions-body').querySelectorAll('tr').length, 2,
+      'the rows that did fit are still shown');
+
+    // A page that withheld nothing says nothing about withholding.
+    const whole = setupWithSessions([queue([])], response(sessionsPage()));
+    try {
+      await flush();
+      assert.doesNotMatch(whole.document.getElementById('sessions-status').textContent, /withheld/i);
+    } finally { whole.close(); }
+  } finally { app.close(); }
+});

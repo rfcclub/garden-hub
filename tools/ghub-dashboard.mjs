@@ -843,6 +843,9 @@ export function createDashboardServer(options = {}) {
         () => json(res, 503, {
           source: 'unavailable', adapter: null, observed_at: null, complete: false,
           incomplete_reasons: ['source-unavailable'], sessions: [],
+          // The same shape as a projected page: an unavailable source saw
+          // nothing, so it withheld nothing.
+          dropped: 0, dropped_sessions: [],
           unsupported: unsupportedCapabilities(),
         }),
       );

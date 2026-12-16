@@ -724,3 +724,154 @@ test('SESSION-30: every row carries both axes, and a quiet row carries neither',
   assert.equal(quiet.attention.since, null);
   assert.equal(quiet.state, 'unknown');
 });
+
+// --- owner-readable order and attributable cap (#88) -----------------------
+//
+// The list used to be sorted by the raw session key and then sliced to the
+// page limit. The key is the source's own identifier, which the projection
+// hashes before it crosses to the client, so both the order the owner read and
+// which rows survived the cap were decisions of a SHA-256 digest. These cases
+// pin the replacement: the cap prefers the rows that need a decision, the
+// order is one an owner can read, and a row withheld by the cap is still named.
+
+const rec = (id, type, minutes, eventId, extra = {}) => ({
+  instance_id: id, type, event_id: eventId, ts: iso(-minutes * 60_000), runtime: 'harness-a', ...extra,
+});
+
+test('SESSION-31: the cap keeps the row that needs a decision, not the digest order', async () => {
+  const { projectSessions } = await import('./ghub-sessions.mjs');
+  // The repro from #88: a parked session, one working now, one done, one new.
+  const records = [
+    rec('claude-session-parked', 'BLOCKER_REPORTED', 540, 'e1'),
+    rec('claude-session-working', 'HEARTBEAT', 2, 'e2'),
+    rec('claude-session-done', 'SESSION_ENDED', 30, 'e3'),
+    rec('claude-session-new', 'SESSION_STARTED', 1, 'e4'),
+  ];
+  const page = projectSessions({ records, observedAt: iso(0), now: () => NOW, limit: 2 });
+
+  assert.deepEqual(page.sessions.map((session) => session.state), ['waiting', 'working'],
+    'the nine-hour wait and the session working now are the two rows that survive');
+  assert.equal(page.sessions[0].attention.since, iso(-540 * 60_000));
+  assert.equal(page.dropped, 2, 'both withheld rows are counted');
+  assert.deepEqual(page.dropped_sessions.map((session) => session.state), ['working', 'unknown'],
+    'the withheld rows are named, in the same order they would have been shown');
+  assert.ok(page.incomplete_reasons.includes('truncated'), 'the page still says the list was cut');
+
+  // A cap of 4 shows everything in the same order, so the cap only removes
+  // rows from the end of one stable order rather than choosing a subset.
+  const whole = projectSessions({ records, observedAt: iso(0), now: () => NOW, limit: 4 });
+  assert.deepEqual(whole.sessions.map((session) => session.id), [
+    ...page.sessions.map((session) => session.id),
+    ...page.dropped_sessions.map((session) => session.id),
+  ]);
+  assert.equal(whole.dropped, 0);
+  assert.deepEqual(whole.dropped_sessions, []);
+});
+
+test('SESSION-32: waiting rows come first, oldest wait first, and survive the cap', async () => {
+  const { projectSessions } = await import('./ghub-sessions.mjs');
+  const records = [
+    rec('busy', 'HEARTBEAT', 1, 'a'),
+    rec('waiting-since-now', 'BLOCKER_REPORTED', 5, 'b'),
+    rec('waiting-since-long-ago', 'BLOCKER_REPORTED', 600, 'c'),
+  ];
+  const page = projectSessions({ records, observedAt: iso(0), now: () => NOW, limit: 2 });
+
+  assert.deepEqual(page.sessions.map((session) => session.state), ['waiting', 'waiting']);
+  assert.deepEqual(page.sessions.map((session) => session.attention.since),
+    [iso(-600 * 60_000), iso(-5 * 60_000)], 'the longest wait is the most urgent row');
+  assert.equal(page.dropped, 1);
+  assert.equal(page.dropped_sessions[0].state, 'working', 'the busy row is the one withheld');
+});
+
+test('SESSION-33: a working row is ordered newest first and before a finished one', async () => {
+  const { projectSessions } = await import('./ghub-sessions.mjs');
+  const page = projectSessions({
+    records: [
+      rec('ended', 'SESSION_ENDED', 1, 'a'),
+      rec('quiet', 'HANDOFF_WRITTEN', 1, 'b'),
+      rec('older-heartbeat', 'HEARTBEAT', 8, 'c'),
+      rec('newest-heartbeat', 'HEARTBEAT', 2, 'd'),
+    ],
+    observedAt: iso(0), now: () => NOW,
+  });
+  // No row here is waiting: a finished session and an unknown one rank below
+  // the sessions that are demonstrably working, and among those the newest
+  // observation is read first.
+  assert.deepEqual(page.sessions.map((session) => session.state), ['working', 'working', 'unknown', 'done']);
+  assert.equal(page.sessions[0].observed_at, iso(-2 * 60_000));
+  assert.equal(page.sessions[1].observed_at, iso(-8 * 60_000));
+});
+
+test('SESSION-34: the order does not depend on the identifier or the record order', async () => {
+  const { projectSessions } = await import('./ghub-sessions.mjs');
+  const variants = [
+    // Same four sessions under two different identifier sets: the digest order
+    // of one is the reverse of the other, and the projection must not notice.
+    [
+      rec('a', 'HEARTBEAT', 2, 'e1'),
+      rec('b', 'BLOCKER_REPORTED', 300, 'e2'),
+      rec('c', 'SESSION_ENDED', 40, 'e3'),
+      rec('d', 'HANDOFF_WRITTEN', 3, 'e4'),
+    ],
+    [
+      rec('w', 'HANDOFF_WRITTEN', 3, 'f4'),
+      rec('x', 'SESSION_ENDED', 40, 'f3'),
+      rec('y', 'BLOCKER_REPORTED', 300, 'f2'),
+      rec('z', 'HEARTBEAT', 2, 'f1'),
+    ],
+  ];
+  // The window is wide enough that the 40-minute `done` is not stale: this
+  // case is about the order, not about the staleness rule.
+  const pages = variants.map((records) => projectSessions({
+    records, observedAt: iso(0), now: () => NOW, staleAfterSeconds: 12 * 3600,
+  }));
+  assert.deepEqual(pages[0].sessions.map((session) => session.state), ['waiting', 'working', 'unknown', 'done']);
+  assert.deepEqual(pages[1].sessions.map((session) => session.state), ['waiting', 'working', 'unknown', 'done']);
+  for (const page of pages) {
+    assert.equal(page.sessions.length, 4, 'no row is lost or merged');
+  }
+});
+
+test('SESSION-35: every session is either returned or named, and an unthinned page says nothing was withheld', async () => {
+  const { projectSessions } = await import('./ghub-sessions.mjs');
+  const records = Array.from({ length: 7 }, (_, i) => rec(`s${i}`, 'HEARTBEAT', i + 1, `e${i}`));
+  const page = projectSessions({ records, observedAt: iso(0), now: () => NOW, limit: 3 });
+  assert.equal(page.sessions.length, 3);
+  assert.equal(page.dropped, 4);
+  assert.equal(page.sessions.length + page.dropped, 7, 'every session is returned or counted');
+  assert.equal(page.dropped_sessions.length, 4, 'and each withheld row is attributable by id');
+  const shown = new Set(page.sessions.map((session) => session.id));
+  for (const withheld of page.dropped_sessions) {
+    assert.equal(typeof withheld.id, 'string');
+    assert.equal(shown.has(withheld.id), false, 'a row is either shown or withheld, never both');
+  }
+
+  const whole = projectSessions({ records, observedAt: iso(0), now: () => NOW, limit: 7 });
+  assert.equal(whole.dropped, 0);
+  assert.deepEqual(whole.dropped_sessions, []);
+  assert.equal(whole.incomplete_reasons.includes('truncated'), false);
+});
+
+test('SESSION-36: an unidentified row is ordered with the rest instead of crashing the projection', async () => {
+  const { projectSessions } = await import('./ghub-sessions.mjs');
+  // A record that cannot name its session becomes one `id: null` pseudo-row
+  // that carries no liveness or attention axes. The order reads both axes, so
+  // it must tolerate that row: before the guard it threw on `attention.open`
+  // and the whole page (with the blocker on it) disappeared.
+  const page = projectSessions({
+    records: [
+      rec('busy', 'HEARTBEAT', 2, 'a'),
+      rec('parked', 'BLOCKER_REPORTED', 300, 'b'),
+      event({ type: 'SESSION_STARTED', ts: iso(-1 * 60_000) }),
+    ],
+    observedAt: iso(0), now: () => NOW,
+  });
+
+  assert.equal(page.sessions.length, 3, 'the identified rows and the unidentified row all survive');
+  const states = page.sessions.map((session) => session.state);
+  assert.equal(states[0], 'waiting', 'the wait is still the first thing an owner reads');
+  assert.ok(states.includes('unknown'), 'the unidentified row is still shown');
+  assert.equal(page.sessions.filter((session) => session.id === null).length, 1);
+  assert.equal(page.dropped, 0);
+});

@@ -405,6 +405,20 @@ Staleness follows the same split, and the two answers are different:
 Neither lets an open wait expire: the age of a wait is information to display,
 not evidence that the fact lapsed.
 
+Sessions are ordered by what an owner can act on, not by identifier: rows with
+an open attention item come first (the longest wait is the most urgent), then
+sessions that are working (newest observation first), then `unknown`, then
+finished ones. The order and the 200-row cap (`MAX_SESSIONS`) are one total
+order, so the cap only ever removes rows from the end of it, and a page that
+shows a row could not have withheld one that outranks it. A capped page reports
+the count it withheld as `dropped` and names each withheld session, with its
+state, observation time and wait, in `dropped_sessions` — `sessions.length +
+dropped` is the whole observed set, and the panel states the count next to the
+rows it shows. Before this the list was sorted by the raw session key, which is
+hashed for the client: both the reading order and which sessions survived the
+cap were artefacts of a SHA-256 digest, so the row that most needed attention
+was exactly as likely to be cut as any other.
+
 A session is identified by `(source, instance_id)`, never by `instance_id`
 alone. One page may carry records from more than one source, and two harnesses
 may each legitimately use `"1"`: those are two sessions, and the row's

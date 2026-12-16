@@ -629,9 +629,15 @@
         sessionsBody.append(row);
       }
       const reasons = Array.isArray(page.incomplete_reasons) ? page.incomplete_reasons.filter((r) => typeof r === 'string') : [];
+      // A cap withholds rows, and a page that names only "truncated" leaves the
+      // owner unable to tell which sessions were cut. The count is stated next
+      // to the list it describes, the same discipline the events panel follows
+      // for records the reader dropped (#72).
+      const withheld = Number.isSafeInteger(page.dropped) && page.dropped > 0 ? page.dropped : 0;
       sessionsStatus.textContent =
         (page.source === 'available' ? 'Sessions observed.' : `Session source is ${String(page.source || 'unknown')}; this list may be incomplete.`) +
         (page.complete === true ? '' : ' Incomplete' + (reasons.length ? ` (${reasons.join(', ')})` : '') + '.') +
+        (withheld ? ` ${withheld} session${withheld === 1 ? '' : 's'} withheld by the page limit.` : '') +
         (page.sessions.length ? '' : ' No sessions in this result.');
       sessionsUnsupported.textContent = Array.isArray(page.unsupported) && page.unsupported.length
         ? 'Unsupported: ' + page.unsupported
