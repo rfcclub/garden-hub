@@ -480,3 +480,124 @@ test('SESSION-20: a sessions source rejection is 503, not a masked 200', async (
     assert.equal(body.complete, false);
   });
 });
+
+// --- record-level source attribution (#90) --------------------------------
+//
+// One page may carry records from more than one source. The grouping key is
+// (source, instance_id), never instance_id alone: two sessions that each
+// legitimately use "1" are two sessions, and a source that was never declared
+// is not folded into anyone else's state.
+
+test('SESSION-22: two sources using the same instance_id are two sessions', async () => {
+  const { projectSessions } = await import('./ghub-sessions.mjs');
+  const records = [
+    { source: 'claude', instance_id: '1', type: 'HEARTBEAT', event_id: 'a', ts: iso(-2 * 60_000), runtime: 'claude' },
+    { source: 'codex', instance_id: '1', type: 'BLOCKER_REPORTED', event_id: 'b', ts: iso(-540 * 60_000), runtime: 'codex' },
+  ];
+  const page = projectSessions({
+    records, observedAt: iso(0), now: () => NOW,
+    staleAfterSeconds: 12 * 3600, sources: ['claude', 'codex'],
+  });
+
+  assert.equal(page.sessions.length, 2, 'one row per (source, session), not one per identifier');
+  const bySource = Object.fromEntries(page.sessions.map((session) => [session.provenance.source, session]));
+  assert.deepEqual(Object.keys(bySource).sort(), ['claude', 'codex']);
+
+  assert.equal(bySource.claude.state, 'working');
+  assert.equal(bySource.codex.state, 'waiting', 'the codex blocker survives its own row');
+  assert.equal(bySource.codex.harness, 'Other harness');
+
+  for (const [source, session] of Object.entries(bySource)) {
+    assert.ok(session.id.startsWith(`${source}:`), `${source} row is namespaced by its own source, got ${session.id}`);
+    assert.equal(session.provenance.complete, true);
+  }
+  assert.notEqual(bySource.claude.id, bySource.codex.id, 'the two sessions cannot share an id');
+  assert.equal(page.complete, true, 'a page of two declared, fresh sources is complete');
+  assert.deepEqual(page.incomplete_reasons, []);
+});
+
+test('SESSION-23: a record from an undeclared source is not folded into another session', async () => {
+  const { projectSessions } = await import('./ghub-sessions.mjs');
+  // No `sources` declaration at all: only the page's own adapter is trusted.
+  const records = [
+    { instance_id: '1', type: 'HEARTBEAT', event_id: 'a', ts: iso(-2 * 60_000) },
+    { source: 'codex', instance_id: '1', type: 'BLOCKER_REPORTED', event_id: 'b', ts: iso(-540 * 60_000) },
+  ];
+  const page = projectSessions({
+    records, observedAt: iso(0), now: () => NOW, staleAfterSeconds: 12 * 3600,
+  });
+
+  assert.equal(page.sessions.length, 2, 'the undeclared record keeps its own row');
+  const own = page.sessions.find((session) => session.provenance.source === 'event-log');
+  const foreign = page.sessions.find((session) => session.provenance.source === 'codex');
+  assert.ok(own && foreign, 'both the page source and the undeclared source appear');
+  assert.equal(own.state, 'working', 'the page source row is not poisoned by a foreign blocker');
+
+  // The undeclared row keeps the state it reported — hiding it would be the
+  // defect — but the page does not vouch for it, and says why.
+  assert.equal(foreign.state, 'waiting', 'the foreign blocker is still legible');
+  assert.equal(foreign.provenance.complete, false);
+  assert.equal(foreign.provenance.reason, 'undeclared-source');
+  assert.equal(page.complete, false, 'a page carrying an undeclared source cannot certify itself');
+  assert.ok(page.incomplete_reasons.includes('undeclared-source'));
+});
+
+test('SESSION-24: the same source and identifier stay one session', async () => {
+  const { projectSessions } = await import('./ghub-sessions.mjs');
+  const page = projectSessions({
+    records: [
+      { source: 'claude', instance_id: '1', type: 'SESSION_STARTED', event_id: 'a', ts: iso(-5 * 60_000) },
+      { source: 'claude', instance_id: '1', type: 'SESSION_ENDED', event_id: 'b', ts: iso(-4 * 60_000) },
+    ],
+    observedAt: iso(0), now: () => NOW, sources: ['claude'],
+  });
+  assert.equal(page.sessions.length, 1);
+  assert.equal(page.sessions[0].state, 'done');
+  assert.equal(page.complete, true);
+});
+
+test('SESSION-25: a source label that is not a label cannot cross the boundary', async () => {
+  const { projectSessions } = await import('./ghub-sessions.mjs');
+  const unwearable = '/Users/example/private/transcript.txt';
+  const page = projectSessions({
+    records: [
+      { source: unwearable, instance_id: '1', type: 'HEARTBEAT', event_id: 'a', ts: iso(-2 * 60_000) },
+    ],
+    observedAt: iso(0), now: () => NOW,
+  });
+  const serialised = JSON.stringify(page);
+  assert.equal(serialised.includes(unwearable), false, 'an unusable source label never reaches the client');
+  assert.equal(page.sessions.length, 1);
+  assert.equal(page.sessions[0].provenance.complete, false);
+  assert.equal(page.sessions[0].provenance.reason, 'undeclared-source');
+  assert.equal(page.complete, false);
+});
+
+test('SESSION-26: a composite source declares its sources through read()', async () => {
+  const { readSessions } = await import('./ghub-sessions.mjs');
+  const source = {
+    id: 'composite',
+    read: () => ({
+      observedAt: iso(0),
+      sources: ['claude', 'codex'],
+      records: [
+        { source: 'claude', instance_id: '1', type: 'HEARTBEAT', event_id: 'a', ts: iso(-2 * 60_000), runtime: 'claude' },
+        { source: 'codex', instance_id: '1', type: 'BLOCKER_REPORTED', event_id: 'b', ts: iso(-540 * 60_000), runtime: 'codex' },
+      ],
+    }),
+  };
+  const page = await readSessions({ sessionSource: source, now: () => NOW, staleAfterSeconds: 12 * 3600 });
+  assert.equal(page.sessions.length, 2);
+  assert.deepEqual(page.sessions.map((session) => session.provenance.source).sort(), ['claude', 'codex']);
+  assert.equal(page.complete, true);
+  assert.deepEqual([...page.sources].sort(), ['claude', 'codex', 'composite'], 'the page names what it speaks for');
+
+  // A source that declares nothing keeps slice 1's single-source behaviour.
+  const single = await readSessions({
+    sessionSource: { id: 'event-log', read: () => ({ observedAt: iso(0), records: [{ instance_id: '1', type: 'HEARTBEAT', event_id: 'c', ts: iso(-2 * 60_000) }] }) },
+    now: () => NOW, staleAfterSeconds: 12 * 3600,
+  });
+  assert.equal(single.sessions.length, 1);
+  assert.ok(single.sessions[0].id.startsWith('event-log:'));
+  assert.equal(single.complete, true);
+});

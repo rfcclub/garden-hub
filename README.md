@@ -378,6 +378,14 @@ source's own identifier so the raw identifier never crosses the boundary. The
 event log carries no workspace label, so `workspace` is `null` rather than a
 guess.
 
+A session is identified by `(source, instance_id)`, never by `instance_id`
+alone. One page may carry records from more than one source, and two harnesses
+may each legitimately use `"1"`: those are two sessions, and the row's
+`provenance.source` names which one it belongs to. Which sources a page speaks
+for is reported at page level as `sources`; a single-source projection is
+`[adapterId]`. The page's own adapter id is always declared, so a source that
+carries no per-record `source` keeps the single-source behaviour unchanged.
+
 `provenance` carries the `source`, a `kind` of `reported` or `observed`, the
 `observed_at` time and whether the observation is `complete`. Honest degradation
 is the rule:
@@ -387,6 +395,12 @@ is the rule:
   state becomes `unknown`; a stale `done` is not a confirmed `done`;
 - a record with no session identifier is never merged into another session; it
   appears once as an `unknown`, incomplete session with `id: null`;
+- a record whose `source` the page never declared is not folded into any other
+  session: it keeps its own row, with the state it reported and
+  `provenance.reason: "undeclared-source"`, and the page goes `complete: false`.
+  Dropping the row would hide the very session that most needs attention, so the
+  row is shown and the page refuses to vouch for it. A source label that is not
+  a name (a path, a sentence) never crosses the boundary at all;
 - a source that cannot be read reports `source: "unavailable"` with an empty
   list and `complete: false` — never a trusted empty list.
 

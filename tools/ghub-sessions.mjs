@@ -27,6 +27,52 @@ const DEFAULT_STALE_SECONDS = 900;
 // A record stamped further ahead than this is not an observation of the past.
 const FUTURE_SKEW_MS = 60_000;
 const HARNESS_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+// A source label is a name, not a path or a sentence: it becomes an id
+// namespace and crosses to the client, so it is validated on the way in.
+const SOURCE_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+// The namespace used for a record whose own source label is unusable. It names
+// no source, because there is no source name to name.
+const UNUSABLE_SOURCE = 'unusable-source';
+// A record from a source the page never declared is legible but not vouched
+// for; the row says so instead of the page certifying it.
+const UNTRUSTED_REASON = 'undeclared-source';
+
+/**
+ * A source label is a name: it becomes an id namespace and crosses to the
+ * client, so a path, a sentence or anything else is not a label.
+ */
+function isSourceLabel(value) {
+  return typeof value === 'string' && SOURCE_PATTERN.test(value);
+}
+
+/**
+ * Resolve which source a record speaks for.
+ *
+ * A record without `source` belongs to the page's own adapter, which is
+ * slice 1's single-source behaviour. A record that names a source the page
+ * declared is trusted. A record that names a source the page did not declare is
+ * still *shown* — dropping it is the defect #90 reports — but as an incomplete
+ * row that the page does not claim. A label that cannot be a name never crosses
+ * the boundary: it is replaced by UNUSABLE_SOURCE and its digest keeps distinct
+ * bad labels from merging into one row.
+ */
+function attributeRecord(record, adapterId, declaredSources) {
+  const label = record.source;
+  if (label === undefined || label === null) {
+    return { key: adapterId, source: adapterId, trusted: true, labelUsable: true, digest: null };
+  }
+  if (!isSourceLabel(label)) {
+    const digest = createHash('sha256').update(String(label)).digest('hex').slice(0, 32);
+    return { key: `${UNUSABLE_SOURCE}:${digest}`, source: UNUSABLE_SOURCE, trusted: false, labelUsable: false, digest };
+  }
+  return {
+    key: label,
+    source: label,
+    trusted: declaredSources.has(label),
+    labelUsable: true,
+    digest: null,
+  };
+}
 
 // Event-log record type -> state. Only a record that states an outcome may
 // report it; an unrecognised type contributes no state of its own.
@@ -177,10 +223,21 @@ export function projectSessions({
   limit = MAX_SESSIONS,
   unreadable = 0,
   windowed = false,
+  sources = null,
 } = {}) {
   const clock = clockMillis(now);
   const observedMs = typeof observedAt === 'string' ? Date.parse(observedAt) : NaN;
   const reasons = [];
+
+  // One page can carry records from more than one source, and a session is
+  // identified by (source, instance_id), never by instance_id alone: two
+  // harnesses may each legitimately use "1". Only sources the page declares
+  // are trusted to speak; the page's own adapter id is always declared, so a
+  // single-source projection keeps slice 1's behaviour unchanged.
+  const declaredSources = new Set([adapterId]);
+  for (const label of Array.isArray(sources) ? sources : []) {
+    if (isSourceLabel(label)) declaredSources.add(label);
+  }
 
   const bySession = new Map();
   const unidentified = [];
@@ -190,6 +247,7 @@ export function projectSessions({
       unusable += 1;
       continue;
     }
+    const attribution = attributeRecord(record, adapterId, declaredSources);
     // The event schema accepts string or number instance_id (validateEvent).
     // A finite number is a valid identifier: normalise it to its stable string
     // form so 101 and 102 stay two sessions instead of collapsing into one
@@ -204,12 +262,22 @@ export function projectSessions({
       unidentified.push(record);
       continue;
     }
-    if (!bySession.has(sessionId)) bySession.set(sessionId, []);
-    bySession.get(sessionId).push(record);
+    // The group key is (source, session): two harnesses that each use "1" are
+    // two sessions, and an undeclared source is never folded into a declared
+    // one. The key itself never crosses; the row id is derived from it.
+    const key = `${attribution.key}\u0000${sessionId}`;
+    if (!bySession.has(key)) bySession.set(key, { attribution, sessionId, records: [] });
+    bySession.get(key).records.push(record);
   }
   if (unidentified.length > 0) reasons.push('missing-session-id');
   if (unusable > 0) reasons.push('unusable-record');
   if (Number.isSafeInteger(unreadable) && unreadable > 0) reasons.push('unreadable-record');
+  // A record from a source the page never declared is not evidence the page can
+  // use, so the page cannot certify itself. Naming the reason at page level is
+  // the same discipline `missing-session-id` follows.
+  if ([...bySession.values()].some((group) => group.attribution.trusted === false)) {
+    reasons.push(UNTRUSTED_REASON);
+  }
   // A bounded read that left bytes of history unread cannot call itself
   // complete: a session whose last record fell before the window would be
   // reported unknown (honestly) by a page that never said why.
@@ -223,16 +291,23 @@ export function projectSessions({
   const truncated = ids.length > limit;
   if (truncated) reasons.push('truncated');
 
-  const sessions = ids.slice(0, limit).map((sessionId) => {
-    const group = bySession.get(sessionId);
+  const sessions = ids.slice(0, limit).map((key) => {
+    const { attribution, sessionId, records: group } = bySession.get(key);
     const { state, kind, observedAt: sessionObservedAt } = reduceSession(group, clock);
     const stale = sessionObservedAt === null || clock - sessionObservedAt > staleAfterMs;
     const latest = orderedByTime(group).at(-1)?.record;
-    const reason = sessionObservedAt === null ? 'observation-time-unknown'
-      : stale ? 'stale'
-        : null;
+    // A record from an undeclared source is legible but not vouched for: the
+    // row is shown (dropping it is the defect) with the state it reported and
+    // a provenance that says why the page does not certify it. The state is
+    // never overwritten to hide the row: an invisible blocker is the failure
+    // this projection exists to prevent. `stale` stays its own field, so a row
+    // that is both undeclared and stale says both.
+    const reason = attribution.trusted === false ? UNTRUSTED_REASON
+      : sessionObservedAt === null ? 'observation-time-unknown'
+        : stale ? 'stale'
+          : null;
     return {
-      id: sessionIdFor(adapterId, sessionId),
+      id: sessionIdFor(attribution.source, attribution.labelUsable ? sessionId : `${attribution.digest}:${sessionId}`),
       harness: harnessLabel(latest?.runtime, harnesses),
       // The event log carries no workspace label, so none is invented here.
       workspace: null,
@@ -241,7 +316,7 @@ export function projectSessions({
       observed_at: isoOrNull(sessionObservedAt),
       stale,
       provenance: {
-        source: adapterId,
+        source: attribution.source,
         kind,
         observed_at: isoOrNull(sessionObservedAt),
         complete: reason === null,
@@ -319,6 +394,10 @@ export function projectSessions({
   return {
     source,
     adapter: adapterId,
+    // Which sources the page speaks for: a single-source projection names
+    // itself, and a composite one names the adapters that contributed. A client
+    // reading a row's `provenance.source` can check it against this list.
+    sources: [...declaredSources].sort(),
     observed_at: isoOrNull(observedMs),
     complete,
     incomplete_reasons: incompleteReasons,
@@ -370,6 +449,9 @@ export async function readSessions({ sessionSource, now = new Date(), staleAfter
       now,
       staleAfterSeconds,
       harnesses,
+      // A composite source names the adapters whose records it carries. A
+      // source that declares nothing keeps slice 1's single-source behaviour.
+      sources: Array.isArray(answer.sources) ? answer.sources : null,
       unreadable: Number.isSafeInteger(answer.unreadable) ? answer.unreadable : 0,
       windowed: answer.windowed === true,
     });
