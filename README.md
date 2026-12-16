@@ -337,6 +337,7 @@ with an explicit reason.
 - `GET /api/github/project?repo=...` - bounded open issues and pull requests.
 - `GET /api/github/review?repo=...&number=...` - bounded review context for one pull request.
 - `GET /`, `/app.js`, `/styles.css` - the static page and its assets.
+- `GET /api/transport/capabilities`, `GET /api/transport/questions`, `GET /api/transport/commands`, `GET /api/transport/commands/<id>`, `POST /api/transport/commands` - the transport command surface. Every route requires the bearer token and, when sent, an exact origin; see "Transport commands" below.
 
 `rule-missing`, `unavailable`, `stale` and `unknown` mean the queue is not complete. The works database has no upstream synchronization checkpoint: even recent file or row activity cannot prove the source is current, so the queue reports `unknown` unless local evidence is old enough to report `stale`. Item age is the time since the source update, not the time a decision has been waiting. Row-based queue identifiers may change after VACUUM, a rebuild, or deletion and reinsertion.
 
@@ -437,24 +438,8 @@ Only an allowlisted field set is copied. Event payloads (prompts, transcripts,
 paths) are never read, and an unconfigured harness name becomes
 `Other harness`. The unavailable surfaces (`interrupt`, `changes`, `terminal`)
 are returned in an `unsupported` array with `status: "unsupported"`. Answer
-capability is not reported by the dashboard. The authenticated
-`GET /api/transport/capabilities` reports `answer` as `unsupported` without a
-configured host or an adapter with `answerQuestion`, `available-but-disabled`
-when that method exists but `session-answer` is disabled, and `available` when
-the command is enabled. The transport read requires the bearer token and an
-exact origin when one is supplied; an unconfigured host returns 503.
-
-The route requires authentication: a bearer token in `Authorization`, compared in
-constant time against `GHUB_DASHBOARD_TOKEN` (or a test-injected token). A
-missing or wrong token is `401`. When no token is configured the route answers
-`503` and serves nothing. The loopback `Host`/`Origin` check is origin
-discipline, **not** authentication. An `Origin`, when present, must be
-loopback and exactly the request `Host` origin — scheme, host and port
-compared after normalisation — so a same-port origin on a different loopback
-host is still a different origin and is rejected.
-
-This slice is GET-only and does not implement the shared command-receipt
-contract from #23; it is designed to be re-based on that host when it lands.
+capability is not reported by the dashboard; it is disclosed by the transport
+host, below.
 
 A pending permission question is bound to the turn that asked it, not to the
 adapter's lifetime. It stops being answerable the moment that turn ends — the
@@ -469,6 +454,60 @@ optional `peer.onClose` signal cancels every question, clears `started`, and
 reports status `failed` rather than continuing to claim `working`, while an
 ordered `stop()` reports `stopped`. A peer without `onClose` still works and falls
 back to `stop()` as the only ending.
+
+### Transport commands
+
+The transport host (`tools/ghub-transport-host.mjs`) serves its own
+authenticated routes, matched before the dashboard's static assets:
+
+- `GET /api/transport/capabilities` - what the host can do with a pending
+  question. `answer` is `unsupported` without a configured host, without an
+  adapter, or without an adapter exposing `answerQuestion`; it is
+  `available-but-disabled` when the adapter can answer but `session-answer` is
+  not enabled, and `available` when the command is enabled.
+- `GET /api/transport/questions` - the pending-question projection, bounded in
+  bytes. A page that cannot return every question reports `dropped` and
+  `incomplete_reasons: ["response-byte-limit"]`.
+- `GET /api/transport/commands` - the receipt ledger.
+- `GET /api/transport/commands/<id>` - one receipt, or `404`.
+- `POST /api/transport/commands` - admit one command by its idempotent
+  `commandId` and return its receipt. A replayed id returns the first receipt
+  with `duplicate: true` and has no second effect.
+
+#### Two layers, two vocabularies
+
+An unconfigured host is described at two layers, and they use different words
+because they answer different questions. Both are named here so neither is
+read as the other:
+
+- **Function level.** `capabilities()` answers "can this host act", so at
+  function level an unconfigured host reports `{ "answer": "unsupported" }`.
+  The read methods answer a different question — "was this read available" — so
+  a state that cannot be served is `source: "unavailable"` with an empty list
+  rather than a trusted empty list: `listReceipts()` says so when the host is
+  unconfigured, and `listQuestions()` says so when there is no adapter to read.
+  `source: "available"` is the only value that vouches for the list beside it.
+- **HTTP level.** Neither function-level word is observable over HTTP for an
+  unconfigured host: every transport read and write is refused first with
+  `503` and `{"error":"Transport commands unavailable"}`. So an unconfigured
+  host reports `unsupported` at function level, while over HTTP the same state
+  is the 503 refusal — a client reads the status, not a body vocabulary.
+
+The two vocabularies were considered for unification and deliberately kept
+apart: `capabilities()` keeps `unsupported` because "this host cannot act" is a
+different statement from "this read was not available", and the HTTP layer keeps
+its 503 because an unconfigured host must not disclose a body. A client learns
+which layer it is asking by how it asks.
+
+The transport routes require authentication: a bearer token in `Authorization`,
+compared in constant time against `GHUB_DASHBOARD_TOKEN` (or a test-injected
+token). A missing or wrong token is `401`. When no token is configured the
+routes answer `503` and serve nothing. The loopback `Host`/`Origin` check is
+origin discipline, **not** authentication. An `Origin`, when present, must be
+loopback and exactly the request `Host` origin — scheme, host and port
+compared after normalisation — so a same-port origin on a different loopback
+host is still a different origin and is rejected. A same-origin browser `GET`
+omits `Origin`, and is served on its token.
 
 ## Dashboard service
 

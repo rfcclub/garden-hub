@@ -71,3 +71,74 @@ test('dashboard renders an honest answer disclosure', () => {
     assert.doesNotMatch(text, /answer.*unsupported/i);
   } finally { dom.window.close(); }
 });
+
+// --- two layers: function-level state vs HTTP-level refusal (issue #97) ------
+
+function socketGet(socketPath, path, headers = {}) {
+  return new Promise((resolve, reject) => {
+    const req = request({ socketPath, path, headers: { host: '127.0.0.1:7000', ...headers } }, (res) => {
+      let text = '';
+      res.setEncoding('utf8');
+      res.on('data', (chunk) => { text += chunk; });
+      res.on('end', () => resolve({ status: res.statusCode, body: text ? JSON.parse(text) : null }));
+    });
+    req.on('error', reject);
+    req.setTimeout(3000, () => req.destroy(new Error(`no response to GET ${path}`)));
+    req.end();
+  });
+}
+
+test('DISCLOSURE-97-1: an unconfigured host is refused over HTTP before any function-level vocabulary', async () => {
+  // Two layers ask two different questions. `capabilities()` answers "can this
+  // host act", so an unconfigured host reports `unsupported`; `listQuestions()`
+  // answers "was this read available", so it reports `source: "unavailable"`
+  // when there is no adapter to read. Neither vocabulary is observable over
+  // HTTP for an unconfigured host: the read is refused with 503 first.
+  const unconfigured = createTransportHost({ token: 'fixture-token', adapter, enabledCommands: ['session-answer'] });
+  assert.equal(unconfigured.configured, false);
+  assert.deepEqual(unconfigured.capabilities(), { answer: 'unsupported' });
+  assert.deepEqual(unconfigured.listReceipts(), { source: 'unavailable', receipts: [] });
+  assert.deepEqual(createTransportHost({}).listQuestions(), {
+    source: 'unavailable', questions: [], dropped: 0, incomplete_reasons: [],
+  });
+
+  const dir = mkdtempSync(join(tmpdir(), 'answer-layers-'));
+  const socketPath = join(dir, 's');
+  const server = createDashboardServer({ transportAdapter: adapter, transportCommands: ['session-answer'] });
+  try {
+    await new Promise((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(socketPath, resolve);
+    });
+    for (const path of ['/api/transport/capabilities', '/api/transport/questions', '/api/transport/commands']) {
+      const refusal = await socketGet(socketPath, path);
+      assert.equal(refusal.status, 503, `${path} must refuse an unconfigured host`);
+      assert.deepEqual(refusal.body, { error: 'Transport commands unavailable' });
+    }
+  } finally {
+    if (server.listening) await new Promise((resolve) => server.close(resolve));
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('DISCLOSURE-97-2: README names both layers and lists every transport route', () => {
+  const readme = readFileSync(new URL('../README.md', import.meta.url), 'utf8');
+  for (const route of [
+    'GET /api/transport/capabilities',
+    'GET /api/transport/questions',
+    'GET /api/transport/commands',
+    'GET /api/transport/commands/<id>',
+    'POST /api/transport/commands',
+  ]) {
+    assert.ok(readme.includes(route), `README must list ${route} with the transport routes`);
+  }
+  // The 503 refusal, not the capability vocabulary, is what an unconfigured
+  // host shows on the wire; both layers are named, and neither is described as
+  // the other.
+  assert.match(readme, /`503`[^\n]*\{"error":"Transport commands unavailable"\}/);
+  assert.match(readme, /function level/i);
+  assert.match(readme, /unconfigured host reports `\{ "answer": "unsupported" \}`/);
+  assert.match(readme, /source: "unavailable"/);
+  // The decision is stated, not implied: the capability keeps its own word.
+  assert.match(readme, /capabilities\(\)` keeps `unsupported`/);
+});

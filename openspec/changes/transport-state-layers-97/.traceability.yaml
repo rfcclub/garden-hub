@@ -1,0 +1,17 @@
+scenarios:
+  - scenario: function-level-vocabulary
+    test: tools/ghub-answer-disclosure.test.mjs
+    assertion: DISCLOSURE-97-1 an unconfigured host is refused over HTTP before any function-level vocabulary
+    status: passing
+  - scenario: http-level-refusal
+    test: tools/ghub-answer-disclosure.test.mjs
+    assertion: DISCLOSURE-97-1 an unconfigured host is refused over HTTP before any function-level vocabulary
+    status: passing
+  - scenario: routes-listed-with-the-other-routes
+    test: tools/ghub-answer-disclosure.test.mjs
+    assertion: DISCLOSURE-97-2 README names both layers and lists every transport route
+    status: passing
+  - scenario: the-two-vocabularies-are-named-as-a-decision
+    test: tools/ghub-answer-disclosure.test.mjs
+    assertion: DISCLOSURE-97-2 README names both layers and lists every transport route
+    status: passing

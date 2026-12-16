@@ -373,6 +373,12 @@ export function createTransportHost({
 
   return {
     configured,
+    // `capabilities()` answers "can this host act"; `listQuestions()` and
+    // `listReceipts()` answer "was this read available". An unconfigured host
+    // is therefore `unsupported` here and `source: 'unavailable'` there —
+    // different questions, deliberately different words. Neither is what an
+    // HTTP caller sees: the dashboard refuses an unconfigured host with 503
+    // before any of this runs (README, "Two layers, two vocabularies").
     capabilities: () => ({ answer: !configured || typeof adapter?.answerQuestion !== 'function'
       ? 'unsupported' : enabled.has('session-answer') ? 'available' : 'available-but-disabled' }),
     enabledCommands: [...enabled].sort(),
