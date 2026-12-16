@@ -601,3 +601,126 @@ test('SESSION-26: a composite source declares its sources through read()', async
   assert.ok(single.sessions[0].id.startsWith('event-log:'));
   assert.equal(single.complete, true);
 });
+
+// --- liveness and attention are two axes (#87) ----------------------------
+//
+// A session can be working *and* waiting on the owner at the same time: the
+// process keeps heartbeating while the thing it needs answered stays
+// unanswered. Slice 1 folded both into one `state`, so whichever record came
+// last won. These cases pin the split: `liveness` answers "is the process
+// working, and when was that last observed", `attention` answers "is the owner
+// being waited on, and since when", and `state` is derived from both so the
+// slice-1 client keeps working unmodified.
+
+test('SESSION-27: a heartbeat after a blocker does not overwrite the wait', async () => {
+  const { projectSessions } = await import('./ghub-sessions.mjs');
+  const page = projectSessions({
+    records: [
+      { instance_id: 's', type: 'BLOCKER_REPORTED', event_id: 'a', ts: iso(-9 * HOUR_MS) },
+      { instance_id: 's', type: 'HEARTBEAT', event_id: 'b', ts: iso(-1 * 60_000) },
+    ],
+    observedAt: iso(0), now: () => NOW,
+  });
+  assert.equal(page.sessions.length, 1);
+  const [session] = page.sessions;
+
+  assert.equal(session.state, 'waiting', 'the owner is still being waited on; a heartbeat is not an answer');
+  assert.equal(session.liveness.state, 'working', 'the process is working, and that is still true');
+  assert.equal(session.liveness.observed_at, iso(-1 * 60_000));
+  assert.equal(session.liveness.stale, false);
+  assert.equal(session.attention.open, true);
+  assert.equal(session.attention.kind, 'blocker');
+  assert.equal(session.attention.since, iso(-9 * HOUR_MS), 'since is when the wait started, never rewritten by later activity');
+  assert.equal(session.stale, false);
+  assert.equal(session.provenance.complete, true);
+});
+
+test('SESSION-28: an open wait does not expire with the staleness window', async () => {
+  const { projectSessions } = await import('./ghub-sessions.mjs');
+  // The issue measured 14 -> waiting, 16 -> unknown, 540 -> unknown at the
+  // default 900 s window. An open wait is not an expired fact: only the age of
+  // the observation belongs in `stale`.
+  for (const minutes of [14, 16, 540]) {
+    const page = projectSessions({
+      records: [{ instance_id: 's', type: 'BLOCKER_REPORTED', event_id: `e${minutes}`, ts: iso(-minutes * 60_000) }],
+      observedAt: iso(0), now: () => NOW,
+    });
+    const [session] = page.sessions;
+    assert.equal(session.state, 'waiting', `${minutes}m: an open wait is still open`);
+    assert.equal(session.attention.open, true, `${minutes}m: the attention item is open`);
+    assert.equal(session.attention.since, iso(-minutes * 60_000), `${minutes}m: the age of the wait is reported`);
+    assert.equal(session.liveness.state, 'unknown', `${minutes}m: no liveness record was ever reported`);
+  }
+
+  // A blocker inside the window is fully observed, and says so.
+  const fresh = projectSessions({
+    records: [{ instance_id: 's', type: 'BLOCKER_REPORTED', event_id: 'f', ts: iso(-14 * 60_000) }],
+    observedAt: iso(0), now: () => NOW,
+  }).sessions[0];
+  assert.equal(fresh.stale, false);
+  assert.equal(fresh.provenance.complete, true);
+
+  // Past the window the wait is unchanged; the doubt is about liveness only.
+  const old = projectSessions({
+    records: [{ instance_id: 's', type: 'BLOCKER_REPORTED', event_id: 'g', ts: iso(-540 * 60_000) }],
+    observedAt: iso(0), now: () => NOW,
+  }).sessions[0];
+  assert.equal(old.state, 'waiting');
+  assert.equal(old.stale, true, 'the observation is old, and the row says so without hiding the wait');
+});
+
+test('SESSION-29: an ended session closes its attention item', async () => {
+  const { projectSessions } = await import('./ghub-sessions.mjs');
+  const page = projectSessions({
+    records: [
+      { instance_id: 's', type: 'BLOCKER_REPORTED', event_id: 'a', ts: iso(-30 * 60_000) },
+      { instance_id: 's', type: 'SESSION_ENDED', event_id: 'b', ts: iso(-10 * 60_000) },
+    ],
+    observedAt: iso(0), now: () => NOW,
+  });
+  const [session] = page.sessions;
+  assert.equal(session.state, 'done', 'a session that ended is not still waiting');
+  assert.equal(session.attention.open, false);
+  assert.equal(session.attention.since, null);
+
+  // A fresh blocker in the same session opens a new wait.
+  const again = projectSessions({
+    records: [
+      { instance_id: 's', type: 'SESSION_ENDED', event_id: 'a', ts: iso(-30 * 60_000) },
+      { instance_id: 's', type: 'BLOCKER_REPORTED', event_id: 'b', ts: iso(-5 * 60_000) },
+    ],
+    observedAt: iso(0), now: () => NOW,
+  }).sessions[0];
+  assert.equal(again.state, 'waiting');
+  assert.equal(again.attention.since, iso(-5 * 60_000));
+});
+
+test('SESSION-30: every row carries both axes, and a quiet row carries neither', async () => {
+  const { projectSessions } = await import('./ghub-sessions.mjs');
+  const page = projectSessions({
+    records: [
+      { instance_id: 'busy', type: 'HEARTBEAT', event_id: 'a', ts: iso(-2 * 60_000) },
+      { instance_id: 'parked', type: 'BLOCKER_REPORTED', event_id: 'b', ts: iso(-9 * HOUR_MS) },
+      { instance_id: 'quiet', type: 'HANDOFF_WRITTEN', event_id: 'c', ts: iso(-2 * 60_000) },
+    ],
+    observedAt: iso(0), now: () => NOW,
+  });
+  const byLiveness = Object.fromEntries(page.sessions.map((session) => [session.liveness.state, session]));
+
+  assert.deepEqual(Object.keys(byLiveness).sort(), ['unknown', 'working']);
+  for (const session of page.sessions) {
+    assert.equal(typeof session.liveness, 'object');
+    assert.equal(typeof session.attention, 'object');
+    assert.equal(typeof session.attention.open, 'boolean');
+    // The slice-1 fields are still there, with the derived state the client reads.
+    assert.ok(['working', 'waiting', 'done', 'stopped', 'unknown'].includes(session.state));
+    assert.equal(typeof session.stale, 'boolean');
+    assert.equal(typeof session.provenance.complete, 'boolean');
+  }
+  // A neutral-only record reports neither axis.
+  const quiet = page.sessions.find((session) => session.liveness.state === 'unknown' && !session.attention.open);
+  assert.ok(quiet, 'a session with only a neutral record has no liveness and no attention');
+  assert.equal(quiet.attention.open, false);
+  assert.equal(quiet.attention.since, null);
+  assert.equal(quiet.state, 'unknown');
+});
