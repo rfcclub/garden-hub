@@ -199,6 +199,21 @@ export function createTransportHost({
     };
   }
 
+  // Commands run concurrently, so the idempotency check cannot be a plain
+  // check-then-act split across the command's await. Two things make the
+  // ledger safe: `inflight` collapses concurrent retries of one command id
+  // onto a single effect, and `withStateLock` serialises each
+  // read-modify-write of the receipt file so two distinct commands cannot
+  // overwrite each other's receipt.
+  const inflight = new Map();
+  let stateQueue = Promise.resolve();
+
+  function withStateLock(fn) {
+    const run = stateQueue.then(fn);
+    stateQueue = run.then(() => undefined, () => undefined);
+    return run;
+  }
+
   // Cancel notifications have no wire response, so a cancel receipt cannot
   // assert cancellation at send time. While a turn is in flight it records
   // `requested: true, pending: true, cancelled: false`, and resolves once the
@@ -206,6 +221,7 @@ export function createTransportHost({
   const pendingCancels = new Map();
   const settledCancels = new Map();
   const hostTurnsInFlight = new Map();
+  const adapterActiveSessions = new Set();
   let hostTotalTurns = 0;
 
   function sessionKeyFor(params) {
@@ -225,8 +241,16 @@ export function createTransportHost({
       return adapter.isTurnInFlight(sessionKey)
         || (sessionKey === null && hostTotalTurns > 0);
     }
-    if (sessionKey !== null) return (hostTurnsInFlight.get(sessionKey) ?? 0) > 0;
-    if (hostTotalTurns > 0) return true;
+    if (sessionKey !== null) {
+      if ((hostTurnsInFlight.get(sessionKey) ?? 0) > 0) return true;
+      if (adapterActiveSessions.has(sessionKey)) return true;
+      if (hostTotalTurns === 0 && adapterActiveSessions.size === 0) {
+        const status = adapter?.diagnostics?.()?.status;
+        return status === 'working' || status === 'waiting';
+      }
+      return false;
+    }
+    if (hostTotalTurns > 0 || adapterActiveSessions.size > 0) return true;
     const status = adapter?.diagnostics?.()?.status;
     return status === 'working' || status === 'waiting';
   }
@@ -236,7 +260,7 @@ export function createTransportHost({
     const matched = [];
     for (const [id, entry] of pendingCancels) {
       const matches = wildcard
-        || entry.sessionId === null
+        || (entry.sessionId === null && sessionId === null)
         || (sessionId !== null && entry.sessionId === sessionId);
       if (!matches) continue;
       matched.push(id);
@@ -248,10 +272,11 @@ export function createTransportHost({
       settledCancels.set(id, nextOutcome);
     }
     if (!configured) return;
-    try {
+    withStateLock(() => {
       const state = loadState();
       const writtenIds = [];
       for (const id of matched) {
+        if (!settledCancels.has(id)) continue;
         const existing = state.receipts[id];
         if (!existing || existing.type !== 'session-cancel') continue;
         state.receipts[id] = { ...existing, outcome: { ...nextOutcome } };
@@ -261,29 +286,43 @@ export function createTransportHost({
         saveState(state);
         for (const id of writtenIds) settledCancels.delete(id);
       }
-    } catch {
+    }).catch(() => {
       // Keep the resolved outcome in settledCancels if disk state is temporarily unavailable.
-    }
+    });
   }
 
   if (adapter) {
     adapter.onEvent((event) => {
       if (!event || typeof event !== 'object') return;
+      const eventSessionId = typeof event.session_id === 'string' && event.session_id.trim() !== ''
+        ? event.session_id.trim()
+        : null;
       if (event.type === 'session/prompt-complete') {
+        if (eventSessionId !== null) adapterActiveSessions.delete(eventSessionId);
         resolveCancels({
-          sessionId: typeof event.session_id === 'string' ? event.session_id : null,
+          sessionId: eventSessionId,
           cancelled: event.status === 'stopped',
         });
       } else if (event.type === 'session/prompt-failed') {
+        if (eventSessionId !== null) adapterActiveSessions.delete(eventSessionId);
         resolveCancels({
-          sessionId: typeof event.session_id === 'string' ? event.session_id : null,
+          sessionId: eventSessionId,
           cancelled: false,
         });
+      } else if (eventSessionId !== null) {
+        if (event.status === 'working' || event.status === 'waiting') {
+          adapterActiveSessions.add(eventSessionId);
+        } else if (event.status === 'done' || event.status === 'stopped' || event.status === 'failed') {
+          adapterActiveSessions.delete(eventSessionId);
+        }
       }
     });
     adapter.onStatus((nextStatus) => {
       if (nextStatus === 'failed' || nextStatus === 'stopped') {
+        adapterActiveSessions.clear();
         resolveCancels({ cancelled: false, wildcard: true });
+      } else if (nextStatus === 'ready') {
+        adapterActiveSessions.clear();
       }
     });
   }
@@ -310,20 +349,35 @@ export function createTransportHost({
         hostTotalTurns = Math.max(0, hostTotalTurns - 1);
         if (turnKey !== null) {
           const depth = hostTurnsInFlight.get(turnKey) ?? 0;
-          if (depth <= 1) hostTurnsInFlight.delete(turnKey);
-          else hostTurnsInFlight.set(turnKey, depth - 1);
+          if (depth <= 1) {
+            hostTurnsInFlight.delete(turnKey);
+            if (typeof adapter.isTurnInFlight !== 'function') {
+              adapterActiveSessions.delete(turnKey);
+            }
+          } else {
+            hostTurnsInFlight.set(turnKey, depth - 1);
+          }
         }
       }
     }
     if (type === 'session-cancel') {
       const targetSession = sessionKeyFor(params);
       const active = isTurnActive(targetSession);
-      adapter.send('session/cancel', params);
       if (!active) {
+        await adapter.send('session/cancel', params);
         return { requested: true, pending: false, cancelled: false };
       }
       const initial = { requested: true, pending: true, cancelled: false };
       pendingCancels.set(commandId, { commandId, sessionId: targetSession, outcome: initial });
+      try {
+        await adapter.send('session/cancel', params);
+      } catch (error) {
+        pendingCancels.delete(commandId);
+        settledCancels.delete(commandId);
+        throw error;
+      }
+      const settled = settledCancels.get(commandId);
+      if (settled) return { ...settled };
       return initial;
     }
     if (type === 'session-answer') {
@@ -341,21 +395,6 @@ export function createTransportHost({
       }
     }
     fail(400, 'Invalid command type');
-  }
-
-  // Commands run concurrently, so the idempotency check cannot be a plain
-  // check-then-act split across the command's await. Two things make the
-  // ledger safe: `inflight` collapses concurrent retries of one command id
-  // onto a single effect, and `withStateLock` serialises each
-  // read-modify-write of the receipt file so two distinct commands cannot
-  // overwrite each other's receipt.
-  const inflight = new Map();
-  let stateQueue = Promise.resolve();
-
-  function withStateLock(fn) {
-    const run = stateQueue.then(fn);
-    stateQueue = run.then(() => undefined, () => undefined);
-    return run;
   }
 
   /**
@@ -411,15 +450,15 @@ export function createTransportHost({
         const already = state.receipts[id];
         if (already) {
           if (already.type !== commandType) fail(409, 'Command id already used for a different type');
-          return { ...already, duplicate: true };
+          return { ...applySettledCancel(already), duplicate: true };
         }
         const resolved = settledCancels.get(id);
         if (resolved) {
-          settledCancels.delete(id);
           receipt.outcome = { ...resolved };
         }
         state.receipts[id] = { ...receipt };
         saveState(state);
+        if (resolved) settledCancels.delete(id);
         return receipt;
       });
     })();
