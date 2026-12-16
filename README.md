@@ -62,6 +62,7 @@ Optional: `GHUB_MCP_GITHUB_APP_INSTALLATION_ID` skips the per-repository install
 
 ```sh
 GHUB_DASHBOARD_CONFIG=/absolute/path/to/dashboard.json \
+GHUB_DASHBOARD_TOKEN=/absolute/path/to/access-token \
 GHUB_WORK_DB=/absolute/path/to/works.db \
 node tools/ghub-dashboard.mjs
 ```
@@ -559,9 +560,10 @@ tools/service/ghub-service.sh print       # show the plist; changes nothing
 (mode 644) and bootstraps it, refusing to replace a plist that differs from the
 rendered one unless `--force` is given. The agent runs this checkout's
 `tools/ghub-dashboard.mjs` with the absolute node and repository paths resolved
-at install time, sets `GHUB_EVENTS_DIR` to this checkout's `events/` directory,
-leaves `GHUB_WORK_DB` unset (so `/api/works` reports `source: "unavailable"`
-unless the database is configured elsewhere), listens only on `127.0.0.1` at
+at install time, sets `GHUB_EVENTS_DIR` to this checkout's `events/` directory, accepts
+`GHUB_WORK_DB` and `GHUB_DASHBOARD_TOKEN` from the operator's environment when
+they are set, and leaves them unset otherwise; without `GHUB_WORK_DB`,
+`/api/works` reports `source: "unavailable"`. It listens only on `127.0.0.1` at
 `GHUB_DASHBOARD_PORT` (default `47820`) and logs to
 `~/Library/Logs/anima/garden-hub-dashboard.log`. It holds no secret. A missing
 node or repository path is an error; nothing is guessed.
