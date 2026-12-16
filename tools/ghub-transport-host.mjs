@@ -373,8 +373,16 @@ export function createTransportHost({
 
   return {
     configured,
-    capabilities: () => ({ answer: !configured || typeof adapter?.answerQuestion !== 'function'
-      ? 'unsupported' : enabled.has('session-answer') ? 'available' : 'available-but-disabled' }),
+    capabilities: () => ({
+      answer: !configured || typeof adapter?.answerQuestion !== 'function'
+        ? 'unsupported' : enabled.has('session-answer') ? 'available' : 'available-but-disabled',
+      // Receiving permission requests is a separate fact from answering them:
+      // the adapter must declare that its transport carries agent-initiated
+      // requests. An adapter can be answer-capable without that declaration.
+      permissionRequests: !configured
+        || adapter?.capabilities?.methods?.['session-request-permission'] !== true
+        ? 'unsupported' : 'available',
+    }),
     enabledCommands: [...enabled].sort(),
     execute,
     getReceipt,

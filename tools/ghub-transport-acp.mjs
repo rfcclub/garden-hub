@@ -44,14 +44,17 @@ const ACP_CAPABILITIES = {
     // The hub may ask for a session to be cancelled mid-turn.
     'session-cancel': true,
   },
-  methods: {
-    initialize: true,
-    'session-new': true,
-    'session-prompt': true,
-    'session-cancel': true,
-    'session-update': true,
-    'session-request-permission': true,
-  },
+};
+
+// The base methods every ACP transport supports. Permission requests are
+// added only when the peer can carry agent-initiated requests; a peer that
+// lacks `onRequest` is still valid for prompt/update/cancel traffic.
+const ACP_METHODS = {
+  initialize: true,
+  'session-new': true,
+  'session-prompt': true,
+  'session-cancel': true,
+  'session-update': true,
 };
 
 // Permission requests are the harness's own questions, not session updates.
@@ -119,6 +122,10 @@ export function createAcpAdapter({ peer, now = () => new Date() } = {}) {
     || (peer.onClose !== undefined && typeof peer.onClose !== 'function')) {
     throw new TransportError('invalid-adapter', 'ACP adapter needs a peer with request, notify, onMessage and close');
   }
+
+  const methods = { ...ACP_METHODS };
+  if (typeof peer.onRequest === 'function') methods['session-request-permission'] = true;
+  const capabilities = { options: { ...ACP_CAPABILITIES.options }, methods };
 
   const eventHandlers = new Set();
   const statusHandlers = new Set();
@@ -361,7 +368,7 @@ export function createAcpAdapter({ peer, now = () => new Date() } = {}) {
   if (typeof peer.onClose === 'function') peer.onClose(onPeerClosed);
 
   return {
-    capabilities: ACP_CAPABILITIES,
+    capabilities,
 
     async start(options = {}) {
       if (started) throw new TransportError('invalid-state', 'ACP adapter is already started');
@@ -536,7 +543,7 @@ export function createAcpAdapter({ peer, now = () => new Date() } = {}) {
         eventsSeen,
         lastEventAt,
         pendingQuestions: questions.size,
-        capabilities: ACP_CAPABILITIES,
+        capabilities,
       };
     },
   };

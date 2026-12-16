@@ -441,8 +441,11 @@ capability is not reported by the dashboard. The authenticated
 `GET /api/transport/capabilities` reports `answer` as `unsupported` without a
 configured host or an adapter with `answerQuestion`, `available-but-disabled`
 when that method exists but `session-answer` is disabled, and `available` when
-the command is enabled. The transport read requires the bearer token and an
-exact origin when one is supplied; an unconfigured host returns 503.
+the command is enabled. It also reports `permissionRequests` as `available`
+only when the adapter declares the `session-request-permission` transport
+method; otherwise that fact is `unsupported`. The transport read requires the
+bearer token and an exact origin when one is supplied; an unconfigured host
+returns 503.
 
 The route requires authentication: a bearer token in `Authorization`, compared in
 constant time against `GHUB_DASHBOARD_TOKEN` (or a test-injected token). A
