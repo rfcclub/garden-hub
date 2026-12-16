@@ -9,7 +9,7 @@
 // refused, and a replayed command id has no second effect.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync } from 'node:fs';
+import { chmodSync, mkdtempSync } from 'node:fs';
 import { request } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -767,4 +767,96 @@ test('TRANSPORT-25: a rejected prompt or ordered adapter stop resolves pending c
   assert.deepEqual(host.getReceipt('c-stop').outcome, { requested: true, pending: false, cancelled: false });
   hangingPrompt.resolve({ stopReason: 'end_turn' });
   await hangingRun;
+});
+
+test('TRANSPORT-26: concurrent prompt failure in another session or un-sessioned event does not resolve a session-scoped cancel', async () => {
+  const promptA = deferred();
+  const promptB = deferred();
+  const promptNoSession = deferred();
+  const base = createReplayPeer({
+    responses: {
+      initialize: { protocolVersion: 1, agentCapabilities: {} },
+      'session/new': (params) => ({ sessionId: params.sessionId }),
+      'session/prompt': (params) => {
+        if (params.sessionId === 'sess-a') return promptA.promise;
+        if (params.sessionId === 'sess-b') return promptB.promise;
+        return promptNoSession.promise;
+      },
+    },
+  });
+  const adapter = await startedAdapter(base);
+  await adapter.request('session/new', { sessionId: 'sess-a' });
+  await adapter.request('session/new', { sessionId: 'sess-b' });
+  const host = createTransportHost({
+    stateRoot: tmpdirFor('state'),
+    token: TOKEN,
+    enabledCommands: ['session-cancel', 'session-prompt'],
+    adapter,
+    now: () => NOW,
+  });
+
+  const runA = adapter.request('session/prompt', { sessionId: 'sess-a' });
+  const runB = adapter.request('session/prompt', { sessionId: 'sess-b' });
+  await host.execute({
+    headers: authorizedHeaders(), host: HOST, commandId: 'c-sess-a', type: 'session-cancel',
+    params: { sessionId: 'sess-a' },
+  });
+
+  // Failing session B must not resolve session A's pending cancel.
+  promptB.reject(new TransportError('harness-error', 'sess-b failed'));
+  await assert.rejects(() => runB, /sess-b failed/);
+  assert.deepEqual(host.getReceipt('c-sess-a').outcome, { requested: true, pending: true, cancelled: false });
+
+  // An ambiguous prompt (omitting sessionId with 2 sessions open) emits no
+  // session_id and must not act as a wildcard against session A's cancel.
+  const runNoSession = adapter.request('session/prompt', {});
+  promptNoSession.resolve({ stopReason: 'end_turn' });
+  await runNoSession;
+  assert.deepEqual(host.getReceipt('c-sess-a').outcome, { requested: true, pending: true, cancelled: false });
+
+  // Settling session A itself resolves c-sess-a.
+  promptA.resolve({ stopReason: 'cancelled' });
+  await runA;
+  assert.deepEqual(host.getReceipt('c-sess-a').outcome, { requested: true, pending: false, cancelled: true });
+  await adapter.stop();
+});
+
+test('TRANSPORT-27: settled cancel outcome is retained in memory if saving the receipt file fails', async () => {
+  const prompt = deferred();
+  const base = replayPeer();
+  const peer = {
+    ...base,
+    request(method, params) {
+      if (method === 'session/prompt') return prompt.promise;
+      return base.request(method, params);
+    },
+  };
+  const stateRoot = tmpdirFor('state');
+  const adapter = await startedAdapter(peer);
+  await adapter.request('session/new', {});
+  const host = createTransportHost({
+    stateRoot,
+    token: TOKEN,
+    enabledCommands: ['session-cancel', 'session-prompt'],
+    adapter,
+    now: () => NOW,
+  });
+
+  const promptRun = adapter.request('session/prompt', { sessionId: 'sess-1' });
+  await host.execute({
+    headers: authorizedHeaders(), host: HOST, commandId: 'c-disk-err', type: 'session-cancel',
+    params: { sessionId: 'sess-1' },
+  });
+
+  // Make the state directory read-only so saveState throws during resolution.
+  chmodSync(stateRoot, 0o500);
+  try {
+    prompt.resolve({ stopReason: 'cancelled' });
+    await promptRun;
+    assert.deepEqual(host.getReceipt('c-disk-err').outcome, { requested: true, pending: false, cancelled: true });
+    assert.deepEqual(host.listReceipts().receipts[0].outcome, { requested: true, pending: false, cancelled: true });
+  } finally {
+    chmodSync(stateRoot, 0o700);
+    await adapter.stop();
+  }
 });

@@ -237,8 +237,7 @@ export function createTransportHost({
     for (const [id, entry] of pendingCancels) {
       const matches = wildcard
         || entry.sessionId === null
-        || sessionId === null
-        || entry.sessionId === sessionId;
+        || (sessionId !== null && entry.sessionId === sessionId);
       if (!matches) continue;
       matched.push(id);
     }
@@ -251,15 +250,17 @@ export function createTransportHost({
     if (!configured) return;
     try {
       const state = loadState();
-      let changed = false;
+      const writtenIds = [];
       for (const id of matched) {
         const existing = state.receipts[id];
         if (!existing || existing.type !== 'session-cancel') continue;
         state.receipts[id] = { ...existing, outcome: { ...nextOutcome } };
-        settledCancels.delete(id);
-        changed = true;
+        writtenIds.push(id);
       }
-      if (changed) saveState(state);
+      if (writtenIds.length > 0) {
+        saveState(state);
+        for (const id of writtenIds) settledCancels.delete(id);
+      }
     } catch {
       // Keep the resolved outcome in settledCancels if disk state is temporarily unavailable.
     }
@@ -386,7 +387,7 @@ export function createTransportHost({
       const existing = await withStateLock(() => loadState().receipts[id] ?? null);
       if (existing) {
         if (existing.type !== commandType) fail(409, 'Command id already used for a different type');
-        return { ...existing, duplicate: true };
+        return { ...applySettledCancel(existing), duplicate: true };
       }
 
       if (!params || typeof params !== 'object' || Array.isArray(params)) {
@@ -429,16 +430,23 @@ export function createTransportHost({
     return task;
   }
 
+  function applySettledCancel(receipt) {
+    if (!receipt || receipt.type !== 'session-cancel') return receipt;
+    const settled = settledCancels.get(receipt.command_id);
+    return settled ? { ...receipt, outcome: { ...settled } } : receipt;
+  }
+
   function getReceipt(commandId) {
     if (!configured) fail(503, 'Transport commands unavailable');
     const id = assertCommandId(commandId);
     const receipt = loadState().receipts[id];
-    return receipt ?? null;
+    return receipt ? applySettledCancel(receipt) : null;
   }
 
   function listReceipts() {
     if (!configured) return { source: 'unavailable', receipts: [] };
     const receipts = Object.values(loadState().receipts)
+      .map(applySettledCancel)
       .sort((a, b) => String(a.recorded_at).localeCompare(String(b.recorded_at)));
     return { source: 'available', receipts };
   }
