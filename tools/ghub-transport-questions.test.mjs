@@ -15,8 +15,13 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { TransportError } from './ghub-transport.mjs';
-import { createAcpAdapter, createReplayPeer } from './ghub-transport-acp.mjs';
-import { TransportHostError, createTransportHost } from './ghub-transport-host.mjs';
+import {
+  MAX_PENDING_QUESTIONS, MAX_QUESTION_OPTION_NAME, MAX_QUESTION_OPTIONS,
+  createAcpAdapter, createReplayPeer,
+} from './ghub-transport-acp.mjs';
+import {
+  MAX_QUESTION_RESPONSE_BYTES, TransportHostError, createTransportHost,
+} from './ghub-transport-host.mjs';
 import { createDashboardServer } from './ghub-dashboard.mjs';
 
 const TOKEN = 'fixture-transport-token';
@@ -269,6 +274,8 @@ test('PERMISSION-4: an enabled session-answer command answers once and replays t
   assert.deepEqual(host.listQuestions(), {
     source: 'available',
     questions: [questionProjection(question.id)],
+    dropped: 0,
+    incomplete_reasons: [],
   });
 
   const first = await host.execute({
@@ -292,7 +299,9 @@ test('PERMISSION-4: an enabled session-answer command answers once and replays t
   assert.equal(replay.duplicate, true);
   assert.equal(replay.id, first.id);
   assert.deepEqual(replay.outcome, first.outcome);
-  assert.deepEqual(host.listQuestions(), { source: 'available', questions: [] });
+  assert.deepEqual(host.listQuestions(), {
+    source: 'available', questions: [], dropped: 0, incomplete_reasons: [],
+  });
   assert.equal(host.listReceipts().receipts.length, 1);
 });
 
@@ -394,13 +403,17 @@ test('PERMISSION-6: the question route is authenticated and the answer command i
       headers: { authorization: `Bearer ${TOKEN}` },
     });
     assert.equal(missingOrigin.status, 200);
-    assert.deepEqual(missingOrigin.body, { source: 'available', questions: [questionProjection(question.id)] });
+    assert.deepEqual(missingOrigin.body, {
+      source: 'available', questions: [questionProjection(question.id)], dropped: 0, incomplete_reasons: [],
+    });
 
     const listed = await http(running.socketPath, '/api/transport/questions', {
       headers: { authorization: `Bearer ${TOKEN}`, origin: ORIGIN },
     });
     assert.equal(listed.status, 200);
-    assert.deepEqual(listed.body, { source: 'available', questions: [questionProjection(question.id)] });
+    assert.deepEqual(listed.body, {
+      source: 'available', questions: [questionProjection(question.id)], dropped: 0, incomplete_reasons: [],
+    });
     // Only allowlisted question fields cross; no tool title or content.
     const wire = JSON.stringify(listed.body);
     assert.ok(!wire.includes('secret command text'));
@@ -422,7 +435,9 @@ test('PERMISSION-6: the question route is authenticated and the answer command i
     const empty = await http(running.socketPath, '/api/transport/questions', {
       headers: { authorization: `Bearer ${TOKEN}`, origin: ORIGIN },
     });
-    assert.deepEqual(empty.body, { source: 'available', questions: [] });
+    assert.deepEqual(empty.body, {
+      source: 'available', questions: [], dropped: 0, incomplete_reasons: [],
+    });
 
     // The question path is read-only: it has no POST route.
     const write = await http(running.socketPath, '/api/transport/questions', {
@@ -450,7 +465,9 @@ test('PERMISSION-7: without an adapter the read surface reports unavailable, not
       headers: { authorization: `Bearer ${TOKEN}`, origin: ORIGIN },
     });
     assert.equal(response.status, 200);
-    assert.deepEqual(response.body, { source: 'unavailable', questions: [] });
+    assert.deepEqual(response.body, {
+      source: 'unavailable', questions: [], dropped: 0, incomplete_reasons: [],
+    });
   } finally {
     await running.close();
   }
@@ -699,4 +716,133 @@ test('PERMISSION-20: a restarted adapter treats the next drop as a drop, not as 
     () => adapter.answerQuestion(question.id, 'allow-once'),
     (error) => error instanceof TransportError && error.code === 'unknown-question',
   );
+});
+
+
+// --- bounds on the pending store and the read projection (issue #82) ---------
+//
+// Neither the store nor the read route had a bound: an agent asking more
+// questions than the owner could answer accumulated them, and one question
+// carrying many options amplified into a multi-megabyte response. These pin a
+// bound at both ends, and pin that a projection which cannot return everything
+// says what it withheld instead of growing silently — the discipline #72
+// established for the event log.
+
+function manyOptions(count) {
+  return Array.from({ length: count }, (_, index) => ({
+    optionId: `opt-${index}`,
+    name: `Option ${index} `.padEnd(MAX_QUESTION_OPTION_NAME, 'x'),
+    kind: 'allow_once',
+  }));
+}
+
+test('PERMISSION-8: the pending store is bounded and refuses instead of accumulating', async () => {
+  const peer = replayPeer();
+  const adapter = await startedAdapter(peer);
+
+  // The inbound handler registers a question synchronously, so the store's
+  // length after an attempt says which of the two things happened.
+  let held = 0;
+  let refused = null;
+  for (let i = 0; i < 200 && refused === null; i += 1) {
+    const attempt = askPermission(peer);
+    attempt.catch(() => {});
+    const now = adapter.pendingQuestions().length;
+    if (now === held + 1) held = now;
+    else if (now === held) refused = attempt;
+    else assert.fail(`the store changed by more than one: ${held} -> ${now}`);
+  }
+
+  assert.ok(held > 0, 'the store accepts questions until it is full');
+  assert.ok(held <= MAX_PENDING_QUESTIONS, `the store must hold at most ${MAX_PENDING_QUESTIONS}, held ${held}`);
+  assert.ok(refused !== null, 'the store must refuse once full rather than accumulate');
+  await assert.rejects(
+    () => refused,
+    (error) => error instanceof TransportError && error.code === 'too-many-questions',
+  );
+  assert.equal(adapter.pendingQuestions().length, held, 'a refused question is not queued');
+  await adapter.stop();
+});
+
+test('PERMISSION-9: one question cannot carry an unbounded number of options', async () => {
+  const peer = replayPeer();
+  const adapter = await startedAdapter(peer);
+
+  const attempt = askPermission(peer, { ...PERMISSION_PARAMS, options: manyOptions(MAX_QUESTION_OPTIONS + 1) });
+  attempt.catch(() => {});
+  assert.deepEqual(adapter.pendingQuestions(), [], 'an over-wide question is refused before it is queued');
+  await assert.rejects(
+    () => attempt,
+    (error) => error instanceof TransportError && error.code === 'invalid-request',
+  );
+
+  // A question within the bound is accepted and keeps every option it offered.
+  const accepted = askPermission(peer, { ...PERMISSION_PARAMS, options: manyOptions(MAX_QUESTION_OPTIONS) });
+  const [question] = adapter.pendingQuestions();
+  assert.equal(question.options.length, MAX_QUESTION_OPTIONS);
+  adapter.answerQuestion(question.id, 'opt-0');
+  await accepted;
+  await adapter.stop();
+});
+
+test('PERMISSION-10: the read projection is bounded and reports what it withheld', async () => {
+  const peer = replayPeer();
+  const adapter = await startedAdapter(peer);
+
+  // Fill the store with questions wide enough that a whole projection cannot
+  // fit the response bound.
+  const asked = [];
+  while (adapter.pendingQuestions().length < MAX_PENDING_QUESTIONS) {
+    const attempt = askPermission(peer, { ...PERMISSION_PARAMS, options: manyOptions(MAX_QUESTION_OPTIONS) });
+    attempt.catch(() => {});
+    asked.push(attempt);
+    if (adapter.pendingQuestions().length !== asked.length) break;
+  }
+  assert.ok(adapter.pendingQuestions().length >= 2, 'enough pending questions to exceed the bound');
+
+  const host = createTransportHost({
+    stateRoot: tmpdirFor('state'),
+    token: TOKEN,
+    enabledCommands: ['session-answer'],
+    adapter,
+    now: () => NOW,
+  });
+
+  const page = host.listQuestions();
+  assert.equal(page.source, 'available');
+  assert.ok(page.questions.length > 0, 'a bounded page still returns questions');
+  assert.ok(
+    Buffer.byteLength(JSON.stringify(page.questions)) <= MAX_QUESTION_RESPONSE_BYTES,
+    `the page must fit its budget, got ${Buffer.byteLength(JSON.stringify(page.questions))} bytes`,
+  );
+  assert.equal(
+    page.questions.length + page.dropped,
+    adapter.pendingQuestions().length,
+    'every pending question is either returned or counted as dropped',
+  );
+  assert.ok(page.dropped > 0, 'the questions that do not fit are counted, not hidden');
+  assert.deepEqual(page.incomplete_reasons, ['response-byte-limit']);
+  await adapter.stop();
+});
+
+test('PERMISSION-11: a projection that fits reports nothing dropped', async () => {
+  const peer = replayPeer();
+  const adapter = await startedAdapter(peer);
+  const response = askPermission(peer);
+
+  const host = createTransportHost({
+    stateRoot: tmpdirFor('state'),
+    token: TOKEN,
+    enabledCommands: ['session-answer'],
+    adapter,
+    now: () => NOW,
+  });
+  const page = host.listQuestions();
+  assert.equal(page.dropped, 0);
+  assert.deepEqual(page.incomplete_reasons, []);
+  assert.equal(page.questions.length, 1);
+
+  adapter.answerQuestion(page.questions[0].id, 'allow-once');
+  await response;
+  await adapter.stop();
 });

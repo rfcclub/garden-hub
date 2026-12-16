@@ -28,6 +28,13 @@ const LOOPBACK_ORIGIN = /^http:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::[0-9]{1
 const COMMAND_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const RECEIPT_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 
+// The question read is bounded in bytes, not in count: how many questions fit
+// depends on how wide each one is, and the operator's reader is the thing that
+// must not be handed a body larger than it can hold. A projection that cannot
+// return everything says so, the same way a page over the event log does.
+export const MAX_QUESTION_RESPONSE_BYTES = 65536;
+const QUESTION_RESPONSE_DROP_REASON = 'response-byte-limit';
+
 // Command types the host knows about. Each starts disabled; enabling one is
 // an operator decision recorded in configuration, never a request default.
 export const COMMAND_TYPES = ['session-prompt', 'session-cancel', 'session-answer'];
@@ -317,11 +324,11 @@ export function createTransportHost({
   // Pending questions are transient adapter state, not receipt state. The
   // read surface is explicitly unavailable when no adapter is configured; an
   // empty list from a live adapter means the adapter knows of no question.
-  function listQuestions() {
+  function listQuestions({ maxBytes = MAX_QUESTION_RESPONSE_BYTES } = {}) {
     if (!adapter || typeof adapter.pendingQuestions !== 'function') {
-      return { source: 'unavailable', questions: [] };
+      return { source: 'unavailable', questions: [], dropped: 0, incomplete_reasons: [] };
     }
-    const questions = adapter.pendingQuestions().map((question) => {
+    const pending = adapter.pendingQuestions().map((question) => {
       const projected = {
         id: question.id,
         kind: 'permission',
@@ -336,7 +343,26 @@ export function createTransportHost({
       if (typeof question.toolCallId === 'string') projected.tool_call_id = question.toolCallId;
       return projected;
     });
-    return { source: 'available', questions };
+    // Fill the page until the next question would exceed the budget. A single
+    // question wider than the whole budget is still returned on its own: a page
+    // that returns nothing is useless, and one bounded question is the caller's
+    // smallest meaningful unit. Every question not returned is counted, so a
+    // page never presents a partial list as a complete one.
+    const questions = [];
+    let used = 0;
+    for (const projected of pending) {
+      const bytes = Buffer.byteLength(JSON.stringify(projected)) + (questions.length > 0 ? 1 : 0);
+      if (questions.length > 0 && used + bytes > maxBytes) break;
+      questions.push(projected);
+      used += bytes;
+    }
+    const dropped = pending.length - questions.length;
+    return {
+      source: 'available',
+      questions,
+      dropped,
+      incomplete_reasons: dropped > 0 ? [QUESTION_RESPONSE_DROP_REASON] : [],
+    };
   }
 
   return {
