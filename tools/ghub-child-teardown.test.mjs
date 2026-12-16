@@ -152,3 +152,42 @@ test('TEARDOWN-4: a non-detached child is signalled by pid, not by group', async
     cleanup(proc, dir);
   }
 });
+
+test('TEARDOWN-5: a group that ignores SIGTERM is escalated to SIGKILL, not reported as gone', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'ghub-teardown-'));
+  // Both the parent and its grandchild hold SIGTERM off, so the graceful path
+  // cannot empty the group: only an escalation ends it. With a waiter whose
+  // success and failure are swapped, the grace wait returns immediately, the
+  // SIGKILL branch never runs, and the teardown reports 'term' while the group
+  // is still alive — which is the bug this test exists to catch.
+  const script = `
+    const { spawn } = require('node:child_process');
+    process.on('SIGTERM', () => {});
+    const writer = spawn(process.execPath, ['-e', 'process.on("SIGTERM", () => {}); setInterval(() => {}, 1000);'], { stdio: 'ignore' });
+    process.stdout.write('grandchild=' + writer.pid + '\\n');
+    setInterval(() => {}, 1000);
+  `;
+  const proc = spawn(process.execPath, ['-e', script], { stdio: ['ignore', 'pipe', 'ignore'], detached: true });
+  const grandchildPid = await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('stub child never reported its grandchild')), 10_000);
+    proc.stdout.setEncoding('utf8');
+    proc.stdout.on('data', (chunk) => {
+      const match = /grandchild=(\d+)/.exec(chunk);
+      if (match) {
+        clearTimeout(timer);
+        resolve(Number(match[1]));
+      }
+    });
+  });
+  try {
+    const result = await teardownChildTree({ proc, dir, graceMs: 400 });
+
+    assert.equal(result.signalled, 'kill', 'a group that outlives the grace period must be escalated');
+    assert.equal(alive(proc.pid, true), false, 'the process group survived teardown');
+    assert.equal(alive(grandchildPid), false, 'the grandchild survived teardown');
+    assert.equal(result.removed, true);
+    assert.equal(existsSync(dir), false);
+  } finally {
+    cleanup(proc, dir);
+  }
+});

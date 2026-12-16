@@ -46,10 +46,15 @@ function signalPid(pid, signal) {
   }
 }
 
+// Resolve true once `predicate()` is truthy, false when the deadline passes
+// first. The predicate states what the caller is waiting *for* ("the tree is
+// empty"), so the deadline is what a caller acts on: a waiter that reports
+// success while the condition is still false turns the escalation below into a
+// no-op, which is exactly the race this module exists to close.
 async function waitUntil(predicate, deadlineMs, pollMs = 25) {
   const deadline = Date.now() + deadlineMs;
   for (;;) {
-    if (predicate() === false) return true;
+    if (predicate()) return true;
     if (Date.now() >= deadline) return false;
     await delay(pollMs);
   }
