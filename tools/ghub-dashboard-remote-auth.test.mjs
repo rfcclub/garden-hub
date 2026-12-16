@@ -461,6 +461,31 @@ test('REMOTE-AUTH-5: full-surface gate, distinct 401/400/410/403 statuses, cooki
     assert.equal(tampered.status, 400);
     assert.equal(JSON.parse(tampered.body).reason, 'tampered-session');
 
+    // Malformed cookies whose signature part differs in length from the
+    // expected HMAC must be refused with 400, not turn into an unhandled 500
+    // from crypto.timingSafeEqual's ERR_CRYPTO_TIMING_SAFE_EQUAL_LENGTH.
+    const malformedCookies = [
+      'ghub_session=aaaaaaaaaaaaaaaa.1750000000.tooshort',
+      `ghub_session=aaaaaaaaaaaaaaaa.1750000000.${'A'.repeat(44)}`,
+      `ghub_session=aaaaaaaaaaaaaaaa.1750000000.${'A'.repeat(42)}`,
+      'ghub_session=aaaaaaaaaaaaaaaa.1750000000.',
+      'ghub_session=aaaaaaaaaaaaaaaa.1750000000',
+      `ghub_session=${'a'.repeat(16)}.1750000000.${'A'.repeat(4000)}`,
+    ];
+    for (const malformedCookie of malformedCookies) {
+      const res = await sendUnix(socketPath, '/api/works', { headers: { cookie: malformedCookie } });
+      assert.equal(res.status, 400, `expected 400 for ${malformedCookie.slice(0, 60)}, got ${res.status}`);
+      assert.equal(JSON.parse(res.body).reason, 'tampered-session');
+    }
+
+    // A malformed cookie is refused on the status route too, which uses the
+    // same verifier outside the full-surface gate.
+    const malformedStatus = await sendUnix(socketPath, '/api/session', {
+      headers: { cookie: 'ghub_session=aaaaaaaaaaaaaaaa.1750000000.tooshort' },
+    });
+    assert.equal(malformedStatus.status, 400);
+    assert.equal(JSON.parse(malformedStatus.body).reason, 'tampered-session');
+
     // Logout requires Origin
     const noOriginLogout = await sendUnix(socketPath, '/api/session/logout', {
       method: 'POST',

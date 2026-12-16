@@ -871,14 +871,20 @@ function buildSessionCookie(value, { maxAge, secure }) {
   return parts.join('; ');
 }
 
+// timingSafeEqual throws ERR_CRYPTO_TIMING_SAFE_EQUAL_LENGTH when the two
+// buffers differ in length, and a caller-supplied value may be any length, so
+// the length is compared first. A mismatch is a failed comparison, never an
+// exception: callers turn that into 400/401 instead of an unhandled 500.
+function constantTimeEquals(given, expected) {
+  if (given.length !== expected.length) return false;
+  return timingSafeEqual(given, expected);
+}
+
 function tokenMatches(header, token) {
   if (typeof header !== 'string' || typeof token !== 'string' || token === '') return false;
   const match = /^Bearer ([^\s]+)$/.exec(header);
   if (!match) return false;
-  const given = Buffer.from(match[1]);
-  const expected = Buffer.from(token);
-  if (given.length !== expected.length) return false;
-  return timingSafeEqual(given, expected);
+  return constantTimeEquals(Buffer.from(match[1]), Buffer.from(token));
 }
 
 export function createDashboardServer(options = {}) {
@@ -1066,9 +1072,7 @@ export function createDashboardServer(options = {}) {
     if (!match) return null;
     const [, sid, expText, sig] = match;
     const expectedSig = signSessionPayload(`${sid}.${expText}`);
-    const givenBuf = Buffer.from(sig);
-    const expectedBuf = Buffer.from(expectedSig);
-    if (givenBuf.length !== expectedBuf.length || !timingSafeEqual(givenBuf, expectedBuf)) {
+    if (!constantTimeEquals(Buffer.from(sig), Buffer.from(expectedSig))) {
       return null;
     }
     const expSec = Number(expText);
