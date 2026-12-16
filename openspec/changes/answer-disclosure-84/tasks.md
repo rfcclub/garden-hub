@@ -18,3 +18,18 @@ failed in degraded mode: 0/5 scenarios covered, no
 `tests/answer-disclosure-84` Orca harness. The node tests are not Orca-mapped.
 `npm test` passed 722 and failed 22: existing suites include long Unix socket
 paths that fail with the session TMPDIR and a Chrome cleanup failure.
+
+## Task 6: contract alignment after review of #113 (issue #100)
+
+- [x] `capabilities()` reports `source` (`unavailable` for an unconfigured host
+  or no adapter; `available` otherwise) beside `answer`, the same vocabulary the
+  other transport reads use.
+- [x] A missing `capabilities.methods['session-answer']` declaration blocks
+  `available` exactly as an explicit `false` does; duck-typing no longer stands
+  in for a declaration.
+- [x] `tools/ghub-answer-disclosure.test.mjs` covers the missing-declaration
+  adapter and the `source` field at function level and over HTTP; the three
+  contract states were re-measured with a scratch script because `jsdom` (a
+  devDependency) is absent in this sandbox and the test file imports it.
+  `node --test tools/ghub-transport.test.mjs tools/ghub-transport-questions.test.mjs
+  tools/ghub-dashboard.test.mjs` passes 94/94.

@@ -11,6 +11,14 @@ scenarios:
     test: tools/ghub-answer-disclosure.test.mjs
     assertion: answer disclosure follows configured host, adapter method and enabled command
     status: passing
+  - scenario: provenance-on-the-capability-read-unreadable-host
+    test: tools/ghub-answer-disclosure.test.mjs
+    assertion: capability read reports its source like every other transport read
+    status: passing
+  - scenario: provenance-on-the-capability-read-readable-host
+    test: tools/ghub-answer-disclosure.test.mjs
+    assertion: capability read reports its source like every other transport read
+    status: passing
   - scenario: unauthorized-read
     test: tools/ghub-answer-disclosure.test.mjs
     assertion: authenticated transport capability route reports host state and refuses unauthorized reads

@@ -373,13 +373,24 @@ export function createTransportHost({
 
   return {
     configured,
+    // `source` answers "was this read available", like every other transport
+    // read (`listReceipts`, `listQuestions`); `answer` answers "can this host
+    // act". An unconfigured host cannot be read, so its source is
+    // `unavailable`; a configured host is read successfully even when the
+    // answer it reports is `unsupported`.
     capabilities: () => {
-      if (!configured || !adapter) return { answer: 'unsupported' };
-      const methodDeclaredFalse = adapter.capabilities?.methods?.['session-answer'] === false;
+      if (!configured || !adapter) return { source: 'unavailable', answer: 'unsupported' };
+      // The adapter's own declaration is the contract: `session-answer` that
+      // is absent or false means the adapter does not claim the method, and
+      // duck-typing a function beside it must not turn that into `available`.
+      const declared = adapter.capabilities?.methods?.['session-answer'] === true;
       const canAnswer = typeof adapter.answerQuestion === 'function';
       const canAsk = typeof adapter.pendingQuestions === 'function';
-      if (!canAsk || methodDeclaredFalse || !canAnswer) return { answer: 'unsupported' };
-      return { answer: enabled.has('session-answer') ? 'available' : 'available-but-disabled' };
+      if (!declared || !canAnswer || !canAsk) return { source: 'available', answer: 'unsupported' };
+      return {
+        source: 'available',
+        answer: enabled.has('session-answer') ? 'available' : 'available-but-disabled',
+      };
     },
     enabledCommands: [...enabled].sort(),
     execute,

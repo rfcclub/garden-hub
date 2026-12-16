@@ -21,6 +21,15 @@ session projection or exposing a bearer token to the dashboard.
   `terminal`. The dashboard says answer capability is not reported there and does
   not receive a bearer token for this disclosure.
 
+## Amendment (issue #100)
+
+`available` must describe something the owner can actually do, so it now
+requires the adapter to declare `capabilities.methods['session-answer'] = true`
+*and* to expose both `answerQuestion` and `pendingQuestions`. An absent or
+`false` declaration is not a claim, and duck-typing a function beside a silent
+adapter cannot produce `available`. The capability read reports `source`
+alongside `answer`, using the same vocabulary as the other transport reads.
+
 ## Scope and constraints
 
 This disclosure does not enable commands or change question handling.

@@ -17,6 +17,9 @@ test('answer disclosure follows configured host, adapter method and enabled comm
   const noAnswerAdapter = { ...adapter, answerQuestion: undefined };
   const noPendingAdapter = { ...adapter, pendingQuestions: undefined };
   const declaresFalseAdapter = { ...adapter, capabilities: { ...adapter.capabilities, methods: { ...adapter.capabilities.methods, 'session-answer': false } } };
+  // A declaration that is merely absent is not a claim either: duck-typing a
+  // function beside a silent adapter must not turn it into `available`.
+  const declaresNothingAdapter = { ...adapter, capabilities: { ...adapter.capabilities, methods: {} } };
   for (const [options, status] of [
     [{ ...base, stateRoot: undefined, enabledCommands: ['session-answer'] }, 'unsupported'],
     [{ ...base, token: undefined, enabledCommands: ['session-answer'] }, 'unsupported'],
@@ -24,11 +27,24 @@ test('answer disclosure follows configured host, adapter method and enabled comm
     [{ ...base, adapter: noAnswerAdapter, enabledCommands: ['session-answer'] }, 'unsupported'],
     [{ ...base, adapter: noPendingAdapter, enabledCommands: ['session-answer'] }, 'unsupported'],
     [{ ...base, adapter: declaresFalseAdapter, enabledCommands: ['session-answer'] }, 'unsupported'],
+    [{ ...base, adapter: declaresNothingAdapter, enabledCommands: ['session-answer'] }, 'unsupported'],
     [base, 'available-but-disabled'],
     [{ ...base, enabledCommands: ['session-answer'] }, 'available'],
   ]) {
     assert.equal(createTransportHost(options).capabilities().answer, status);
   }
+});
+
+test('capability read reports its source like every other transport read', () => {
+  // `source` answers "was this read available"; `answer` answers "can this
+  // host act". An unconfigured host cannot be read at all, so it is
+  // `unavailable`; a configured host is read even when the answer it reports
+  // is `unsupported`.
+  const unconfigured = createTransportHost({ ...base, stateRoot: undefined });
+  assert.deepEqual(unconfigured.capabilities(), { source: 'unavailable', answer: 'unsupported' });
+
+  const configured = createTransportHost(base);
+  assert.deepEqual(configured.capabilities(), { source: 'available', answer: 'available-but-disabled' });
 });
 
 test('static unsupported capabilities do not assert answer', () => {
@@ -37,9 +53,9 @@ test('static unsupported capabilities do not assert answer', () => {
 
 test('authenticated transport capability route reports host state and refuses unauthorized reads', async () => {
   for (const [options, expected] of [
-    [{ transportAdapter: null, transportCommands: ['session-answer'] }, 'unsupported'],
-    [{ transportAdapter: adapter }, 'available-but-disabled'],
-    [{ transportAdapter: adapter, transportCommands: ['session-answer'] }, 'available'],
+    [{ transportAdapter: null, transportCommands: ['session-answer'] }, { source: 'unavailable', answer: 'unsupported' }],
+    [{ transportAdapter: adapter }, { source: 'available', answer: 'available-but-disabled' }],
+    [{ transportAdapter: adapter, transportCommands: ['session-answer'] }, { source: 'available', answer: 'available' }],
   ]) {
     const dir = mkdtempSync(join(tmpdir(), 'answer-disclosure-'));
     const server = createDashboardServer({ sessionToken: base.token, transportStateDir: dir, ...options });
@@ -58,7 +74,7 @@ test('authenticated transport capability route reports host state and refuses un
       assert.equal((await get({ authorization: `Bearer ${base.token}`, origin: 'http://127.0.0.1:1' })).status, 403);
       const response = await get({ authorization: `Bearer ${base.token}` });
       assert.equal(response.status, 200);
-      assert.deepEqual(response.body, { answer: expected });
+      assert.deepEqual(response.body, expected);
     } finally {
       if (server.listening) await new Promise((resolve) => server.close(resolve));
       rmSync(dir, { recursive: true, force: true });
