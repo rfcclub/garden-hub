@@ -9,6 +9,7 @@
 //   onEvent(handler)        - subscribe to protocol events (session updates)
 //   onStatus(handler)       - subscribe to adapter status changes
 //   diagnostics()           - bounded, content-free adapter diagnostics
+//   pendingQuestions()      - optional: the questions a turn is waiting on
 //
 // The hub talks only to this seam. State the hub shows comes from the
 // harness's own protocol events, each labelled with its provenance; the hub
@@ -101,6 +102,13 @@ export function assertOptionsSupported(capabilities, requested) {
   return declared;
 }
 
+// The methods every adapter must implement. Kept as one list so the validator
+// below cannot drift from what the seam claims to require. `pendingQuestions`
+// is deliberately absent: it is the optional half of answering, and the host
+// reports a missing one as `unsupported` (issue #100) rather than rejecting an
+// adapter that answers out of band.
+export const TRANSPORT_METHODS = ['start', 'stop', 'request', 'send', 'onEvent', 'onStatus', 'diagnostics'];
+
 /**
  * Check that an adapter satisfies the seam. Returns the validated capability
  * declaration. A missing method or a malformed declaration is a programming
@@ -110,7 +118,7 @@ export function assertTransportAdapter(adapter) {
   if (!adapter || typeof adapter !== 'object') {
     throw new TransportError('invalid-adapter', 'Adapter must be an object');
   }
-  for (const method of ['start', 'stop', 'request', 'send', 'onEvent', 'onStatus', 'diagnostics']) {
+  for (const method of TRANSPORT_METHODS) {
     if (typeof adapter[method] !== 'function') {
       throw new TransportError('invalid-adapter', `Adapter is missing ${method}()`);
     }
@@ -118,8 +126,6 @@ export function assertTransportAdapter(adapter) {
   const capabilities = validateCapabilities(adapter.capabilities);
   return capabilities;
 }
-
-export const TRANSPORT_METHODS = ['start', 'stop', 'request', 'send', 'onEvent', 'onStatus', 'diagnostics', 'pendingQuestions'];
 
 // The status vocabulary every adapter reports through onStatus. A status is
 // only ever what the adapter observed; the hub projects it with provenance.

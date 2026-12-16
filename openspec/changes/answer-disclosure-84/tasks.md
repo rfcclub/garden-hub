@@ -33,3 +33,8 @@ paths that fail with the session TMPDIR and a Chrome cleanup failure.
   devDependency) is absent in this sandbox and the test file imports it.
   `node --test tools/ghub-transport.test.mjs tools/ghub-transport-questions.test.mjs
   tools/ghub-dashboard.test.mjs` passes 94/94.
+- [x] The seam's exported `TRANSPORT_METHODS` is the list `assertTransportAdapter`
+  enforces, so the export can no longer claim a requirement the validator
+  ignores. `pendingQuestions` is not in it: it is the optional half of
+  answering, and the host reports a missing one as `unsupported` (issue #100)
+  instead of refusing a seam-legal adapter. `TRANSPORT-3b` pins both halves.
