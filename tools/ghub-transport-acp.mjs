@@ -22,6 +22,9 @@
 // Protocol shape (ACP, version 1):
 //   initialize            -> { protocolVersion, agentCapabilities, ... }
 //   session/new           -> { sessionId }
+//   session/load          -> { sessionId } or empty when the harness has no
+//                            such session to resume; the adapter never reports
+//                            a session as resumed unless the harness named it
 //   session/prompt        -> { stopReason }
 //   session/update        -> notification { sessionId, update: { sessionUpdate, ... } }
 //   session/cancel        -> notification
@@ -47,6 +50,7 @@ const ACP_CAPABILITIES = {
   methods: {
     initialize: true,
     'session-new': true,
+    'session-load': true,
     'session-prompt': true,
     'session-cancel': true,
     'session-update': true,
@@ -420,6 +424,28 @@ export function createAcpAdapter({ peer, now = () => new Date() } = {}) {
         sessions.add(sessionId);
         emitStatus('working');
         return { sessionId };
+      }
+      if (method === 'session/load') {
+        // Resume is the harness's own promise, so it is only ever reported as
+        // resumed when the harness answered with the session it loaded. A
+        // harness that does not know the id answers with nothing, and that is
+        // reported as unknown by the caller rather than as a resumed session.
+        const requestedSessionId = typeof params?.sessionId === 'string' ? params.sessionId.trim() : '';
+        const result = await peer.request(method, params);
+        if (!isObject(result)) {
+          throw new TransportError('invalid-response', 'ACP session/load response must be an object');
+        }
+        const loaded = typeof result.sessionId === 'string' ? result.sessionId.trim() : '';
+        if (loaded === '') {
+          if (requestedSessionId === '') {
+            throw new TransportError('invalid-response', 'ACP session/load response is missing a sessionId');
+          }
+          return { status: 'unknown', reason: 'not-found' };
+        }
+        sessionId = loaded;
+        sessions.add(loaded);
+        emitStatus('working');
+        return { sessionId: loaded };
       }
       if (method === 'session/prompt') {
         // The harness can hold several sessions at once, so the turn belongs to

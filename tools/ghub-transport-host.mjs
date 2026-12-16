@@ -21,6 +21,7 @@ import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { assertTransportAdapter, TransportError } from './ghub-transport.mjs';
+import { inspectCommand } from './ghub-transport-policy.mjs';
 
 const STATE_FILE = 'transport-commands.json';
 const STATE_VERSION = 1;
@@ -201,36 +202,14 @@ export function createTransportHost({
 
   // --- deterministic policy --------------------------------------------------
   //
-  // A fixed deny-list of destructive commands, scoped to what the host
-  // actually controls: the command types the operator has enabled. Anything
-  // not named here is outside this layer's authority; the harness and the
-  // operator's own configuration own those decisions.
-  const DESTRUCTIVE_PATTERNS = [
-    /\brm\b/, /\brm\s+-/, /\brmdir\b/, /\brm\s+-rf\b/, /\brm\s+-fr\b/,
-    /\bdd\b/, /\bmkfs\b/, /\bmkfs\./, /\bfdisk\b/, /\bparted\b/,
-    /\bdrop\s+/, /\bdropdb\b/, /\bDROP\s+/, /\bTRUNCATE\s+/, /\bDELETE\s+FROM\s+/,
-    /curl\s*\|\s*sh/, /wget\s*\|\s*sh/, /\bbash\s+-c\b/, /\bsh\s+-c\b/,
-    /:\(\)\s*\{/, /fork\s+bomb/,
-  ];
-
-  function assertNotDestructive(label) {
-    if (typeof label !== 'string') return;
-    const lowered = label.trim().toLowerCase();
-    for (const pattern of DESTRUCTIVE_PATTERNS) {
-      if (pattern.test(lowered)) {
-        fail(422, `Refused: ${pattern.source} is not permitted`);
-      }
-    }
-  }
-
-  function applyPolicy(type, params) {
-    // The start command is the one surface the host can see the label of
-    // before it reaches the harness: a session description or label. That
-    // is the boundary where this layer can act without guessing what the
-    // harness will do.
-    if (type === 'session-start') {
-      const label = typeof params?.label === 'string' ? params.label : '';
-      assertNotDestructive(label);
+  // The deny-list itself lives in ghub-transport-policy.mjs, where it is
+  // documented and tested as a unit. This host applies it to every command
+  // that carries a structured instruction, before the adapter sees it. See
+  // that module for the scope statement: only the envelope this host names.
+  function applyPolicy(params) {
+    const verdict = inspectCommand({ params });
+    if (verdict.refused) {
+      fail(422, `Refused by policy ${verdict.rule}: ${verdict.label}`);
     }
   }
 
@@ -239,14 +218,18 @@ export function createTransportHost({
       return { status: 'refused', reason: 'no-peer', message: 'Transport adapter unavailable' };
     }
     if (type === 'session-prompt') {
+      applyPolicy(params);
       return adapter.request('session/prompt', params);
     }
     if (type === 'session-start') {
-      applyPolicy(type, params);
+      // A start carries a label; that is one of the two fields the policy
+      // layer reads, so a destructive label is refused before the harness
+      // is asked to create anything.
+      applyPolicy(params);
       return adapter.request('session/new', params);
     }
     if (type === 'session-resume') {
-      applyPolicy(type, params);
+      applyPolicy(params);
       const sessionId = typeof params?.sessionId === 'string' ? params.sessionId.trim() : '';
       if (sessionId === '') fail(400, 'Invalid session id');
       try {
@@ -260,8 +243,14 @@ export function createTransportHost({
       }
     }
     if (type === 'session-cancel') {
+      // Interrupt is a notification, not a request: the harness confirms it
+      // with the prompt turn's own `stopReason: 'cancelled'`, and nothing
+      // here can observe that confirmation at send time (#85). The receipt
+      // therefore records that the interruption was *requested*, never that
+      // it happened; reporting `cancelled: true` asserted an outcome the
+      // host cannot see.
       adapter.send('session/cancel', params);
-      return { cancelled: true };
+      return { requested: true };
     }
     if (type === 'session-answer') {
       if (typeof adapter.answerQuestion !== 'function') fail(503, 'Transport adapter unavailable');
@@ -435,8 +424,16 @@ export function createTransportHost({
         ? 'unsupported' : enabled.has('session-resume') ? 'available' : 'available-but-disabled',
       interrupt: !configured || typeof adapter?.send !== 'function'
         ? 'unsupported' : enabled.has('session-cancel') ? 'available' : 'available-but-disabled',
-      changes: 'unsupported',
-      terminal: 'unsupported',
+      // The policy layer is this host's own: it exists whenever the host is
+      // configured, because a refusal is what it can always honour.
+      policy: configured ? 'available' : 'unsupported',
+      // The changes view and the terminal attach are *not* reported here.
+      // This object answers "what can this host do", and neither one is a
+      // host command: changes is an authenticated read on the dashboard
+      // (`/api/sessions/changes`), and terminal attach has no implementation
+      // anywhere. Listing them here would either claim a capability this
+      // host does not have or imply a surface is missing when it has an
+      // owner — #84 forbids both (#94).
       answer: !configured || typeof adapter?.answerQuestion !== 'function'
         ? 'unsupported' : enabled.has('session-answer') ? 'available' : 'available-but-disabled',
     }),

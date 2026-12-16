@@ -130,6 +130,19 @@ test('HOST-8: resume reports unknown when the adapter cannot resume', async () =
   assert.equal(receipt.recorded_at, NOW.toISOString());
 });
 
+test('HOST-8b: resume reports the harness session when it can honour it', async () => {
+  const adapter = fakeAdapter({
+    async request(method, params) {
+      assert.equal(method, 'session/load');
+      assert.deepEqual(params, { sessionId: 'sess-known' });
+      return { sessionId: 'sess-known' };
+    },
+  });
+  const host = createTransportHost({ token: TOKEN, stateRoot: configuredStateRoot('resume-live'), enabledCommands: ['session-resume'], adapter, now: () => NOW });
+  const receipt = await host.execute({ headers: { origin: ORIGIN, authorization: `Bearer ${TOKEN}` }, host: HOST, commandId: 'cmd-resume-ok', type: 'session-resume', params: { sessionId: 'sess-known' } });
+  assert.deepEqual(receipt.outcome, { sessionId: 'sess-known' });
+});
+
 test('HOST-9: resume with missing sessionId is refused before the adapter', async () => {
   const saw = [];
   const adapter = fakeAdapter({
@@ -141,6 +154,18 @@ test('HOST-9: resume with missing sessionId is refused before the adapter', asyn
     (error) => error instanceof TransportHostError && error.status === 400 && error.message === 'Invalid session id',
   );
   assert.equal(saw.length, 0);
+});
+
+test('HOST-5b: interrupt records that it was requested, never that it happened', async () => {
+  const sent = [];
+  const adapter = fakeAdapter({ async send(method, params) { sent.push({ method, params }); } });
+  const host = createTransportHost({ token: TOKEN, stateRoot: configuredStateRoot('cancel-live'), enabledCommands: ['session-cancel'], adapter, now: () => NOW });
+  const receipt = await host.execute({ headers: { origin: ORIGIN, authorization: `Bearer ${TOKEN}` }, host: HOST, commandId: 'cmd-cancel-live', type: 'session-cancel', params: { sessionId: 'sess-1' } });
+  // The harness confirms with the prompt turn's stopReason, which the host
+  // cannot see at send time; claiming `cancelled: true` asserted an outcome
+  // it had not observed (#85).
+  assert.deepEqual(receipt.outcome, { requested: true });
+  assert.deepEqual(sent, [{ method: 'session/cancel', params: { sessionId: 'sess-1' } }]);
 });
 
 // --- deterministic policy: refuse destructive commands ----------------------
@@ -161,7 +186,7 @@ test('HOST-10b: destructive start label is refused with 422', async () => {
   const host = createTransportHost({ token: TOKEN, stateRoot: configuredStateRoot('policy-destructive'), enabledCommands: ['session-start'], adapter, now: () => NOW });
   await assert.rejects(
     () => host.execute({ headers: { origin: ORIGIN, authorization: `Bearer ${TOKEN}` }, host: HOST, commandId: 'cmd-destructive', type: 'session-start', params: { label: 'rm -rf /tmp' } }),
-    (error) => error instanceof TransportHostError && error.status === 422 && /not permitted/.test(error.message),
+    (error) => error instanceof TransportHostError && error.status === 422 && /Refused by policy recursive-delete/.test(error.message),
   );
 });
 
@@ -193,10 +218,14 @@ test('HOST-13: capabilities report disabled when not enabled', () => {
   assert.equal(caps.interrupt, 'available-but-disabled');
 });
 
-test('HOST-14: capabilities always report changes and terminal as unsupported', () => {
+test('HOST-14: the report names only what this host can answer', () => {
+  // `changes` is an authenticated dashboard read and `terminal` has no
+  // implementation anywhere; neither is a host command, so this object must
+  // not speak for them (#94, and #84's rule against claiming another route's
+  // surface).
   const host = createTransportHost({ token: TOKEN, stateRoot: tmpdirFor('caps'), enabledCommands: ['session-start'], adapter: fakeAdapter(), now: () => NOW });
-  assert.equal(host.capabilities().changes, 'unsupported');
-  assert.equal(host.capabilities().terminal, 'unsupported');
+  const caps = host.capabilities();
+  assert.deepEqual(Object.keys(caps).sort(), ['answer', 'interrupt', 'policy', 'resume', 'start']);
 });
 
 // --- idempotency: replaying a start command returns the first receipt ------

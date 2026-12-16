@@ -1,0 +1,43 @@
+scenarios:
+  - scenario: start-work-swb-1-start-is-refused-honestly-without-a-peer
+    test: tests/session-workbench-94/specs/session-workbench.test.ts
+    assertion: "start work: refused honestly without a peer"
+  - scenario: start-work-swb-2-start-delegates-to-the-adapter
+    test: tests/session-workbench-94/specs/session-workbench.test.ts
+    assertion: "start work: start delegates to the adapter"
+  - scenario: interrupt-and-resume-swb-3-interrupt-records-a-request-not-an-outcome
+    test: tests/session-workbench-94/specs/session-workbench.test.ts
+    assertion: "interrupt and resume: interrupt records a request"
+  - scenario: interrupt-and-resume-swb-4-resume-the-harness-cannot-honour-is-unknown
+    test: tests/session-workbench-94/specs/session-workbench.test.ts
+    assertion: "interrupt and resume: unknown resume is unknown"
+  - scenario: interrupt-and-resume-swb-5-resume-with-no-session-id-is-refused-before-the-adapter
+    test: tests/session-workbench-94/specs/session-workbench.test.ts
+    assertion: "interrupt and resume: missing id refused before the adapter"
+  - scenario: changes-view-swb-6-a-changed-workspace-reports-status-path-and-counts
+    test: tests/session-workbench-94/specs/session-workbench.test.ts
+    assertion: "changes view: changed workspace reports files"
+  - scenario: changes-view-swb-7-an-unreadable-workspace-is-unavailable-not-empty
+    test: tests/session-workbench-94/specs/session-workbench.test.ts
+    assertion: "changes view: unreadable workspace is unavailable"
+  - scenario: changes-view-swb-8-a-bounded-read-reports-what-it-withheld
+    test: tests/session-workbench-94/specs/session-workbench.test.ts
+    assertion: "changes view: bounded read reports withheld"
+  - scenario: changes-view-swb-9-the-request-cannot-choose-a-directory-to-read
+    test: tests/session-workbench-94/specs/session-workbench.test.ts
+    assertion: "changes view: request cannot choose a directory"
+  - scenario: terminal-attach-swb-10-terminal-attach-is-the-only-unsupported-surface
+    test: tests/session-workbench-94/specs/session-workbench.test.ts
+    assertion: "terminal attach: reported unsupported with a reason"
+  - scenario: deterministic-policy-layer-swb-11-a-documented-destructive-command-is-refused
+    test: tests/session-workbench-94/specs/session-workbench.test.ts
+    assertion: "policy: documented destructive command refused"
+  - scenario: deterministic-policy-layer-swb-12-an-ordinary-instruction-is-not-refused
+    test: tests/session-workbench-94/specs/session-workbench.test.ts
+    assertion: "policy: ordinary instruction admitted"
+  - scenario: deterministic-policy-layer-swb-13-the-scope-is-the-two-fields-the-host-forwards
+    test: tests/session-workbench-94/specs/session-workbench.test.ts
+    assertion: "policy: scope is the forwarded fields"
+  - scenario: disclosure-matches-reality-swb-14-host-derived-surfaces-follow-configuration
+    test: tests/session-workbench-94/specs/session-workbench.test.ts
+    assertion: "disclosure: host-derived surfaces follow configuration"

@@ -687,14 +687,31 @@ export async function readSessions({ sessionSource, now = new Date(), staleAfter
 
 // --- capability disclosure ------------------------------------------------
 
-// These surfaces are not backed by a route yet. Answer capability is reported
-// separately by the authenticated transport host.
+// Surfaces with no home anywhere in this build. The list is deliberately
+// short, and every other surface #47 named is accounted for elsewhere — this
+// array is the one place that says "nowhere", so a surface that moved must
+// move out of it (#94):
+//
+//  - answer is host-derived. The authenticated transport host reports it as
+//    unsupported / available-but-disabled / available, because only it knows
+//    whether an adapter and an enabled command exist (#84);
+//  - start, interrupt/resume and the policy layer are host-derived the same
+//    way: `session-start`, `session-cancel` and `session-resume` are command
+//    types the operator enables, and the policy layer runs inside the host
+//    before an adapter sees a command (#94);
+//  - changes is served by its own authenticated read,
+//    `GET /api/sessions/changes`, which needs a configured workspace — a
+//    thing this projection cannot supply and therefore does not claim (#94);
+//  - terminal attach is the one surface re-scoped rather than delivered. The
+//    ACP adapter states it never reads a harness's terminal screen, and no
+//    pty or scrollback reader exists in this build, so claiming it as
+//    available would be the exact lie this array prevents.
 export function unsupportedCapabilities() {
   return [
-    { id: 'start', label: 'Start a new session' },
-    { id: 'interrupt', label: 'Interrupt and resume a session' },
-    { id: 'changes', label: 'Changed files and diffs' },
-    { id: 'terminal', label: 'Terminal attach' },
-    { id: 'policy', label: 'Deterministic policy layer' },
+    {
+      id: 'terminal',
+      label: 'Terminal attach',
+      detail: 'No pty or scrollback reader exists; the ACP adapter never reads a terminal screen.',
+    },
   ].map((entry) => ({ ...entry, status: 'unsupported' }));
 }

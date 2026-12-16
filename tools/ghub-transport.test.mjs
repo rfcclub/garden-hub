@@ -81,19 +81,11 @@ test('TRANSPORT-3: assertOptionsSupported names the first offending option', () 
   );
   assertTransportAdapter({
     capabilities,
-    start() {}, stop() {}, request() {}, send() {}, onEvent() {}, onStatus() {}, diagnostics() {}, answerQuestion() {},
+    start() {}, stop() {}, request() {}, send() {}, onEvent() {}, onStatus() {}, diagnostics() {},
   });
   assert.throws(
     () => assertTransportAdapter({ capabilities }),
     (error) => error instanceof TransportError && error.message.includes('start'),
-  );
-  assert.throws(
-    () => assertTransportAdapter({
-      capabilities,
-      start() {}, stop() {}, request() {}, send() {}, onEvent() {}, onStatus() {}, diagnostics() {},
-      answerQuestion: 'not-a-function',
-    }),
-    (error) => error instanceof TransportError && error.message.includes('answerQuestion'),
   );
 });
 
@@ -540,4 +532,48 @@ test('TRANSPORT-21: prompting a second session labels provenance with that sessi
   assert.equal(completion.session_id, 'sess-a', 'the completion belongs to the prompted session');
   assert.equal(adapter.diagnostics().sessionId, 'sess-b', 'the newest session is still reported as such');
   await adapter.stop();
+});
+
+test('TRANSPORT-22: session-start and session-resume run through the dashboard route', async () => {
+  const peer = createReplayPeer({
+    responses: {
+      initialize: { protocolVersion: 1, agentCapabilities: {} },
+      'session/new': { sessionId: 'sess-started' },
+      // The harness does not know this id, so it answers with nothing and the
+      // route must report unknown rather than a resumed session.
+      'session/load': {},
+    },
+  });
+  const adapter = await startedAdapter(peer);
+  const running = await startServer({
+    sessionToken: TOKEN,
+    transportAdapter: adapter,
+    transportStateDir: tmpdirFor('state'),
+    transportCommands: ['session-start', 'session-resume'],
+    now: () => NOW,
+  });
+  const post = (body) => http(running.socketPath, '/api/transport/commands', {
+    method: 'POST',
+    headers: { authorization: `Bearer ${TOKEN}`, origin: ORIGIN, 'content-type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  try {
+    const started = await post({ commandId: 'cmd-start', type: 'session-start', params: { label: 'review changes' } });
+    assert.equal(started.status, 200);
+    assert.deepEqual(started.body.receipt.outcome, { sessionId: 'sess-started' });
+
+    const resumed = await post({ commandId: 'cmd-resume', type: 'session-resume', params: { sessionId: 'sess-gone' } });
+    assert.equal(resumed.status, 200);
+    // Unknown is reported as unknown: never `{ sessionId }` for a session the
+    // harness did not name.
+    assert.equal(resumed.body.receipt.outcome.status, 'unknown');
+    assert.equal(resumed.body.receipt.outcome.reason, 'not-found');
+
+    const refused = await post({ commandId: 'cmd-start-bad', type: 'session-start', params: { label: 'rm -rf /' } });
+    assert.equal(refused.status, 422);
+    assert.match(refused.body.error, /Refused by policy/);
+  } finally {
+    await running.close();
+    await adapter.stop();
+  }
 });
