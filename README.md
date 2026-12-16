@@ -372,11 +372,38 @@ event log, behind a neutral adapter interface (`{ id, read() }`). The dashboard
 serves them at `GET /api/sessions`; nothing is started, stopped, answered or
 resumed.
 
-Each session reports `id`, `harness`, `workspace`, `state` and `provenance`. A
-session id is `"<source>:<digest>"`, where the digest is derived from the
-source's own identifier so the raw identifier never crosses the boundary. The
-event log carries no workspace label, so `workspace` is `null` rather than a
-guess.
+Each session reports `id`, `harness`, `workspace`, `state`, `liveness`,
+`attention` and `provenance`. A session id is `"<source>:<digest>"`, where the
+digest is derived from the source's own identifier so the raw identifier never
+crosses the boundary. The event log carries no workspace label, so `workspace`
+is `null` rather than a guess.
+
+`state` is derived from two separate facts, each reduced on its own axis:
+
+| axis | question it answers | `observed_at` follows |
+| --- | --- | --- |
+| `liveness` | is the process working, and when was that last observed | the newest record that stated an outcome (`working`, `done`, `stopped`) |
+| `attention` | is the owner being waited on, and since when | `since` is the **first** unresolved block, never rewritten by later activity |
+
+`state` is `waiting` whenever an attention item is open, whatever the process is
+doing — a session that keeps heartbeating while it waits on its owner is both
+working and waiting, and a heartbeat is not an answer. Otherwise `state` is its
+liveness. Only a `done` liveness closes an attention item: a session that ended
+is no longer waiting for anyone. This split is why the fields exist: folding
+both facts into one ordered reduction let a later heartbeat erase a block, so a
+parked session read `working` for as long as it was parked, and a wait older
+than the staleness window collapsed to `unknown` — a nine-hour wait was
+guaranteed to be shown as a dead session.
+
+Staleness follows the same split, and the two answers are different:
+
+- the row is as fresh as its newest fact of *any* kind (`stale`), so a session
+  whose only fact is its own block is a current row rather than a stale one;
+- `liveness.stale` speaks only about liveness, and is `true` when no liveness
+  was ever reported — a row parked since it started has no liveness to be stale.
+
+Neither lets an open wait expire: the age of a wait is information to display,
+not evidence that the fact lapsed.
 
 A session is identified by `(source, instance_id)`, never by `instance_id`
 alone. One page may carry records from more than one source, and two harnesses
@@ -391,8 +418,10 @@ carries no per-record `source` keeps the single-source behaviour unchanged.
 is the rule:
 
 - a source whose newest record is older than the staleness window (900 seconds
-  by default, `sessionStaleAfterSeconds`) reports `source: "stale"` and every
-  state becomes `unknown`; a stale `done` is not a confirmed `done`;
+  by default, `sessionStaleAfterSeconds`) reports `source: "stale"`. Liveness
+  that cannot be confirmed as recent becomes `unknown` — a stale `done` is not a
+  confirmed `done` — while an open attention item stays `waiting`, because the
+  wait is a fact about the owner that activity cannot age out;
 - a record with no session identifier is never merged into another session; it
   appears once as an `unknown`, incomplete session with `id: null`;
 - a record whose `source` the page never declared is not folded into any other
