@@ -455,3 +455,248 @@ test('PERMISSION-7: without an adapter the read surface reports unavailable, not
     await running.close();
   }
 });
+// --- a question lives only as long as the turn that asked it (issue #83) -----
+//
+// The pending store was bound to `stop()`, not to the turn or the connection
+// that asked the question. So a question stayed answerable after its turn
+// ended, after the hub cancelled the turn, and after the harness dropped — and
+// a dropped harness still reported `working`. These pin the lifecycle: the
+// question resolves as cancelled when its turn ends, when the peer closes, and
+// it leaves `pendingQuestions()` in the same breath. Only the protocol's own
+// turn end counts: a `session/cancel` that the harness has not confirmed is a
+// request, not an outcome.
+
+function deferred() {
+  let resolve;
+  let reject;
+  const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
+  return { promise, resolve, reject };
+}
+
+test('PERMISSION-12: a question is cancelled when its turn ends normally', async () => {
+  const turn = deferred();
+  const peer = replayPeer({ responses: { 'session/prompt': () => turn.promise } });
+  const adapter = await startedAdapter(peer);
+
+  const prompt = adapter.request('session/prompt', { sessionId: 'sess-1' });
+  const response = askPermission(peer);
+  const [question] = adapter.pendingQuestions();
+  assert.ok(question, 'a question asked during a turn is pending');
+
+  turn.resolve({ stopReason: 'end_turn' });
+  await prompt;
+
+  assert.deepEqual(await response, { outcome: { outcome: 'cancelled' } });
+  assert.deepEqual(adapter.pendingQuestions(), [], 'the question left the store with its turn');
+  assert.throws(
+    () => adapter.answerQuestion(question.id, 'allow-once'),
+    (error) => error instanceof TransportError && error.code === 'unknown-question',
+  );
+  await adapter.stop();
+});
+
+test('PERMISSION-13: a question is cancelled when the hub cancels the turn, but not before the harness confirms', async () => {
+  const turn = deferred();
+  const peer = replayPeer({ responses: { 'session/prompt': () => turn.promise } });
+  const adapter = await startedAdapter(peer);
+
+  const prompt = adapter.request('session/prompt', { sessionId: 'sess-1' });
+  const response = askPermission(peer);
+  const [question] = adapter.pendingQuestions();
+
+  // Asking the harness to cancel is a request. The turn is still alive until
+  // the harness answers, so the question must still be answerable here.
+  adapter.send('session/cancel', { sessionId: 'sess-1' });
+  assert.equal(adapter.pendingQuestions().length, 1, 'an unconfirmed cancel does not end the turn');
+  assert.deepEqual(adapter.answerQuestion(question.id, 'reject-once'), {
+    outcome: { outcome: 'selected', optionId: 'reject-once' },
+  });
+  await response;
+
+  // A second turn, this time cancelled by the harness.
+  const cancelledTurn = deferred();
+  const cancelledPeer = replayPeer({ responses: { 'session/prompt': () => cancelledTurn.promise } });
+  const cancelledAdapter = await startedAdapter(cancelledPeer);
+  const cancelledPrompt = cancelledAdapter.request('session/prompt', { sessionId: 'sess-1' });
+  const cancelledResponse = askPermission(cancelledPeer);
+  assert.equal(cancelledAdapter.pendingQuestions().length, 1);
+  cancelledAdapter.send('session/cancel', { sessionId: 'sess-1' });
+  cancelledTurn.resolve({ stopReason: 'cancelled' });
+  await cancelledPrompt;
+  assert.deepEqual(await cancelledResponse, { outcome: { outcome: 'cancelled' } });
+  assert.deepEqual(cancelledAdapter.pendingQuestions(), []);
+
+  turn.resolve({ stopReason: 'end_turn' });
+  await prompt;
+  await adapter.stop();
+  await cancelledAdapter.stop();
+});
+
+test('PERMISSION-14: a dropped peer cancels every question and stops claiming it is working', async () => {
+  const turn = deferred();
+  const peer = replayPeer({ responses: { 'session/prompt': () => turn.promise } });
+  const adapter = await startedAdapter(peer);
+
+  const prompt = adapter.request('session/prompt', { sessionId: 'sess-1' });
+  const response = askPermission(peer);
+  assert.equal(adapter.pendingQuestions().length, 1);
+  assert.equal(adapter.diagnostics().status, 'working');
+
+  peer.close();
+
+  assert.deepEqual(await response, { outcome: { outcome: 'cancelled' } });
+  assert.deepEqual(adapter.pendingQuestions(), [], 'a dropped harness leaves no answerable question');
+  const after = adapter.diagnostics();
+  assert.equal(after.status, 'failed', 'a dropped peer is not a working adapter');
+  assert.notEqual(after.status, 'working');
+  assert.equal(after.started, false);
+  // The turn cannot still be in flight either: the prompt never resolves, so
+  // the turn is over as far as this adapter can observe.
+  turn.resolve({ stopReason: 'end_turn' });
+  await prompt.catch(() => {});
+  assert.deepEqual(adapter.pendingQuestions(), []);
+});
+
+test('PERMISSION-15: one turn ending leaves another turn\'s question answerable', async () => {
+  let turnCount = 0;
+  const turns = new Map();
+  const peer = replayPeer({
+    responses: {
+      'session/new': () => ({ sessionId: `sess-${++turnCount}` }),
+      'session/prompt': (params) => turns.get(params.sessionId).promise,
+    },
+  });
+  const adapter = await startedAdapter(peer);
+  await adapter.request('session/new', {});
+
+  for (const id of ['sess-1', 'sess-2']) turns.set(id, deferred());
+  const first = adapter.request('session/prompt', { sessionId: 'sess-1' });
+  const second = adapter.request('session/prompt', { sessionId: 'sess-2' });
+
+  const askFirst = askPermission(peer, { ...PERMISSION_PARAMS, sessionId: 'sess-1' });
+  const askSecond = askPermission(peer, { ...PERMISSION_PARAMS, sessionId: 'sess-2' });
+  assert.equal(adapter.pendingQuestions().length, 2);
+
+  turns.get('sess-1').resolve({ stopReason: 'end_turn' });
+  await first;
+
+  const remaining = adapter.pendingQuestions();
+  assert.equal(remaining.length, 1, 'only the finished turn\'s question is gone');
+  assert.equal(remaining[0].sessionId, 'sess-2');
+  assert.deepEqual(await askFirst, { outcome: { outcome: 'cancelled' } });
+
+  adapter.answerQuestion(remaining[0].id, 'allow-once');
+  assert.deepEqual(await askSecond, { outcome: { outcome: 'selected', optionId: 'allow-once' } });
+  turns.get('sess-2').resolve({ stopReason: 'end_turn' });
+  await second;
+  await adapter.stop();
+});
+
+test('PERMISSION-16: a question asked outside any turn has no turn to end, and stop still cancels it', async () => {
+  const peer = replayPeer();
+  const adapter = await startedAdapter(peer);
+
+  // No prompt is in flight, so there is no turn this question can be bound to.
+  // It is kept (the adapter does not invent a turn) and it is ended only by
+  // stop() or a dropped transport.
+  const response = askPermission(peer);
+  assert.equal(adapter.pendingQuestions().length, 1);
+  assert.equal(adapter.diagnostics().started, true, 'an unattributed question does not end the adapter');
+
+  await adapter.stop();
+  assert.deepEqual(await response, { outcome: { outcome: 'cancelled' } });
+  assert.deepEqual(adapter.pendingQuestions(), []);
+});
+
+test('PERMISSION-17: a failed prompt ends its turn, so a stale question cannot outlive it', async () => {
+  const peer = replayPeer({
+    responses: {
+      'session/prompt': async () => {
+        throw new TransportError('replay-missing', 'harness died mid-turn');
+      },
+    },
+  });
+  const adapter = await startedAdapter(peer);
+
+  // The question arrives while the prompt is in flight, then the prompt itself
+  // fails: the turn is over either way.
+  const prompt = adapter.request('session/prompt', { sessionId: 'sess-1' });
+  prompt.catch(() => {});
+  const response = askPermission(peer).catch(() => null);
+  assert.equal(adapter.pendingQuestions().length, 1);
+
+  await assert.rejects(() => prompt);
+  assert.deepEqual(adapter.pendingQuestions(), [], 'a turn that failed is still a turn that ended');
+  await adapter.stop();
+  await response;
+});
+
+test('PERMISSION-18: an ordered stop reports stopped, not failed, and the close it causes is not a drop', async () => {
+  const peer = replayPeer();
+  const adapter = await startedAdapter(peer);
+
+  const response = askPermission(peer);
+  assert.equal(adapter.pendingQuestions().length, 1);
+
+  // stop() closes the peer on purpose. The replay peer fires onClose from
+  // close(), so this exercises the exact ordering a real peer would produce.
+  await adapter.stop();
+
+  assert.deepEqual(await response, { outcome: { outcome: 'cancelled' } });
+  const diagnostics = adapter.diagnostics();
+  assert.equal(diagnostics.status, 'stopped', 'an ordered shutdown is not a dropped harness');
+  assert.notEqual(diagnostics.status, 'failed');
+  assert.equal(diagnostics.started, false);
+  assert.deepEqual(adapter.pendingQuestions(), []);
+});
+
+test('PERMISSION-19: a peer that cannot signal a close still works, and stop still ends its questions', async () => {
+  // An older transport: no onClose at all. The adapter must accept it and fall
+  // back to stop() as the only ending, rather than refusing to start.
+  const peer = replayPeer();
+  delete peer.onClose;
+  const adapter = await startedAdapter(peer);
+  assert.equal(adapter.diagnostics().started, true, 'a peer without onClose is still a usable transport');
+
+  const prompt = adapter.request('session/prompt', { sessionId: 'sess-1' });
+  const response = askPermission(peer);
+  assert.equal(adapter.pendingQuestions().length, 1);
+
+  await adapter.stop();
+  assert.deepEqual(await response, { outcome: { outcome: 'cancelled' } });
+  prompt.catch(() => {});
+});
+
+test('PERMISSION-20: a restarted adapter treats the next drop as a drop, not as already handled', async () => {
+  // A restart over the same peer is a new connection: the first drop must not
+  // latch a flag that makes the second drop silent. Without the reset, the
+  // adapter reproduces #83 exactly — a pending question on a dead harness and a
+  // status still reading `working`.
+  const peer = replayPeer();
+  const adapter = await startedAdapter(peer);
+
+  peer.close();
+  assert.equal(adapter.diagnostics().status, 'failed');
+
+  peer.reconnect();
+  await adapter.start();
+  await adapter.request('session/new', {});
+  assert.equal(adapter.diagnostics().status, 'working');
+
+  const response = askPermission(peer);
+  const [question] = adapter.pendingQuestions();
+  assert.ok(question, 'a question asked after the restart is pending');
+
+  peer.close();
+
+  assert.deepEqual(await response, { outcome: { outcome: 'cancelled' } });
+  assert.deepEqual(adapter.pendingQuestions(), [], 'the second drop ends its questions too');
+  const after = adapter.diagnostics();
+  assert.equal(after.status, 'failed');
+  assert.notEqual(after.status, 'working');
+  assert.equal(after.started, false);
+  assert.throws(
+    () => adapter.answerQuestion(question.id, 'allow-once'),
+    (error) => error instanceof TransportError && error.code === 'unknown-question',
+  );
+});

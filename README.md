@@ -427,6 +427,20 @@ host is still a different origin and is rejected.
 This slice is GET-only and does not implement the shared command-receipt
 contract from #23; it is designed to be re-based on that host when it lands.
 
+A pending permission question is bound to the turn that asked it, not to the
+adapter's lifetime. It stops being answerable the moment that turn ends — the
+prompt's own `stopReason`, including `cancelled`, or the prompt failing — and it
+leaves the read surface in the same step, so an answer never lands in a turn
+that is already over and a stale card cannot grant permission with a receipt
+saying it succeeded. Two endings are deliberately *not* turn ends: a
+`session/cancel` the hub sends stays a request until the harness confirms it with
+`stopReason: 'cancelled'`, and a question asked with no turn in flight is never
+attributed to some other turn. A dropped transport is distinct from `stop()`: the
+optional `peer.onClose` signal cancels every question, clears `started`, and
+reports status `failed` rather than continuing to claim `working`, while an
+ordered `stop()` reports `stopped`. A peer without `onClose` still works and falls
+back to `stop()` as the only ending.
+
 ## Dashboard service
 
 The dashboard is a foreground process by default:
