@@ -313,6 +313,40 @@ test('REMOTE-AUTH-3: remote allowlist and bindHost fail closed on invalid entrie
   );
 });
 
+test('REMOTE-AUTH-3b: allowedHosts entries carry an optional port that reaches port validation', async () => {
+  const token = 'valid-token';
+
+  // A host with an explicit port is an accepted allowlist entry, so the exact
+  // `Host: hub.lan:47820` header from the README unlocks the dashboard.
+  await withUnixServer({
+    allowedHosts: ['hub.lan:47820'],
+    allowedOrigins: ['https://hub.lan:47820'],
+    sessionToken: token,
+  }, async ({ socketPath }) => {
+    const allowed = await sendUnix(socketPath, '/api/works', {
+      headers: { host: 'hub.lan:47820', authorization: `Bearer ${token}` },
+    });
+    assert.equal(allowed.status, 200);
+
+    // The allowlist compares the full `host:port` text, so a different port is
+    // not silently accepted.
+    const otherPort = await sendUnix(socketPath, '/api/works', {
+      headers: { host: 'hub.lan:47821', authorization: `Bearer ${token}` },
+    });
+    assert.equal(otherPort.status, 403);
+  });
+
+  // Ports outside 1-65535 are rejected, which means the capture group reached
+  // validatePortText rather than being silently ignored.
+  for (const badPort of ['hub.lan:65536', 'hub.lan:00080', 'hub.lan:']) {
+    assert.throws(
+      () => createDashboardServer({ allowedHosts: [badPort], sessionToken: token }),
+      (err) => err instanceof DashboardConfigError && !err.message.includes(badPort),
+      `expected rejection for allowedHosts entry ${JSON.stringify(badPort)}`,
+    );
+  }
+});
+
 // --- 3. Credential precedence ---------------------------------------------
 
 test('REMOTE-AUTH-4: credential precedence is options.sessionToken > tokenFile > GHUB_DASHBOARD_TOKEN', async () => {
