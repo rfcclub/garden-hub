@@ -1,3 +1,6 @@
 .garden-hub-mcp/
 node_modules/
 .release-out/
+
+.orca-verify.json
+.orca-red.json
