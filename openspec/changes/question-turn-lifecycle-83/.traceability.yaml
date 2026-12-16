@@ -1,0 +1,45 @@
+scenarios:
+  - scenario: turn-ends-normally
+    test: tools/ghub-transport-questions.test.mjs
+    assertion: PERMISSION-12 a question is cancelled when its turn ends normally
+    status: passing
+  - scenario: harness-confirms-cancellation
+    test: tools/ghub-transport-questions.test.mjs
+    assertion: PERMISSION-13 a question is cancelled when the hub cancels the turn, but not before the harness confirms
+    status: passing
+  - scenario: unconfirmed-cancellation
+    test: tools/ghub-transport-questions.test.mjs
+    assertion: PERMISSION-13 an unconfirmed cancel does not end the turn
+    status: passing
+  - scenario: prompt-fails
+    test: tools/ghub-transport-questions.test.mjs
+    assertion: PERMISSION-17 a failed prompt ends its turn, so a stale question cannot outlive it
+    status: passing
+  - scenario: one-session-ends-while-another-is-in-flight
+    test: tools/ghub-transport-questions.test.mjs
+    assertion: PERMISSION-15 one turn ending leaves another turn's question answerable
+    status: passing
+  - scenario: question-before-any-prompt
+    test: tools/ghub-transport-questions.test.mjs
+    assertion: PERMISSION-16 a question asked outside any turn has no turn to end, and stop still cancels it
+    status: passing
+  - scenario: question-with-no-session-provenance
+    test: tools/ghub-transport-questions.test.mjs
+    assertion: PERMISSION-1b a question that names no session falls back to the only session, and to none when ambiguous
+    status: passing
+  - scenario: peer-closes-without-goodbye
+    test: tools/ghub-transport-questions.test.mjs
+    assertion: PERMISSION-14 a dropped peer cancels every question and stops claiming it is working
+    status: passing
+  - scenario: ordered-shutdown-is-not-a-drop
+    test: tools/ghub-transport-questions.test.mjs
+    assertion: PERMISSION-18 an ordered stop reports stopped, not failed, and the close it causes is not a drop
+    status: passing
+  - scenario: peer-without-close-signal
+    test: tools/ghub-transport-questions.test.mjs
+    assertion: PERMISSION-19 a peer that cannot signal a close still works, and stop still ends its questions
+    status: passing
+  - scenario: restart-after-drop
+    test: tools/ghub-transport-questions.test.mjs
+    assertion: PERMISSION-20 a restarted adapter treats the next drop as a drop, not as already handled
+    status: passing
