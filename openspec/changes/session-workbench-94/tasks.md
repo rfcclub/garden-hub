@@ -54,10 +54,12 @@ named and no issue delivered. The issue body is the intent of record.
 
 - [x] `tools/ghub-transport-host.test.mjs` — HOST-1..17 (start/resume/refusal,
   policy, capabilities, idempotent replay).
-- [x] `tools/ghub-session-changes.test.mjs` — CHANGES-1..14 (projection,
-  honesty rules, bounded read, authenticated route, workspace not request-set).
-- [x] `tools/ghub-transport-policy.test.mjs` — POLICY-1..6 (every documented
-  rule, scope, determinism, no pattern disclosure).
+- [x] `tools/ghub-session-changes.test.mjs` — CHANGES-1..15 (projection,
+  honesty rules, bounded read, authenticated route, workspace not request-set,
+  a mismatched Origin refused as 403).
+- [x] `tools/ghub-transport-policy.test.mjs` — POLICY-1..9 (every documented
+  rule, scope, determinism, no pattern disclosure, flag order and short-flag
+  letter order do not bypass a destructive flag).
 - [x] `tools/ghub-answer-disclosure.test.mjs` — DISCLOSURE-1..6 (both disclosure
   surfaces agree with reality, authenticated route over a Unix socket).
 - [x] `tools/ghub-transport.test.mjs` — TRANSPORT-22 drives start and resume
@@ -73,16 +75,19 @@ named and no issue delivered. The issue body is the intent of record.
 - [x] Focused suites green: `node --test` over
   `ghub-transport-host`, `ghub-transport`, `ghub-transport-questions`,
   `ghub-sessions`, `ghub-answer-disclosure`, `ghub-session-changes`,
-  `ghub-transport-policy` — 131 cases, 131 pass.
-- [ ] `npm test` — 570 tests, 501 pass, 67 fail. All 67 failures are the
+  `ghub-transport-policy` — 149 cases, 149 pass.
+- [ ] `npm test` — 588 tests, 519 pass, 67 fail. All 67 failures are the
   sandbox, not this change: the 4 failing files (`ghub-dashboard-client`,
   `ghub-dashboard-overview-ui`, `ghub-dashboard-project-review-45`,
   `ghub-dashboard-slice2-ui`) fail with `ERR_MODULE_NOT_FOUND: Cannot find
   package 'jsdom'` (no `node_modules`; `npm ci` needs the network), and the
   route suites that bind loopback fail with `EPERM` — `listen(0, '127.0.0.1')`
-  is refused in this environment. Baseline measured on `origin/main` with this
-  work stashed: 524 tests, 455 pass, **the same 67 fail**. This change adds 46
-  passing cases and no new failures.
+  is refused in this environment. This branch with only the review fixes
+  stashed: 586 tests, 517 pass, **the same 67 fail** — so these fixes add 2
+  passing cases and no new failures. `origin/main` itself, checked out in a
+  separate worktree, is 534 tests / 464 pass / 68 fail: it has the same sandbox
+  failures and no `session-changes` suite, which is why it is not the baseline
+  for a case-count comparison.
 - [ ] `orca verify session-workbench-94` — the traceability file parses and all
   14 mapped Node cases pass, but Orca runs the bridge with vitest, which is not
   installed (`Cannot find module 'vitest/package.json'`). Every existing bridge

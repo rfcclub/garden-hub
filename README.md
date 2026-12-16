@@ -512,7 +512,11 @@ shell, forced push, and destructive history rewrite. The list is matched
 case-insensitively, so an uppercase spelling of a refused command is refused
 too, and both the short and long forms of a destructive flag are covered
 (`rm -rf` and `rm --recursive --force`, `git clean -f` and `git clean
---force`). Its scope is stated in the module: it inspects only the structured fields
+--force`). Flag order is not significant either: a non-destructive flag may
+precede the destructive one (`rm -v -r /tmp`, `git clean -n -f`) and a short
+flag's letters may be in any order (`git clean -df` as well as `-fd`), so the
+flag list is scanned rather than required in one spelling. Its scope is stated
+in the module: it inspects only the structured fields
 the host itself forwards (a start's `label`, a command's `command`) — never a
 free-form prompt body, a harness conversation or a file the harness reads. A
 refusal is `422` and names the rule id and its prose label, never the pattern
@@ -539,7 +543,9 @@ missing or wrong token is `401`. When no token is configured the route answers
 discipline, **not** authentication. An `Origin`, when present, must be
 loopback and exactly the request `Host` origin — scheme, host and port
 compared after normalisation — so a same-port origin on a different loopback
-host is still a different origin and is rejected.
+host is still a different origin and is rejected. That refusal is `403`, the
+same status the transport reads and writes use for an exact-origin failure: a
+mismatched origin is an authorization refusal, not a malformed request.
 
 The session page and the changes view are GET-only; the shared command-receipt
 contract from #23 is served by `POST /api/transport/commands`, which is where

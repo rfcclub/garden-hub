@@ -31,7 +31,10 @@ export const DESTRUCTIVE_RULES = [
   {
     id: 'recursive-delete',
     label: 'recursive or forced delete (rm -r, rm -f)',
-    pattern: /(?:^|[\s;&|(`])rm\s+(?:(?:-[a-z]*[rf][a-z]*|--(?:recursive|force))\s+)+(?:--\s+)?\S/i,
+    // Any flag position: a non-destructive flag may precede the destructive
+    // one (`rm -v -r /tmp`), and a flag may follow it (`rm -f -i a.txt`), so
+    // the flags are scanned rather than required in one order.
+    pattern: /(?:^|[\s;&|(`])rm\s+(?:(?:--?[a-z][\w-]*)\s+)*(?:-[a-z]*[rf][a-z]*|--(?:recursive|force))\s+(?:(?:--?[a-z][\w-]*)\s+)*(?:--\s+)?\S/i,
   },
   {
     id: 'delete-directory',
@@ -61,7 +64,9 @@ export const DESTRUCTIVE_RULES = [
   {
     id: 'history-rewrite',
     label: 'destructive history rewrite (git reset --hard, git clean -f)',
-    pattern: /\bgit\s+(?:reset\s+--hard|clean\s+(?:-[a-z]*f|--force))/i,
+    // As with `rm`, the destructive flag is scanned wherever it appears in
+    // the flag list: `git clean -df` and `git clean -fd` are the same command.
+    pattern: /\bgit\s+(?:reset\s+--hard|clean\s+(?:(?:--?[a-z][\w-]*)\s+)*--?[a-z]*f[a-z]*)/i,
   },
 ];
 

@@ -98,6 +98,32 @@ test('POLICY-8: the long-form flags are refused, not only the short ones', () =>
   }
 });
 
+test('POLICY-9: flag order does not let a destructive flag slip through', () => {
+  // A non-destructive flag may precede the destructive one, and the letters
+  // of a short flag cluster may be in any order, so the flags are scanned
+  // rather than required in one spelling.
+  const examples = new Map([
+    ['recursive-delete', 'rm -v -r /tmp'],
+    ['recursive-delete', 'rm -i -f a.txt'],
+    ['recursive-delete', 'rm -v --recursive /tmp'],
+    ['recursive-delete', 'rm -v -rf build'],
+    ['recursive-delete', 'rm -rf -i /tmp'],
+    ['history-rewrite', 'git clean -df'],
+    ['history-rewrite', 'git clean -fd'],
+    ['history-rewrite', 'git clean -n -f'],
+    ['history-rewrite', 'git clean -fdx'],
+  ]);
+  for (const [rule, command] of examples) {
+    const verdict = inspectCommand({ params: { command } });
+    assert.equal(verdict.refused, true, `${command} should be refused`);
+    assert.equal(verdict.rule, rule, `${command} should match ${rule}`);
+  }
+  // Scanning the flags must not turn an ordinary command into a refusal.
+  for (const command of ['rm -v /tmp/a.txt', 'rm file.txt', 'git clean -n', 'git clean -d']) {
+    assert.deepEqual(inspectCommand({ params: { command } }), { refused: false }, `${command} should be admitted`);
+  }
+});
+
 test('POLICY-6: the published rule list is id and prose, never the pattern', () => {
   const published = policyRules();
   assert.equal(published.length, DESTRUCTIVE_RULES.length);

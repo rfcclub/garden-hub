@@ -862,8 +862,11 @@ export function createDashboardServer(options = {}) {
       if (!tokenMatches(req.headers.authorization, sessionToken)) {
         return json(res, 401, { error: 'Unauthorized' }, { 'WWW-Authenticate': 'Bearer' });
       }
+      // A mismatched Origin is an authorization refusal, so it is 403 like the
+      // transport reads (`refuseTransportRead`) and writes (`checkExactOrigin`),
+      // not a malformed-request 400.
       if (origin !== undefined && normalizedOrigin(origin) !== originOf(host)) {
-        return json(res, 400, { error: 'Origin does not match this host' });
+        return json(res, 403, { error: 'Forbidden' });
       }
       const workspace = typeof changesWorkspace === 'function' ? changesWorkspace(url) : changesWorkspace;
       return void readSessionChanges({

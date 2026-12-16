@@ -283,3 +283,29 @@ test('CHANGES-14: the request cannot choose a directory for the server to read',
     await running.close();
   }
 });
+
+test('CHANGES-15: a mismatched origin is an authorization refusal (403), not 400', async () => {
+  const runGit = runner({ status: porcelain(' M a.txt') });
+  const running = await startServer({
+    sessionToken: TOKEN,
+    changesWorkspace: '/work/repo',
+    changesRunGit: runGit,
+    now: () => NOW,
+  });
+  try {
+    // A loopback origin whose port differs from the request Host is a
+    // different origin. It is refused before the workspace is read, with the
+    // same 403 the transport reads and writes use for an exact-origin failure.
+    const wrongPort = await http(running.socketPath, '/api/sessions/changes', {
+      headers: { authorization: `Bearer ${TOKEN}`, origin: 'http://127.0.0.1:9999' },
+    });
+    assert.equal(wrongPort.status, 403);
+
+    const exact = await http(running.socketPath, '/api/sessions/changes', {
+      headers: { authorization: `Bearer ${TOKEN}`, origin: `http://${HOST}` },
+    });
+    assert.equal(exact.status, 200, 'the exact same origin is accepted');
+  } finally {
+    await running.close();
+  }
+});
