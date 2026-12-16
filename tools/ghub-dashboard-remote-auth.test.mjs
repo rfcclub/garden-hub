@@ -430,6 +430,32 @@ test('REMOTE-AUTH-5: full-surface gate, distinct 401/400/410/403 statuses, cooki
     assert.equal(JSON.parse(badCreds.body).reason, 'invalid-credentials');
     assert.equal(badCreds.body.includes(secret), false);
 
+    // Bearer tokens of unequal lengths must return 401 invalid-credentials
+    // rather than an unhandled 500 from crypto.timingSafeEqual.
+    const mismatchedTokens = [
+      'x',
+      secret.slice(0, -1),
+      `${secret}x`,
+      't'.repeat(4000),
+    ];
+    for (const candidate of mismatchedTokens) {
+      const worksRes = await sendUnix(socketPath, '/api/works', {
+        headers: { authorization: `Bearer ${candidate}` },
+      });
+      assert.equal(worksRes.status, 401, `expected 401 on /api/works for length ${candidate.length}, got ${worksRes.status}`);
+      assert.equal(JSON.parse(worksRes.body).reason, 'invalid-credentials');
+      assert.equal(worksRes.body.includes(secret), false);
+
+      const sessionRes = await sendUnix(socketPath, '/api/session', {
+        method: 'POST',
+        headers: { origin: 'https://hub.lan:47820' },
+        body: JSON.stringify({ token: candidate }),
+      });
+      assert.equal(sessionRes.status, 401, `expected 401 on /api/session for length ${candidate.length}, got ${sessionRes.status}`);
+      assert.equal(JSON.parse(sessionRes.body).reason, 'invalid-credentials');
+      assert.equal(sessionRes.body.includes(secret), false);
+    }
+
     // Valid exchange -> 200 + HttpOnly; SameSite=Strict; Path=/; Max-Age=120; Secure
     const login = await sendUnix(socketPath, '/api/session', {
       method: 'POST',
@@ -612,6 +638,41 @@ test('REMOTE-AUTH-7: JSDOM dashboard shows honest #auth-banner on 400/401/403/41
     } finally {
       domErr.window.close();
     }
+  }
+
+  // Case C: Recovery — initial 401 session-expired shows #auth-banner,
+  // subsequent 200 response hides #auth-banner and clears dataset.reason
+  let recovered = false;
+  let recoveryRequests = 0;
+  const domRecover = await mountWithFetch(async () => {
+    if (!recovered) {
+      return {
+        ok: false,
+        status: 401,
+        json: async () => ({ error: 'Unauthorized', reason: 'session-expired' }),
+      };
+    }
+    recoveryRequests += 1;
+    return {
+      ok: true,
+      status: 200,
+      json: async () => ({ source: 'available', repositories: [], events: [], works: [], categories: [] }),
+    };
+  });
+  try {
+    const banner = domRecover.window.document.getElementById('auth-banner');
+    assert.equal(banner.hidden, false, 'expected #auth-banner visible after initial 401');
+    assert.equal(banner.dataset.reason, 'session-expired');
+
+    recovered = true;
+    domRecover.window.document.getElementById('overview-milestone-refresh').click();
+    await new Promise((resolve) => setTimeout(resolve, 30));
+
+    assert.ok(recoveryRequests > 0, 'expected a subsequent dashboard fetch after recovery');
+    assert.equal(banner.hidden, true, 'expected #auth-banner hidden after subsequent 200 response');
+    assert.equal(banner.dataset.reason, undefined, 'expected dataset.reason cleared on recovery');
+  } finally {
+    domRecover.window.close();
   }
 });
 

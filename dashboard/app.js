@@ -61,7 +61,17 @@
     authBanner.hidden = false;
   }
 
+  function hideAuthBanner() {
+    if (!authBanner) return;
+    authBanner.hidden = true;
+    delete authBanner.dataset.reason;
+  }
+
   function handleAuthResponse(response, body, { isSessionsRoute = false } = {}) {
+    if (response && response.ok) {
+      hideAuthBanner();
+      return;
+    }
     const status = response && typeof response.status === 'number' ? response.status : 0;
     if (status !== 400 && status !== 401 && status !== 403 && status !== 410) return;
     const reason = body && typeof body.reason === 'string' ? body.reason : null;
@@ -322,6 +332,7 @@
       handleAuthResponse(response, body);
       throw new Error('request failed');
     }
+    handleAuthResponse(response);
     return response.json();
   }
 
@@ -360,6 +371,7 @@
           handleAuthResponse(response, body);
           throw error;
         }
+        handleAuthResponse(response);
         return response.json();
       })();
       if (!controller) return await request;
@@ -704,6 +716,7 @@
             !['working', 'waiting', 'done', 'stopped', 'unknown'].includes(session.state))) {
         throw new Error('invalid sessions response');
       }
+      handleAuthResponse(response, null, { isSessionsRoute: true });
       if (sessionLogout) sessionLogout.hidden = false;
       sessionsBody.replaceChildren();
       for (const session of page.sessions) {
