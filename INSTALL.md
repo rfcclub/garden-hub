@@ -305,6 +305,23 @@ to configure or which permission is missing, and no write happens. Commits the
 agent pushes should use the App noreply identity that `github_identity` prints
 (`<app-id>+<slug>@users.noreply.github.com`) so PR and commits share one author.
 
+### Commit identity in a shared checkout
+
+If several agents share one repository and its worktrees, the shared git config
+can carry one agent's `user.name`/`user.email` as the default. Install the guard
+in the common hooks directory so every worktree is covered:
+
+```sh
+node "$GHUB_DIR/tools/ghub-commit-identity.mjs" declare --name "my-agent[bot]"
+node "$GHUB_DIR/tools/ghub-commit-identity.mjs" install
+```
+
+`declare` runs once per worktree and writes only into that worktree's git
+directory; `install` is an owner action on shared config. Commits that would
+carry a different identity are refused with both identities named. The App
+noreply identity `github_identity` prints carries the numeric app id the guard
+compares, so declare with that address.
+
 ## Troubleshooting and rollback
 
 - Missing tools: check the absolute Node/module paths, trusted config scope,

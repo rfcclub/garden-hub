@@ -52,6 +52,43 @@ Each agent's MCP registration names its own GitHub App:
 
 Optional: `GHUB_MCP_GITHUB_APP_INSTALLATION_ID` skips the per-repository installation lookup. The App installation needs **Contents: write** and **Pull requests: write**. `github_identity` reports which App a write call will use, plus the required permissions, and never returns a token. When the App is not configured or minting fails, write calls fail with an error naming what to configure or which permission is missing; they never fall back to the host `gh` login. Commits pushed by the agent should use the App noreply identity printed by `github_identity` (`<app-id>+<slug>@users.noreply.github.com`) so the PR and its commits share one author.
 
+### Commit identity
+
+A repository can carry one agent's `user.name`/`user.email` in its shared git
+config, and every linked worktree resolves it unless the worktree overrides it.
+An agent who then commits without passing `-c user.email=...` is recorded as
+whoever last wrote that config, and the work is credited to the wrong agent on a
+public repository.
+
+`tools/ghub-commit-identity.mjs` closes that trap. Each worktree *declares* the
+identity it commits as, and a `pre-commit` hook refuses any commit that would
+carry a different one:
+
+```sh
+node tools/ghub-commit-identity.mjs declare --name "my-agent[bot]"   # uses your GHUB_MCP_GITHUB_APP_* settings
+node tools/ghub-commit-identity.mjs install                           # owner action, once per repository
+```
+
+- The declaration is written to `git rev-parse --git-path
+  ghub-commit-identity.json`, which is inside that worktree's own git directory
+  (`.git/worktrees/<name>/`). It is per lane, untracked, and needs no
+  `extensions.worktreeConfig`.
+- `install` writes `pre-commit` into the repository's *common* hooks directory,
+  so every worktree is guarded, including ones added later. It never replaces a
+  hook it did not write, and `core.hooksPath` pointing somewhere else is
+  reported instead of being silently bypassed.
+- The check reads `git var GIT_AUTHOR_IDENT`/`GIT_COMMITTER_IDENT`, so an
+  identity passed with `-c` or reported through the environment is seen exactly
+  as the commit would use it.
+- A `@users.noreply.github.com` address must carry its **numeric** app id. A
+  check on the `+<slug>[bot]` suffix alone would accept a different app that
+  happens to share the slug shape.
+- A missing, unreadable or malformed declaration refuses the commit. The
+  committer must equal the declaration; the author may be preserved by a rebase
+  or cherry-pick, but it may not name a different App's numeric uid.
+- `check` reports what is declared and what the commit would carry; `show` and
+  `uninstall` are available for inspection and rollback.
+
 ### PR safety
 
 `pr_merge` fails closed until a prior `pr_poll` observed a non-author approval for the current head and base. It refuses a stale approval, unresolved review threads and current change requests, then passes the expected head SHA to GitHub's merge command. The server relays review text supplied by the calling agent; it does not write review text itself.
