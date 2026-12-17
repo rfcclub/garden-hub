@@ -1686,13 +1686,20 @@ export function createDashboardServer(options = {}) {
       if (typeof sessionToken !== 'string' || sessionToken === '') {
         return json(res, 503, { error: 'Sessions require an authenticated host' });
       }
-      if (!tokenMatches(req.headers.authorization, sessionToken)) {
+      const cookieResult = verifySessionCookie(req);
+      if (!cookieResult.ok && !tokenMatches(req.headers.authorization, sessionToken)) {
+        if (cookieResult.reason !== 'missing-session') {
+          return json(res, cookieResult.status, {
+            error: cookieResult.error,
+            reason: cookieResult.reason,
+          });
+        }
         return json(res, 401, { error: 'Unauthorized' }, { 'WWW-Authenticate': 'Bearer' });
       }
       // A mismatched Origin is an authorization refusal, so it is 403 like the
       // transport reads (`refuseTransportRead`) and writes (`checkExactOrigin`),
       // not a malformed-request 400.
-      if (origin !== undefined && normalizedOrigin(origin) !== originOf(host)) {
+      if (origin !== undefined && !isAllowedOrigin(origin, host, { requireHostMatch: true })) {
         return json(res, 403, { error: 'Forbidden' });
       }
       const workspace = typeof changesWorkspace === 'function' ? changesWorkspace(url) : changesWorkspace;
