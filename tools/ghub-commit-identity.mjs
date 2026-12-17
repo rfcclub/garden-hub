@@ -50,15 +50,27 @@
 //     A guard that opens when its own input is broken is the defect again.
 
 import { spawnSync } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
-import { existsSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync, chmodSync } from 'node:fs';
-import { join } from 'node:path';
+import { createHash, randomUUID } from 'node:crypto';
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+  unlinkSync,
+  writeFileSync,
+} from 'node:fs';
+import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { readGithubAppConfig, noreplyIdentityOf } from './ghub-mcp-github-app.mjs';
 
 export const DECLARATION_FILE = 'ghub-commit-identity.json';
 export const HOOK_MARKER = '# ghub-commit-identity hook v1';
+export const INSTALLED_CHECKER_DIR = '.ghub-commit-identity';
+const INSTALLED_CHECKER_FILES = ['ghub-commit-identity.mjs', 'ghub-mcp-github-app.mjs'];
 
 // `<numeric id>+<login or slug>[bot]@users.noreply.github.com`. The numeric id
 // is captured on purpose: two different Apps can share a slug shape, and only
@@ -352,26 +364,55 @@ const HOOK_LABELS = {
   'applypatch-msg': 'patch replay',
 };
 
-function hookBody() {
-  return [
+function sha256Hex(buffer) {
+  return createHash('sha256').update(buffer).digest('hex');
+}
+
+function readInstalledSources() {
+  const sourceDir = dirname(fileURLToPath(import.meta.url));
+  return INSTALLED_CHECKER_FILES.map((name) => {
+    const content = readFileSync(join(sourceDir, name));
+    return { name, content, sha256: sha256Hex(content) };
+  });
+}
+
+function writeFileAtomic(path, content, mode = 0o644) {
+  const temporary = `${path}.${randomUUID()}.tmp`;
+  writeFileSync(temporary, content, { flag: 'wx', mode });
+  renameSync(temporary, path);
+  chmodSync(path, mode);
+}
+
+function hookBody(hashes = {}) {
+  const checkerHash = hashes['ghub-commit-identity.mjs'] ?? '';
+  const appHash = hashes['ghub-mcp-github-app.mjs'] ?? '';
+  const lines = [
     'set -eu',
-    'top=$(git rev-parse --show-toplevel)',
+    'hook_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)',
+    `checker="$hook_dir/${INSTALLED_CHECKER_DIR}/ghub-commit-identity.mjs"`,
+    `app_helper="$hook_dir/${INSTALLED_CHECKER_DIR}/ghub-mcp-github-app.mjs"`,
     'if ! command -v node >/dev/null 2>&1; then',
     '  echo "ghub-commit-identity: node is required to verify the commit identity; refusing the commit" >&2',
     '  exit 1',
     'fi',
-    '# A lane checked out at a commit that predates this tool has no checker to run.',
-    '# Refusing is the point: the alternative is committing as whoever wrote the',
-    '# shared config, which is the trap the hook exists for.',
-    'if [ ! -f "$top/tools/ghub-commit-identity.mjs" ]; then',
-    '  echo "ghub-commit-identity: this checkout has no tools/ghub-commit-identity.mjs, so the commit identity cannot be verified; refusing the commit (rebase this worktree onto a branch that has the guard)" >&2',
+    '# Run the checker copy installed under the hooks directory rather than the',
+    '# editable worktree file, so replacing or truncating the worktree file (or',
+    '# checking out another commit) cannot silently weaken or open the guard.',
+    'if [ ! -s "$checker" ] || [ ! -s "$app_helper" ]; then',
+    '  echo "ghub-commit-identity: the installed checker copy is missing, so the commit identity cannot be verified; refusing the commit (reinstall with node tools/ghub-commit-identity.mjs install)" >&2',
     '  exit 1',
     'fi',
-    'exec node "$top/tools/ghub-commit-identity.mjs" check',
   ];
+  if (checkerHash && appHash) {
+    lines.push(
+      `node --input-type=commonjs -e 'const c=require("crypto"),f=require("fs");const ok=[[process.argv[1],"${checkerHash}"],[process.argv[2],"${appHash}"]].every(([p,h])=>c.createHash("sha256").update(f.readFileSync(p)).digest("hex")===h);if(!ok){console.error("ghub-commit-identity: the installed checker copy does not match the installed hash, so the commit identity cannot be verified; refusing the commit (reinstall with node tools/ghub-commit-identity.mjs install)");process.exit(1);}' "$checker" "$app_helper"`,
+    );
+  }
+  lines.push('exec node "$checker" check');
+  return lines;
 }
 
-export function hookScript(name = 'pre-commit') {
+export function hookScript(name = 'pre-commit', hashes = {}) {
   if (!HOOK_NAMES.includes(name)) {
     throw new Error(`unknown hook ${name}; expected one of ${HOOK_NAMES.join(', ')}`);
   }
@@ -381,7 +422,7 @@ export function hookScript(name = 'pre-commit') {
     `# Guards the ${HOOK_LABELS[name]}: a commit or patch replay whose identity is not the`,
     '# one this worktree declares is refused, so a peer who commits or merges without',
     '# -c is not credited to whoever wrote the shared config.',
-    ...hookBody(),
+    ...hookBody(hashes),
     '',
   ].join('\n');
 }
@@ -390,11 +431,42 @@ export function hookScript(name = 'pre-commit') {
 // treat the set as one thing: a half-installed guard is a bypass.
 function hookPaths({ cwd }) {
   const dir = hooksDir({ cwd });
-  return HOOK_NAMES.map((name) => ({ name, path: join(dir, name) }));
+  return {
+    dir,
+    checkerDir: join(dir, INSTALLED_CHECKER_DIR),
+    targets: HOOK_NAMES.map((name) => ({ name, path: join(dir, name) })),
+  };
+}
+
+// The hashes an installed hook recorded, or null when it records none.
+function recordedHashes(hookPath) {
+  const match = /\[process\.argv\[1\],"([0-9a-f]{64})"\],\[process\.argv\[2\],"([0-9a-f]{64})"\]/
+    .exec(readFileSync(hookPath, 'utf8'));
+  if (!match) return null;
+  return { 'ghub-commit-identity.mjs': match[1], 'ghub-mcp-github-app.mjs': match[2] };
+}
+
+// The source files come from the calling worktree, which an agent can edit. An
+// existing install is the trusted anchor: a reinstall whose source differs from
+// the hashes it recorded is refused, so a poisoned worktree copy cannot replace
+// the installed checker. Changing the checker takes an explicit uninstall first.
+function refuseChangedReinstall(targets, sources) {
+  for (const { path } of targets) {
+    if (!existsSync(path)) continue;
+    const recorded = recordedHashes(path);
+    const changed = !recorded || sources.some(({ name, sha256 }) => recorded[name] !== sha256);
+    if (changed) {
+      throw new Error(
+        `${path} was installed from a checker whose hash differs from the one now in this `
+        + 'worktree (or records none); refusing to overwrite the installed copy. If the change is '
+        + 'intended, run `uninstall` and then `install` again from a trusted checkout.',
+      );
+    }
+  }
 }
 
 export function installHook({ cwd }) {
-  const targets = hookPaths({ cwd });
+  const { checkerDir, targets } = hookPaths({ cwd });
   // Check every target before writing any of them: a foreign hook on the third
   // path must not leave the first two written.
   for (const { path } of targets) {
@@ -406,15 +478,23 @@ export function installHook({ cwd }) {
       );
     }
   }
+  const sources = readInstalledSources();
+  refuseChangedReinstall(targets, sources);
+  mkdirSync(checkerDir, { recursive: true, mode: 0o755 });
+  const hashes = {};
+  for (const { name, content, sha256 } of sources) {
+    writeFileAtomic(join(checkerDir, name), content, 0o644);
+    hashes[name] = sha256;
+  }
   for (const { name, path } of targets) {
-    writeFileSync(path, hookScript(name), { encoding: 'utf8', mode: 0o755 });
+    writeFileSync(path, hookScript(name, hashes), { encoding: 'utf8', mode: 0o755 });
     chmodSync(path, 0o755);
   }
-  return { paths: targets.map(({ path }) => path), path: targets[0].path };
+  return { paths: targets.map(({ path }) => path), path: targets[0].path, checkerDir };
 }
 
 export function uninstallHook({ cwd }) {
-  const targets = hookPaths({ cwd });
+  const { checkerDir, targets } = hookPaths({ cwd });
   for (const { path } of targets) {
     if (!existsSync(path)) continue;
     if (!readFileSync(path, 'utf8').includes(HOOK_MARKER)) {
@@ -427,6 +507,7 @@ export function uninstallHook({ cwd }) {
     unlinkSync(path);
     removed.push(path);
   }
+  rmSync(checkerDir, { recursive: true, force: true });
   return { path: targets[0].path, paths: targets.map(({ path }) => path), removed: removed.length > 0, removedPaths: removed };
 }
 

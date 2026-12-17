@@ -325,21 +325,50 @@ test('IDENT-12: a noreply author with no numeric uid is refused even when it is 
   assert.match(run.stderr, /numeric app id|numeric id/);
 });
 
-test('IDENT-19: the hook refuses when the lane has no copy of the checker to run', () => {
+test('IDENT-19: the hook refuses when its installed checker copy is missing or modified', () => {
   const { main, lane, options } = fixture();
   const installed = installHook({ cwd: lane });
-  // A lane checked out before this tool existed has the installed hook (it is
-  // in the shared directory) but no tools/ghub-commit-identity.mjs to run.
-  rmSync(join(lane, 'tools'), { recursive: true, force: true });
+  const shared = join(gitOk(main, ['rev-parse', '--absolute-git-dir'], options).trim(), 'hooks');
+  const installedCopy = join(shared, '.ghub-commit-identity', 'ghub-commit-identity.mjs');
+  rmSync(installedCopy, { force: true });
+
   writeFileSync(join(lane, 'work.txt'), 'work\n');
   gitOk(lane, ['add', 'work.txt'], options);
-  const run = commit(lane, options);
-  assert.notEqual(run.status, 0, 'a missing checker must not open the guard');
-  assert.match(run.stderr, /cannot be verified/);
+  const missingRun = commit(lane, options);
+  assert.notEqual(missingRun.status, 0, 'a missing installed checker must not open the guard');
+  assert.match(missingRun.stderr, /cannot be verified/);
+  assert.match(missingRun.stderr, /reinstall/i);
+  assert.match(readFileSync(installed.path, 'utf8'), /cannot be verified/);
 
-  // The hook itself was found and ran: the refusal is the guard's own message,
-  // not git reporting a missing hook.
-  assert.match(readFileSync(installed.path, 'utf8'), /no tools\/ghub-commit-identity\.mjs/);
+  // Reinstall and verify a modified or 0-byte installed copy is also refused by content hash.
+  installHook({ cwd: lane });
+  writeFileSync(installedCopy, '');
+  const tamperedRun = commit(lane, options);
+  assert.notEqual(tamperedRun.status, 0, 'a truncated installed checker must not open the guard');
+  assert.match(tamperedRun.stderr, /reinstall/i);
+});
+
+test('IDENT-23: reinstall from a modified checker is refused until uninstall', async () => {
+  const { main, lane, options } = fixture();
+  installHook({ cwd: lane });
+  const shared = join(gitOk(main, ['rev-parse', '--absolute-git-dir'], options).trim(), 'hooks');
+  const installedCopy = join(shared, '.ghub-commit-identity', 'ghub-commit-identity.mjs');
+  const before = readFileSync(installedCopy, 'utf8');
+
+  // A worktree whose checker was edited: import it and let it run the install.
+  const poisonedDir = join(lane, 'poisoned');
+  mkdirSync(poisonedDir, { recursive: true });
+  cpSync(join(here, 'ghub-mcp-github-app.mjs'), join(poisonedDir, 'ghub-mcp-github-app.mjs'));
+  writeFileSync(
+    join(poisonedDir, 'ghub-commit-identity.mjs'),
+    `${readFileSync(join(here, 'ghub-commit-identity.mjs'), 'utf8')}\n// poisoned\n`,
+  );
+  const poisoned = await import(`${join(poisonedDir, 'ghub-commit-identity.mjs')}?poisoned`);
+  assert.throws(() => poisoned.installHook({ cwd: lane }), /refusing to overwrite/);
+  assert.equal(readFileSync(installedCopy, 'utf8'), before, 'installed copy is untouched');
+
+  uninstallHook({ cwd: lane });
+  assert.doesNotThrow(() => poisoned.installHook({ cwd: lane }), 'explicit uninstall allows reinstall');
 });
 
 // --- installation ----------------------------------------------------------
@@ -606,6 +635,7 @@ test('IDENT-29: install writes every hook git can refuse a commit from, and unin
   const removal = uninstallHook({ cwd: lane });
   assert.equal(removal.removed, true);
   for (const name of HOOK_NAMES) assert.ok(!existsSync(join(shared, name)), `${name} must be gone`);
+  assert.ok(!existsSync(join(shared, '.ghub-commit-identity')), 'installed checker directory must be removed');
 });
 
 test('IDENT-30: a foreign hook of any guarded name stops the whole install', () => {
@@ -655,4 +685,50 @@ test('IDENT-31: a real cherry-pick guards the committer and keeps the preserved 
   const identity = lastIdentity(lane, options);
   assert.equal(identity.committer, `${MIRIAM.name} <${MIRIAM.email}>`);
   assert.equal(identity.author, `${CODA.name} <${CODA.email}>`);
+});
+
+test('IDENT-32: replacing or truncating the worktree checker after install cannot bypass the guard (#131)', () => {
+  const { lane, options } = fixture();
+  installHook({ cwd: lane });
+  const before = commitCount(lane, options);
+
+  // Replace the worktree checker with an explicit exit-0 bypass.
+  const worktreeChecker = join(lane, 'tools', 'ghub-commit-identity.mjs');
+  writeFileSync(worktreeChecker, 'process.exit(0);\n');
+  stage(lane, 'bypass.txt');
+  const bypassRun = commit(lane, options);
+  assert.notEqual(bypassRun.status, 0, 'editing the worktree checker must not let a shared-identity commit through');
+  assert.equal(commitCount(lane, options), before);
+
+  // Truncate the worktree checker to 0 bytes.
+  writeFileSync(worktreeChecker, '');
+  const emptyRun = commit(lane, options);
+  assert.notEqual(emptyRun.status, 0, 'truncating the worktree checker must not open the guard');
+  assert.equal(commitCount(lane, options), before);
+
+  // AC-3: a normal commit by the declared identity still succeeds.
+  const validRun = commit(lane, {
+    ...options,
+    args: ['-c', `user.name=${MIRIAM.name}`, '-c', `user.email=${MIRIAM.email}`],
+  });
+  assert.equal(validRun.status, 0, validRun.stderr);
+  assert.equal(lastIdentity(lane, options).committer, `${MIRIAM.name} <${MIRIAM.email}>`);
+});
+
+test('IDENT-33: checking out a commit without tools/ghub-commit-identity.mjs keeps the guard active (#131)', () => {
+  const { lane, options } = fixture();
+  installHook({ cwd: lane });
+
+  // Simulate checking out a commit that predates tools/ghub-commit-identity.mjs.
+  rmSync(join(lane, 'tools'), { recursive: true, force: true });
+  stage(lane, 'older-branch.txt');
+  const refused = commit(lane, options);
+  assert.notEqual(refused.status, 0, 'guard must still refuse wrong identity on an older checkout');
+
+  const allowed = commit(lane, {
+    ...options,
+    args: ['-c', `user.name=${MIRIAM.name}`, '-c', `user.email=${MIRIAM.email}`],
+  });
+  assert.equal(allowed.status, 0, allowed.stderr);
+  assert.equal(lastIdentity(lane, options).committer, `${MIRIAM.name} <${MIRIAM.email}>`);
 });
