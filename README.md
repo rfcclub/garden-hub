@@ -98,11 +98,13 @@ node tools/ghub-commit-identity.mjs install                           # owner ac
   acting now, and it is what a merge, cherry-pick or rebase would otherwise take
   from the shared config. An author passed with `--author` may not name another
   App's numeric uid.
-- An author preserved by a real cherry-pick or rebase is *not* policed: git
-  exposes it only through the sequencer state (`CHERRY_PICK_HEAD`,
-  `rebase-merge/author-script`), never to a hook, and preserving the original
-  author of a replayed change is correct — the work really was theirs. The
-  guard on those operations is the committer.
+- Replay operations (`cherry-pick`, `rebase`) expose the original author to the
+  hook only on the conflicted path: on a clean replay, git reports the lane's
+  configured author in `GIT_AUTHOR_IDENT`, whereas on a conflicted `--continue`
+  git reports the preserved author. When `CHERRY_PICK_HEAD`,
+  `rebase-merge/author-script`, or `rebase-apply/author-script` is present,
+  the check accepts that exact preserved author while still requiring the
+  committer to match the lane declaration and refusing forged `--author` values.
 - `check` reports what is declared and what the commit would carry; `show` and
   `uninstall` are available for inspection and rollback.
 

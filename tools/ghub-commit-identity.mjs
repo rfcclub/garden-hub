@@ -298,6 +298,70 @@ function sameIdentity(a, b) {
   return a.name === b.name && a.email === b.email;
 }
 
+function gitAbsolutePath({ cwd, name }) {
+  const answer = git(cwd, ['rev-parse', '--path-format=absolute', '--git-path', name]);
+  if (answer.status !== 0) return null;
+  const resolved = answer.stdout.trim();
+  return resolved || null;
+}
+
+function commitAuthorAt({ cwd, rev }) {
+  if (!/^[0-9a-f]{40,64}$/i.test(rev)) return null;
+  const run = git(cwd, ['log', '-1', '--format=%an%n%ae', rev]);
+  if (run.status !== 0) return null;
+  const [name = '', email = ''] = run.stdout.trimEnd().split('\n');
+  return name.trim() && email.trim() ? { name: name.trim(), email: email.trim() } : null;
+}
+
+function unquoteGitShellValue(raw) {
+  const trimmed = raw.trim();
+  if (trimmed.startsWith("'") && trimmed.endsWith("'") && trimmed.length >= 2) {
+    return trimmed.slice(1, -1).replace(/'\\''/g, "'");
+  }
+  return trimmed;
+}
+
+function parseRebaseAuthorScript(text) {
+  let name = '';
+  let email = '';
+  for (const line of text.split(/\r?\n/)) {
+    const match = /^(GIT_AUTHOR_NAME|GIT_AUTHOR_EMAIL)=(.+)$/.exec(line);
+    if (!match) continue;
+    const value = unquoteGitShellValue(match[2]).trim();
+    if (match[1] === 'GIT_AUTHOR_NAME') name = value;
+    if (match[1] === 'GIT_AUTHOR_EMAIL') email = value;
+  }
+  return name && email ? { name, email } : null;
+}
+
+// During a conflicted cherry-pick or rebase --continue, git exposes the
+// original commit's author in GIT_AUTHOR_IDENT while recording the authoritative
+// replay source in sequencer state. Reading that source lets legitimate
+// conflicted continues keep the original author without weakening `--author`.
+export function preservedReplayAuthor({ cwd }) {
+  const cherryPickHead = gitAbsolutePath({ cwd, name: 'CHERRY_PICK_HEAD' });
+  if (cherryPickHead && existsSync(cherryPickHead)) {
+    const sha = readFileSync(cherryPickHead, 'utf8').trim();
+    const author = commitAuthorAt({ cwd, rev: sha });
+    if (author) return author;
+  }
+  for (const rel of ['rebase-merge/author-script', 'rebase-apply/author-script']) {
+    const scriptPath = gitAbsolutePath({ cwd, name: rel });
+    if (scriptPath && existsSync(scriptPath)) {
+      const author = parseRebaseAuthorScript(readFileSync(scriptPath, 'utf8'));
+      if (author) return author;
+    }
+  }
+  for (const rel of ['rebase-merge/stopped-sha', 'rebase-apply/original-commit']) {
+    const revPath = gitAbsolutePath({ cwd, name: rel });
+    if (revPath && existsSync(revPath)) {
+      const author = commitAuthorAt({ cwd, rev: readFileSync(revPath, 'utf8').trim() });
+      if (author) return author;
+    }
+  }
+  return null;
+}
+
 // Returns the check result, or throws with the refusal text. The message names
 // both identities: the committing agent needs to see which agent would have
 // been credited, otherwise the failure reads as an arbitrary refusal.
@@ -315,11 +379,14 @@ export function checkCommitIdentity({ cwd }) {
     );
   }
 
-  // The author may be preserved from a commit that came from elsewhere, so it
-  // need not equal the declaration. It may not name a *different* agent's
-  // noreply address: that is the misattribution this guard exists for, in
-  // whichever direction it happens.
+  // The author may be preserved from a conflicted cherry-pick or rebase, so it
+  // need not equal the declaration when git sequencer state proves the exact
+  // preserved identity. It may never spoof another agent via `--author`.
   if (!sameIdentity(author, declared)) {
+    const preserved = preservedReplayAuthor({ cwd });
+    if (preserved && sameIdentity(author, preserved)) {
+      return { ok: true, declared, author, committer };
+    }
     const authorUid = NOREPLY_IDENTITY.exec(author.email)?.[1] ?? null;
     const declaredUid = declared.uid ?? null;
     if (authorUid !== null && authorUid !== declaredUid) {
