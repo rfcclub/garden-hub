@@ -182,7 +182,17 @@ test('DISCLOSURE-97-1: an unconfigured host is refused over HTTP before any func
   // HTTP for an unconfigured host: the read is refused with 503 first.
   const unconfigured = createTransportHost({ token: 'fixture-token', adapter, enabledCommands: ['session-answer'] });
   assert.equal(unconfigured.configured, false);
-  assert.deepEqual(unconfigured.capabilities(), { answer: 'unsupported', permissionRequests: 'unsupported' });
+  assert.deepEqual(unconfigured.capabilities(), {
+    answer: 'unsupported',
+    permissionRequests: 'unsupported',
+    // #86 names every command type's state beside `answer`, so the function
+    // level still reports one vocabulary: `unsupported`, because no peer exists.
+    commands: {
+      'session-prompt': 'unsupported',
+      'session-cancel': 'unsupported',
+      'session-answer': 'unsupported',
+    },
+  });
   assert.deepEqual(unconfigured.listReceipts(), { source: 'unavailable', receipts: [] });
   assert.deepEqual(createTransportHost({}).listQuestions(), {
     source: 'unavailable', questions: [], dropped: 0, incomplete_reasons: [],
