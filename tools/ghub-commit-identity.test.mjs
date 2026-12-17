@@ -115,7 +115,7 @@ function fixture({ declare = true } = {}) {
   const lane = join(root, 'lane');
   const options = { home };
 
-  gitOk(root, ['init', '-q', 'main'], options);
+  gitOk(root, ['init', '-q', '-b', 'main', 'main'], options);
   gitOk(main, ['config', 'user.name', CODA.name], options);
   gitOk(main, ['config', 'user.email', CODA.email], options);
   writeFileSync(join(main, 'README.md'), 'fixture\n');
