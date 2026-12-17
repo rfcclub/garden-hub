@@ -386,9 +386,10 @@ export function createTransportHost({
     }
     if (type === 'session-answer') {
       if (commandCapability('session-answer') === 'unsupported') {
-        // Gate execution on the exact same requirements as `capabilities()`
-        // (declared `session-answer`, `answerQuestion`, and `pendingQuestions`)
-        // so disclosure and execution never disagree (issue #139).
+        // Gate execution on `commandCapability()`, the function `capabilities()`
+        // also uses. It requires the adapter to declare `session-answer` and to
+        // provide both `answerQuestion` and `pendingQuestions`, so disclosure
+        // and execution never disagree (issue #139).
         fail(503, 'Transport adapter cannot answer questions');
       }
       const questionId = typeof params.questionId === 'string' ? params.questionId.trim() : '';
