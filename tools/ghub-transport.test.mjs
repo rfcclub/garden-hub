@@ -1147,3 +1147,46 @@ test('TRANSPORT-31: adapters without isTurnInFlight detect direct adapter prompt
   });
   assert.deepEqual(host.getReceipt('c-direct-fallback').outcome, { requested: true, pending: false, cancelled: true });
 });
+test('TRANSPORT-32: session-start and session-resume run through the dashboard route', async () => {
+  const peer = createReplayPeer({
+    responses: {
+      initialize: { protocolVersion: 1, agentCapabilities: {} },
+      'session/new': { sessionId: 'sess-started' },
+      // The harness does not know this id, so it answers with nothing and the
+      // route must report unknown rather than a resumed session.
+      'session/load': {},
+    },
+  });
+  const adapter = await startedAdapter(peer);
+  const running = await startServer({
+    sessionToken: TOKEN,
+    transportAdapter: adapter,
+    transportStateDir: tmpdirFor('state'),
+    transportCommands: ['session-start', 'session-resume'],
+    now: () => NOW,
+  });
+  const post = (body) => http(running.socketPath, '/api/transport/commands', {
+    method: 'POST',
+    headers: { authorization: `Bearer ${TOKEN}`, origin: ORIGIN, 'content-type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  try {
+    const started = await post({ commandId: 'cmd-start', type: 'session-start', params: { label: 'review changes' } });
+    assert.equal(started.status, 200);
+    assert.deepEqual(started.body.receipt.outcome, { sessionId: 'sess-started' });
+
+    const resumed = await post({ commandId: 'cmd-resume', type: 'session-resume', params: { sessionId: 'sess-gone' } });
+    assert.equal(resumed.status, 200);
+    // Unknown is reported as unknown: never `{ sessionId }` for a session the
+    // harness did not name.
+    assert.equal(resumed.body.receipt.outcome.status, 'unknown');
+    assert.equal(resumed.body.receipt.outcome.reason, 'not-found');
+
+    const refused = await post({ commandId: 'cmd-start-bad', type: 'session-start', params: { label: 'rm -rf /' } });
+    assert.equal(refused.status, 422);
+    assert.match(refused.body.error, /Refused by policy/);
+  } finally {
+    await running.close();
+    await adapter.stop();
+  }
+});

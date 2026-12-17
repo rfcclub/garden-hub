@@ -588,36 +588,92 @@ crossing the boundary.
 
 Only an allowlisted field set is copied. Event payloads (prompts, transcripts,
 paths) are never read, and an unconfigured harness name becomes
-`Other harness`. The unavailable surfaces (`interrupt`, `changes`, `terminal`)
-are returned in an `unsupported` array with `status: "unsupported"`. Answer
-capability is not reported by the dashboard; it is disclosed by the transport
-host, below. The authenticated
-`GET /api/transport/capabilities` reports `answer` as `unsupported` without a
-configured host, without an adapter declaring
-`capabilities.methods['session-answer']`, or without an adapter exposing both
-`answerQuestion` and `pendingQuestions` (issue #100: a host that can answer but
-cannot be asked what to answer would promise a question id that never arrives);
-`available-but-disabled` when all three hold but `session-answer` is disabled,
-and `available` when the command is enabled. It also reports
-`permissionRequests` as `available` only when the adapter declares the
-`session-request-permission` transport method; otherwise that fact is
-`unsupported`. The transport read requires the bearer token and an exact origin
-when one is supplied; an unconfigured host returns 503.
+`Other harness`.
 
-The same read reports every command type under `commands`, so the disclosure
-distinguishes the three states issue #86 names:
+## The five workbench surfaces (issue #94)
 
-| state | meaning |
+#47 named five surfaces. #94 is the record of where each one actually lives, so
+the disclosure in both directions matches reality rather than a stale slice:
+
+| surface | where it lives | state |
+| --- | --- | --- |
+| Start work | `POST /api/transport/commands`, `type: "session-start"` → ACP `session/new` | host-derived; needs a wired adapter (`#86`) |
+| Interrupt | `session-cancel`, a notification | host-derived; the receipt records `requested` / `pending`, and `cancelled` only once the harness confirms `stopReason: 'cancelled'` |
+| Resume | `type: "session-resume"` → ACP `session/load` | host-derived; a harness that cannot honour it is reported `unknown`, never resumed |
+| Changes | `GET /api/sessions/changes` | delivered here; reads the workspace configured for the session |
+| Terminal attach | — | re-scoped: no pty or scrollback reader exists, and the ACP adapter never reads a terminal screen |
+| Policy | `ghub-transport-policy.mjs`, applied inside the host | delivered here; a fixed deny-list over the fields the host forwards |
+| Answer | `session-answer` / `GET /api/transport/questions` | host-derived (`#84`) |
+
+The session projection's `unsupported` array therefore lists only `terminal`, the
+one surface with no home anywhere; a surface that moved to an owning route moved
+out of it. The authenticated `GET /api/transport/capabilities` reports the
+host-derived surfaces — `start`, `resume`, `interrupt`, `policy`, `answer` — as
+`unsupported` (unconfigured host, or no adapter that can do it),
+`available-but-disabled` (the adapter can, the command type is disabled) or
+`available` (both). It also reports `permissionRequests` as `available` only when
+the adapter declares the `session-request-permission` transport method;
+otherwise that fact is `unsupported`. Receiving a permission request is a
+separate fact from answering one, so an answer-capable adapter without that
+declaration still reports `permissionRequests: "unsupported"` (#110). `changes`
+and `terminal` are not in that report: neither is a host command, so the host
+must not claim or disclaim them. The route requires the bearer token and an
+exact origin when one is supplied; an unconfigured host returns 503.
+
+The **policy layer** refuses a fixed, documented list of destructive commands
+before an adapter sees the command: recursive/forced delete (`rm` or a
+path-qualified `/bin/rm` with `-r`/`-f`), `rmdir`, raw disk
+writes (`dd`, `mkfs`, `fdisk`, `parted`), destructive SQL, a script piped into a
+shell (including `sudo -s` and `sudo /bin/sh`), forced push, and destructive history rewrite. The list is matched
+case-insensitively, so an uppercase spelling of a refused command is refused
+too, and both the short and long forms of a destructive flag are covered
+(`rm -rf` and `rm --recursive --force`, `git clean -f` and `git clean
+--force`). Flag order is not significant either: a non-destructive flag may
+precede the destructive one (`rm -v -r /tmp`, `git clean -n -f`) and a short
+flag's letters may be in any order (`git clean -df` as well as `-fd`), so the
+flag list is scanned rather than required in one spelling. Its scope is stated
+in the module: it inspects only the structured fields
+the host itself forwards (a start's `label`, a command's `command`) — never a
+free-form prompt body, a harness conversation or a file the harness reads. A
+refusal is `422` and names the rule id and its prose label, never the pattern
+source. Nothing outside that list is policed here; the harness, the operator's
+configuration and whatever the harness executes remain the authority there.
+
+The **changes view** reads one session workspace with `git status --porcelain=v1
+-z` and `git diff --numstat -z HEAD`. It reads a workspace, not a pull request, so the
+GitHub-backed diff reader is not reused. Two honesty rules hold: an unreadable
+workspace is `source: "unavailable"` with a stated `reason` (`no-workspace`,
+`git-failed`, `invalid-workspace`, `unreadable-diff`), never an empty-but-
+available list; and a bounded read reports `truncated` and `dropped.total`. A
+binary file keeps `null` counts rather than reading as zero. A rename row keeps
+both paths in git's own `-z` order, `source -> destination` (the `-z` record
+carries the destination first and the source in the next NUL-delimited field),
+and any similarity score git prints before the tab is not part of the path. The
+workspace comes from the operator's configuration, never from the request, so a
+caller cannot name a directory for the server to read.
+
+The route requires authentication: a bearer token in `Authorization`, compared in
+constant time against `GHUB_DASHBOARD_TOKEN` (or a test-injected token). A
+missing or wrong token is `401`. When no token is configured the route answers
+`503` and serves nothing. The loopback `Host`/`Origin` check is origin
+discipline, **not** authentication. An `Origin`, when present, must be
+loopback and exactly the request `Host` origin — scheme, host and port
+compared after normalisation — so a same-port origin on a different loopback
+host is still a different origin and is rejected. That refusal is `403`, the
+same status the transport reads and writes use for an exact-origin failure: a
+mismatched origin is an authorization refusal, not a malformed request.
+
+The session page and the changes view are GET-only; the shared command-receipt
+contract from #23 is served by `POST /api/transport/commands`, which is where
+`session-prompt`, `session-start`, `session-cancel`, `session-resume` and `session-answer` are
+admitted. Four environment settings configure that host out of band:
+
+| setting | meaning |
 | --- | --- |
-| `unsupported` | no peer exists behind the command, so retrying cannot help; the operator has to name a harness |
-| `available-but-disabled` | the peer exists and the operator has not enabled the command type |
-| `available` | the peer exists and the command type is enabled |
-
-`answer` is the same value as `commands["session-answer"]`, so the two fields
-cannot disagree. Without a peer a command answers `503` with
-`{"error":"No transport peer configured"}`, which names the missing component
-instead of reading like a transient fault; an adapter that has no answer
-surface answers `{"error":"Transport adapter cannot answer questions"}`.
+| `GHUB_DASHBOARD_TOKEN` | the bearer token for every authenticated read and write |
+| `GHUB_TRANSPORT_STATE_DIR` | where command receipts are kept; without it every write is `503` |
+| `GHUB_TRANSPORT_COMMANDS` | comma-separated command types to enable; every type starts disabled |
+| `GHUB_SESSION_WORKSPACE` | the workspace the changes view reads; never taken from a request |
 
 ### Transport harness
 

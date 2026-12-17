@@ -251,16 +251,22 @@ test('SESSION-7: no prompt, transcript, payload or path crosses the boundary', a
   });
 });
 
-test('SESSION-8: later slices are reported as unsupported, not implied', async () => {
+test('SESSION-8: a surface with no home is reported unsupported, not implied', async () => {
   const dir = eventsDir(TWO_SESSIONS);
   await withServer(options(dir), async (running) => {
     const page = await sessions(running);
     assert.ok(Array.isArray(page.unsupported) && page.unsupported.length > 0);
     const ids = page.unsupported.map((entry) => entry.id).sort();
-    assert.deepEqual(ids, ['changes', 'interrupt', 'terminal']);
+    // Only a surface with no home anywhere is listed here. start, interrupt
+    // and resume are host command types, changes has its own authenticated
+    // read, and policy runs inside the host (#94); each is reported by the
+    // route that owns it, so this projection must not claim them as
+    // unsupported (#84's rule, applied to all five surfaces).
+    assert.deepEqual(ids, ['terminal']);
     for (const entry of page.unsupported) {
       assert.equal(entry.status, 'unsupported');
       assert.equal(typeof entry.label, 'string');
+      assert.ok(typeof entry.detail === 'string' && entry.detail.length > 0);
     }
   });
 });

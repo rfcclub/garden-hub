@@ -21,6 +21,7 @@ import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { assertTransportAdapter, TransportError } from './ghub-transport.mjs';
+import { inspectCommand } from './ghub-transport-policy.mjs';
 
 const STATE_FILE = 'transport-commands.json';
 const STATE_VERSION = 1;
@@ -37,7 +38,7 @@ const QUESTION_RESPONSE_DROP_REASON = 'response-byte-limit';
 
 // Command types the host knows about. Each starts disabled; enabling one is
 // an operator decision recorded in configuration, never a request default.
-export const COMMAND_TYPES = ['session-prompt', 'session-cancel', 'session-answer'];
+export const COMMAND_TYPES = ['session-prompt', 'session-cancel', 'session-answer', 'session-start', 'session-resume'];
 
 export class TransportHostError extends Error {
   constructor(status, message) {
@@ -199,6 +200,18 @@ export function createTransportHost({
     writeJsonAtomically(statePath(), state);
   }
 
+  // --- deterministic policy --------------------------------------------------
+  //
+  // The deny-list itself lives in ghub-transport-policy.mjs, where it is
+  // documented and tested as a unit. This host applies it to every command
+  // that carries a structured instruction, before the adapter sees it. See
+  // that module for the scope statement: only the envelope this host names.
+  function applyPolicy(params) {
+    const verdict = inspectCommand({ params });
+    if (verdict.refused) {
+      fail(422, `Refused by policy ${verdict.rule}: ${verdict.label}`);
+    }
+  }
   // Commands run concurrently, so the idempotency check cannot be a plain
   // check-then-act split across the command's await. Two things make the
   // ledger safe: `inflight` collapses concurrent retries of one command id
@@ -334,6 +347,7 @@ export function createTransportHost({
     // fact before the command is attempted (issue #86).
     if (!adapter) fail(503, 'No transport peer configured');
     if (type === 'session-prompt') {
+      applyPolicy(params);
       const turnKey = sessionKeyFor(params);
       hostTotalTurns += 1;
       if (turnKey !== null) hostTurnsInFlight.set(turnKey, (hostTurnsInFlight.get(turnKey) ?? 0) + 1);
@@ -364,7 +378,37 @@ export function createTransportHost({
         }
       }
     }
+    if (type === 'session-start') {
+      // A start carries a label; that is one of the two fields the policy
+      // layer reads, so a destructive label is refused before the harness
+      // is asked to create anything.
+      applyPolicy(params);
+      return adapter.request('session/new', params);
+    }
+    if (type === 'session-resume') {
+      applyPolicy(params);
+      const sessionId = typeof params?.sessionId === 'string' ? params.sessionId.trim() : '';
+      if (sessionId === '') fail(400, 'Invalid session id');
+      try {
+        return await adapter.request('session/load', params);
+      } catch (error) {
+        // A resume the harness cannot honour is reported as unknown, never as
+        // resumed. Peer/RPC rejections (`rpc-error`, `harness-error`) fall
+        // through to `unknown`; local adapter-state, dropped-transport or
+        // malformed-response errors still surface to the caller.
+        if (error instanceof TransportError && error.code !== 'rpc-error' && error.code !== 'harness-error') {
+          throw error;
+        }
+        return { status: 'unknown', reason: 'not-found', message: error instanceof Error ? error.message : 'unknown session' };
+      }
+    }
     if (type === 'session-cancel') {
+      // Interrupt is a notification, not a request: the harness confirms it
+      // with the prompt turn's own `stopReason: 'cancelled'`, and nothing
+      // here can observe that confirmation at send time (#85). While the
+      // turn is in flight the receipt records `requested: true, pending:
+      // true, cancelled: false`, and resolves once the turn settles -- with
+      // `cancelled: true` only when the harness itself reported `stopped`.
       const targetSession = sessionKeyFor(params);
       const active = isTurnActive(targetSession);
       if (!active) {
@@ -579,6 +623,19 @@ export function createTransportHost({
       if (typeof adapter.answerQuestion !== 'function') return 'unsupported';
       if (typeof adapter.pendingQuestions !== 'function') return 'unsupported';
     }
+    if (type === 'session-start') {
+      if (typeof adapter.request !== 'function' || adapter?.capabilities?.methods?.['session-new'] !== true) {
+        return 'unsupported';
+      }
+    }
+    if (type === 'session-resume') {
+      if (typeof adapter.request !== 'function' || adapter?.capabilities?.methods?.['session-load'] !== true) {
+        return 'unsupported';
+      }
+    }
+    if (type === 'session-cancel') {
+      if (typeof adapter.send !== 'function') return 'unsupported';
+    }
     return enabled.has(type) ? 'available' : 'available-but-disabled';
   }
 
@@ -594,6 +651,12 @@ export function createTransportHost({
       const commands = {};
       for (const type of COMMAND_TYPES) commands[type] = commandCapability(type);
       return {
+        start: commands['session-start'],
+        resume: commands['session-resume'],
+        interrupt: commands['session-cancel'],
+        // The policy layer is this host's own: it exists whenever the host is
+        // configured, because a refusal is what it can always honour.
+        policy: configured ? 'available' : 'unsupported',
         // Kept for #84's contract; derived from the same rule as
         // `commands['session-answer']` so the two cannot disagree.
         answer: commands['session-answer'],

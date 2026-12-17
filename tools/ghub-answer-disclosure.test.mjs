@@ -1,3 +1,18 @@
+// Capability disclosure for the five workbench surfaces (issue #94).
+// Run: node --test tools/ghub-answer-disclosure.test.mjs
+//
+// Two disclosure surfaces answer different questions and must agree with
+// reality when read together:
+//
+//   - the session projection names only the surfaces with no home anywhere;
+//     every surface that moved to an owning route must move out of it (#84's
+//     rule, applied to all five surfaces #47 named);
+//   - the authenticated transport host reports the host-derived surfaces —
+//     start, resume, interrupt, the policy layer and answer — as
+//     unsupported / available-but-disabled / available from its configuration.
+//
+// The HTTP route is driven over a Unix socket, since a loopback bind is
+// refused in this sandbox, matching the other transport suites.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
@@ -10,18 +25,45 @@ import { createAcpAdapter, createReplayPeer } from './ghub-transport-acp.mjs';
 import { createDashboardServer } from './ghub-dashboard.mjs';
 import { unsupportedCapabilities } from './ghub-sessions.mjs';
 
+const TOKEN = 'fixture-token';
+const HOST = '127.0.0.1:7000';
+const ORIGIN = `http://${HOST}`;
 const adapter = createAcpAdapter({ peer: createReplayPeer({}) });
 const peerWithoutRequests = createReplayPeer({
   responses: { initialize: { protocolVersion: 1, agentCapabilities: {} } },
 });
 delete peerWithoutRequests.onRequest;
 const answerOnlyAdapter = createAcpAdapter({ peer: peerWithoutRequests });
-const base = { stateRoot: '/fixture', token: 'fixture-token', adapter };
+const base = { stateRoot: '/fixture', token: TOKEN, adapter };
+
+function tmpdirFor(name) {
+  return mkdtempSync(join(tmpdir(), `disclosure-${name}-`));
+}
+
+// --- static session projection ----------------------------------------------
+
+test('DISCLOSURE-1: only a surface with no home anywhere is listed unsupported', () => {
+  const unsupported = unsupportedCapabilities();
+  // terminal attach is the single surface re-scoped rather than delivered.
+  // start, interrupt/resume, the policy layer and answer are host-derived;
+  // changes has its own authenticated read (#94).
+  assert.deepEqual(unsupported.map(({ id }) => id), ['terminal']);
+  for (const entry of unsupported) {
+    assert.equal(entry.status, 'unsupported');
+    assert.equal(typeof entry.label, 'string');
+    assert.ok(entry.label.length > 0);
+    // A re-scope states a reason; an unsupported surface without one would be
+    // the unexplained silence this array exists to prevent.
+    assert.ok(typeof entry.detail === 'string' && entry.detail.length > 0);
+  }
+});
+
+// --- host-derived surfaces ---------------------------------------------------
 
 // The three host states are separate cases because each is its own scenario in
 // the change spec: one combined case could not be cited as evidence for any one
 // of them without the other two riding along.
-test('answer disclosure reports unsupported without a configured host, a token or an answer method', () => {
+test('DISCLOSURE-2: answer disclosure reports unsupported without a configured host, a token or an answer method', () => {
   const plainAdapter = { ...adapter, answerQuestion: undefined };
   // The reachable failure in issue #100: an adapter that can answer but cannot
   // be asked what to answer. It is legal under the seam's own validator, so
@@ -55,6 +97,24 @@ test('answer disclosure reports unsupported without a configured host, a token o
   }
 });
 
+test('DISCLOSURE-3: start and resume follow the adapter method and the enabled command', () => {
+  const caps = createTransportHost(base).capabilities();
+  assert.equal(caps.start, 'available-but-disabled');
+  assert.equal(caps.resume, 'available-but-disabled');
+  const enabled = createTransportHost({ ...base, enabledCommands: ['session-start', 'session-resume'] }).capabilities();
+  assert.equal(enabled.start, 'available');
+  assert.equal(enabled.resume, 'available');
+  // Without an adapter neither can be honoured, so neither is claimed.
+  const none = createTransportHost({ ...base, adapter: null }).capabilities();
+  assert.equal(none.start, 'unsupported');
+  assert.equal(none.resume, 'unsupported');
+});
+
+test('DISCLOSURE-4: the policy layer exists whenever the host is configured', () => {
+  assert.equal(createTransportHost(base).capabilities().policy, 'available');
+  assert.equal(createTransportHost({ ...base, stateRoot: undefined }).capabilities().policy, 'unsupported');
+});
+
 test('answer disclosure reports available-but-disabled while the answer command is disabled', () => {
   assert.equal(createTransportHost(base).capabilities().answer, 'available-but-disabled');
 });
@@ -76,19 +136,27 @@ test('permission-request disclosure follows the peer inbound-request handler, no
   // No peer is *unreachable* (#86): every command type is unsupported, and the
   // payload says so instead of leaving the operator to read a 503.
   const allUnsupported = {
+    start: 'unsupported',
+    resume: 'unsupported',
+    interrupt: 'unsupported',
+    policy: 'unsupported',
     answer: 'unsupported',
     permissionRequests: 'unsupported',
     commands: {
       'session-prompt': 'unsupported',
       'session-cancel': 'unsupported',
       'session-answer': 'unsupported',
+      'session-start': 'unsupported',
+      'session-resume': 'unsupported',
     },
   };
   const unconfigured = createTransportHost({ ...base, stateRoot: undefined, enabledCommands: ['session-answer'] }).capabilities();
   assert.deepEqual(unconfigured, allUnsupported);
 
   const noAdapter = createTransportHost({ ...base, adapter: null, enabledCommands: ['session-answer'] }).capabilities();
-  assert.deepEqual(noAdapter, allUnsupported);
+  // `noAdapter` still has a configured host (`stateRoot` + `token`), so the
+  // host-owned policy layer remains available even without a peer.
+  assert.deepEqual(noAdapter, { ...allUnsupported, policy: 'available' });
 
   // The defect in issue #110: a peer without onRequest cannot create a
   // question, and the disclosure must say so even though answer is available.
@@ -108,9 +176,7 @@ test('permission-request disclosure follows the peer inbound-request handler, no
   await adapter.stop();
 });
 
-test('static unsupported capabilities do not assert answer', () => {
-  assert.deepEqual(unsupportedCapabilities().map(({ id }) => id).sort(), ['changes', 'interrupt', 'terminal']);
-});
+// --- authenticated route -----------------------------------------------------
 
 // One server, one route: the cases below drive it separately so a mapped
 // scenario cites a case that is about that scenario alone.
@@ -158,25 +224,36 @@ test('an authenticated capabilities read reports host state and rejects a foreig
       const response = await get({ authorization: `Bearer ${base.token}` });
       assert.equal(response.status, 200);
       assert.deepEqual(response.body, {
+        start: expected === 'unsupported' ? 'unsupported' : 'available-but-disabled',
+        resume: expected === 'unsupported' ? 'unsupported' : 'available-but-disabled',
+        interrupt: expected === 'unsupported' ? 'unsupported' : 'available-but-disabled',
+        policy: 'available',
         answer: expected,
         permissionRequests: expected === 'unsupported' ? 'unsupported' : 'available',
         commands: {
           'session-prompt': expected === 'unsupported' ? 'unsupported' : 'available-but-disabled',
           'session-cancel': expected === 'unsupported' ? 'unsupported' : 'available-but-disabled',
           'session-answer': expected,
+          'session-start': expected === 'unsupported' ? 'unsupported' : 'available-but-disabled',
+          'session-resume': expected === 'unsupported' ? 'unsupported' : 'available-but-disabled',
         },
       });
     });
   }
 });
 
-test('dashboard renders an honest answer disclosure', () => {
+// --- the dashboard copy ------------------------------------------------------
+
+test('DISCLOSURE-6: the dashboard footnote names the route owners, not a stale slice', () => {
   const html = readFileSync(new URL('../dashboard/index.html', import.meta.url), 'utf8');
   const dom = new JSDOM(html);
   try {
     const text = dom.window.document.querySelector('.sessions-panel .panel-footnote').textContent;
-    assert.match(text, /answer.*not reported.*dashboard/i);
-    assert.doesNotMatch(text, /answer.*unsupported/i);
+    assert.match(text, /Terminal attach is unsupported/);
+    assert.match(text, /\/api\/sessions\/changes/);
+    assert.match(text, /transport host/);
+    assert.match(text, /start, interrupt, resume, the policy layer and answer/);
+    assert.doesNotMatch(text, /answer[^.]*unsupported/i);
   } finally { dom.window.close(); }
 });
 
@@ -205,6 +282,10 @@ test('DISCLOSURE-97-1: an unconfigured host is refused over HTTP before any func
   const unconfigured = createTransportHost({ token: 'fixture-token', adapter, enabledCommands: ['session-answer'] });
   assert.equal(unconfigured.configured, false);
   assert.deepEqual(unconfigured.capabilities(), {
+    start: 'unsupported',
+    resume: 'unsupported',
+    interrupt: 'unsupported',
+    policy: 'unsupported',
     answer: 'unsupported',
     permissionRequests: 'unsupported',
     // #86 names every command type's state beside `answer`, so the function
@@ -213,6 +294,8 @@ test('DISCLOSURE-97-1: an unconfigured host is refused over HTTP before any func
       'session-prompt': 'unsupported',
       'session-cancel': 'unsupported',
       'session-answer': 'unsupported',
+      'session-start': 'unsupported',
+      'session-resume': 'unsupported',
     },
   });
   assert.deepEqual(unconfigured.listReceipts(), { source: 'unavailable', receipts: [] });

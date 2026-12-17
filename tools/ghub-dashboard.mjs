@@ -30,6 +30,7 @@ import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import { pageEvents, storeDir } from './ghub-log.mjs';
 import { createEventLogSessionSource, readSessions, unsupportedCapabilities } from './ghub-sessions.mjs';
+import { readSessionChanges } from './ghub-session-changes.mjs';
 import { createAssignmentApi } from './ghub-assignment-api.mjs';
 import {
   COMMAND_TYPES, TransportHostError, createTransportHost, matchTransportRead, matchTransportWrite,
@@ -951,6 +952,8 @@ export function createDashboardServer(options = {}) {
     transportAdapter = null,
     transportStateDir,
     transportCommands: injectedTransportCommands,
+    changesWorkspace,
+    changesRunGit,
     now,
   } = options;
   const config = compileConfig(configPath ? loadConfigFile(configPath) : rawConfig);
@@ -1675,6 +1678,39 @@ export function createDashboardServer(options = {}) {
       );
     }
 
+    if (url.pathname === '/api/sessions/changes') {
+      // The changes view reads one session workspace. The workspace comes from
+      // the operator's configuration (an injected resolver or a configured
+      // path), never from the query string: a request cannot name a directory
+      // for the server to read. Authentication matches the session page.
+      if (typeof sessionToken !== 'string' || sessionToken === '') {
+        return json(res, 503, { error: 'Sessions require an authenticated host' });
+      }
+      if (!tokenMatches(req.headers.authorization, sessionToken)) {
+        return json(res, 401, { error: 'Unauthorized' }, { 'WWW-Authenticate': 'Bearer' });
+      }
+      // A mismatched Origin is an authorization refusal, so it is 403 like the
+      // transport reads (`refuseTransportRead`) and writes (`checkExactOrigin`),
+      // not a malformed-request 400.
+      if (origin !== undefined && normalizedOrigin(origin) !== originOf(host)) {
+        return json(res, 403, { error: 'Forbidden' });
+      }
+      const workspace = typeof changesWorkspace === 'function' ? changesWorkspace(url) : changesWorkspace;
+      return void readSessionChanges({
+        workspace,
+        now: clock,
+        ...(changesRunGit === undefined ? {} : { runGit: changesRunGit }),
+      }).then(
+        result => json(res, result.source === 'available' ? 200 : 503, result),
+        () => json(res, 503, {
+          source: 'unavailable', reason: 'read-failed',
+          message: 'The workspace could not be read', workspace: null,
+          observed_at: null, files: [], total: 0, truncated: false,
+          dropped: { total: 0 }, incomplete_reasons: ['read-failed'],
+        }),
+      );
+    }
+
     if (url.pathname === '/api/events') {
       const page = pageParameter(url.searchParams);
       if (page.error) return json(res, 400, { error: 'Invalid page' });
@@ -1779,6 +1815,10 @@ if (main) {
       const transportStateDir = process.env.GHUB_TRANSPORT_STATE_DIR || undefined;
       const transportCommands = (process.env.GHUB_TRANSPORT_COMMANDS || '')
         .split(',').map((entry) => entry.trim()).filter(Boolean);
+      // The changes view reads one workspace, named by the operator out of
+      // band. It is never taken from a request, so a caller cannot point the
+      // server at a directory of its choosing (#94).
+      const changesWorkspace = process.env.GHUB_SESSION_WORKSPACE || undefined;
       // The production owner of the peer (issue #86). The hub never starts a
       // harness on demand: the operator names one out of band, and an unset
       // variable is the honest "no peer" state that the capability read and
@@ -1791,6 +1831,7 @@ if (main) {
         dbPath: process.env.GHUB_WORK_DB || undefined,
         ...(transportStateDir ? { transportStateDir } : {}),
         ...(transportCommands.length > 0 ? { transportCommands } : {}),
+        ...(changesWorkspace ? { changesWorkspace } : {}),
         ...(transport ? { transportAdapter: transport.adapter } : {}),
       });
     } catch (error) {

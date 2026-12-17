@@ -426,6 +426,8 @@ test('HARNESS-11: without a peer the capability read says unreachable and the co
       'session-prompt': 'unsupported',
       'session-cancel': 'unsupported',
       'session-answer': 'unsupported',
+      'session-start': 'unsupported',
+      'session-resume': 'unsupported',
     });
 
     const questions = await http(running.socketPath, '/api/transport/questions', {
