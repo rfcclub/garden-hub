@@ -1071,7 +1071,9 @@ test('MAIL-CDP-1: headless Chrome phone viewport (390x844) sign-in -> Mail -> se
 
     // Sign in via /auth form so browser holds the HttpOnly session cookie.
     await cdp.send('Page.navigate', { url: `${baseUrl}/auth` });
-    await cdp.waitForExpr(`Boolean(document.querySelector('input[type="password"], #auth-token'))`, 'auth form');
+    // The page script is `defer`: wait for `complete` so the submit handler is
+    // bound before the form is submitted.
+    await cdp.waitForExpr(`Boolean(document.querySelector('input[type="password"], #auth-token')) && document.readyState === 'complete'`, 'auth form');
     await cdp.evaluate(`(() => {
       const input = document.querySelector('#auth-token') || document.querySelector('input[type="password"]');
       input.value = ${JSON.stringify(token)};

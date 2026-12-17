@@ -766,8 +766,11 @@ test('REMOTE-AUTH-8: headless Chrome walkthrough: gate -> /auth sign-in -> HttpO
 
     // 2. Navigate to /auth and verify strict-CSP page renders
     await cdp.send('Page.navigate', { url: `${origin}/auth` });
+    // The page script is `defer`: it runs before the load event. Wait for
+    // `complete` so the submit handler is bound; a click that lands earlier is a
+    // native form submit that reloads the page and never shows the status.
     await cdp.waitForExpr(
-      `Boolean(document.getElementById('auth-token') && document.getElementById('auth-submit'))`,
+      `Boolean(document.getElementById('auth-token') && document.getElementById('auth-submit')) && document.readyState === 'complete'`,
       '/auth form ready',
     );
 
