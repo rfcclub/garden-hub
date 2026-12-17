@@ -1013,6 +1013,9 @@ export function projectSessions({
     const rankA = STATE_RANK.get(a.row.state) ?? UNRANKED;
     const rankB = STATE_RANK.get(b.row.state) ?? UNRANKED;
     if (rankA !== rankB) return rankA - rankB;
+    // An unidentified row (`id === null`) has no session identity and no
+    // `attention` axis, so it always sorts last within its rank (issue #140).
+    if ((a.row.id === null) !== (b.row.id === null)) return a.row.id === null ? 1 : -1;
     // The instant a rank is read by is not the same question in every rank. A
     // wait is read by how long it has waited, so the oldest wait is the most
     // urgent and reads first — a two-minute wait is not more urgent than a
@@ -1022,7 +1025,7 @@ export function projectSessions({
     let readByA = a.instant;
     let readByB = b.instant;
     let ascending = false;
-    if (a.row.attention.open && b.row.attention.open) {
+    if (a.row.attention?.open && b.row.attention?.open) {
       readByA = instantOf(a.row.attention.since);
       readByB = instantOf(b.row.attention.since);
       ascending = true;

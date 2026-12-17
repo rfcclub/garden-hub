@@ -1867,3 +1867,35 @@ test('SESSION-54: two declarations for one session cannot lose the wait, and are
   assert.equal(await harnessOf([{ id: 'r-1', harness: 'reasonix' }, { id: 'r-1' }]), 'Reasonix',
     'one declaration making no claim cannot erase the label the other proved');
 });
+
+test('SESSION-55: an unidentified record beside a stale session keeps the list readable and sorts last in its rank (#140)', async () => {
+  const { projectSessions, readSessions } = await import('./ghub-sessions.mjs');
+  const records = [
+    { instance_id: 'stale-a', type: 'HEARTBEAT', event_id: 'x', ts: iso(-40 * HOUR_MS) },
+    { type: 'HEARTBEAT', event_id: 'g', ts: iso(-10_000) },
+  ];
+
+  const page = projectSessions({
+    records,
+    observedAt: iso(0),
+    now: () => NOW,
+  });
+  assert.equal(page.complete, false);
+  assert.ok(page.incomplete_reasons.includes('missing-session-id'));
+  assert.deepEqual(
+    page.sessions.map((session) => session.state),
+    ['unknown', 'unknown'],
+  );
+  assert.notEqual(page.sessions[0].id, null, 'identified stale row sorts ahead of the unidentified row');
+  assert.equal(page.sessions[1].id, null, 'unidentified row sorts as the least legible row in its rank');
+
+  const sourcePage = await readSessions({
+    sessionSource: { id: 'reasonix', read: () => ({ observedAt: iso(0), records, sessions: [] }) },
+    now: () => NOW,
+  });
+  assert.equal(sourcePage.source, 'available');
+  assert.equal(sourcePage.complete, false);
+  assert.ok(sourcePage.incomplete_reasons.includes('missing-session-id'));
+  assert.equal(sourcePage.sessions.length, 2);
+  assert.equal(sourcePage.sessions[1].id, null);
+});
