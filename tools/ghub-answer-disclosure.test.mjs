@@ -265,3 +265,61 @@ test('DISCLOSURE-97-2: README names both layers and lists every transport route'
   assert.match(readme, /Writes\*\* \(`POST \/api\/transport\/commands`\) have no "when present"/);
   assert.match(readme, /A missing `Origin` is refused with `403`/);
 });
+
+test('execute refuses session-answer whenever capabilities() reports unsupported (#139)', async () => {
+  const headers = { authorization: `Bearer ${base.token}`, origin: 'http://127.0.0.1:47820' };
+  const hostHeader = '127.0.0.1:47820';
+
+  const makeStub = (over = {}) => {
+    let answered = false;
+    const stub = {
+      ...adapter,
+      pendingQuestions: () => [],
+      answerQuestion: () => {
+        answered = true;
+        return { ok: true };
+      },
+      ...over,
+    };
+    return { stub, wasAnswered: () => answered };
+  };
+
+  const declaresNothingMethods = { ...adapter.capabilities.methods };
+  delete declaresNothingMethods['session-answer'];
+
+  const cases = [
+    makeStub({ answerQuestion: undefined }),
+    makeStub({ pendingQuestions: undefined }),
+    makeStub({
+      capabilities: { ...adapter.capabilities, methods: { ...adapter.capabilities.methods, 'session-answer': false } },
+    }),
+    makeStub({ capabilities: { ...adapter.capabilities, methods: declaresNothingMethods } }),
+  ];
+
+  const dir = mkdtempSync(join(tmpdir(), 'answer-exec-parity-'));
+  try {
+    for (let i = 0; i < cases.length; i += 1) {
+      const { stub, wasAnswered } = cases[i];
+      const host = createTransportHost({
+        stateRoot: join(dir, `case-${i}`),
+        token: base.token,
+        adapter: stub,
+        enabledCommands: ['session-answer'],
+      });
+      assert.equal(host.capabilities().answer, 'unsupported');
+      await assert.rejects(
+        () => host.execute({
+          headers,
+          host: hostHeader,
+          commandId: `cmd-${i}`,
+          type: 'session-answer',
+          params: { questionId: 'q-1', optionId: 'allow-once' },
+        }),
+        (err) => err?.status === 503 && /cannot answer questions/i.test(err.message),
+      );
+      assert.equal(wasAnswered(), false, `adapter ${i} must not receive answerQuestion when unsupported`);
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

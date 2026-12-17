@@ -385,9 +385,10 @@ export function createTransportHost({
       return initial;
     }
     if (type === 'session-answer') {
-      if (typeof adapter.answerQuestion !== 'function') {
-        // The adapter is there but cannot answer: the same missing component as
-        // no adapter at all, from the caller's side (issue #86).
+      if (commandCapability('session-answer') === 'unsupported') {
+        // Gate execution on the exact same requirements as `capabilities()`
+        // (declared `session-answer`, `answerQuestion`, and `pendingQuestions`)
+        // so disclosure and execution never disagree (issue #139).
         fail(503, 'Transport adapter cannot answer questions');
       }
       const questionId = typeof params.questionId === 'string' ? params.questionId.trim() : '';
