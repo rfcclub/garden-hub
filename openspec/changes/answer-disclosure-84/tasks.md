@@ -19,51 +19,61 @@ failed in degraded mode: 0/5 scenarios covered, no
 `npm test` passed 722 and failed 22: existing suites include long Unix socket
 paths that fail with the session TMPDIR and a Chrome cleanup failure.
 
-## Task 6: contract alignment after review of #113 (issue #100)
+### Task 6: contract alignment for issue #100
 
-- [x] `capabilities()` reports `source` (`unavailable` for an unconfigured host
-  or no adapter; `available` otherwise) beside `answer`, the same vocabulary the
-  other transport reads use.
-- [x] A missing `capabilities.methods['session-answer']` declaration blocks
-  `available` exactly as an explicit `false` does; duck-typing no longer stands
-  in for a declaration.
-- [x] `tools/ghub-answer-disclosure.test.mjs` covers the missing-declaration
-  adapter and the `source` field at function level and over HTTP; the three
-  contract states were re-measured with a scratch script because `jsdom` (a
-  devDependency) is absent in this sandbox and the test file imports it.
-  `node --test tools/ghub-transport.test.mjs tools/ghub-transport-questions.test.mjs
-  tools/ghub-dashboard.test.mjs` passes 94/94.
-- [x] The seam's exported `TRANSPORT_METHODS` is the list `assertTransportAdapter`
-  enforces, so the export can no longer claim a requirement the validator
-  ignores. `pendingQuestions` is not in it: it is the optional half of
-  answering, and the host reports a missing one as `unsupported` (issue #100)
-  instead of refusing a seam-legal adapter. `TRANSPORT-3b` pins both halves.
+- [x] `capabilities()` requires all three halves before reporting `available`:
+  the adapter's `capabilities.methods['session-answer'] === true` declaration,
+  a callable `answerQuestion`, and a callable `pendingQuestions`. A missing or
+  `false` declaration is not a claim, so duck-typing beside a silent adapter no
+  longer produces `available` (#100 fix direction 2).
+- [x] `tools/ghub-transport-acp.mjs` declares `'session-answer': true` in
+  `ACP_METHODS`; it is peer-independent because the adapter exposes both halves
+  for every peer (#100 fix direction 3).
+- [x] `TRANSPORT_METHODS` is the one list `assertTransportAdapter` enforces, so
+  the export cannot claim a requirement the validator ignores. `pendingQuestions`
+  is deliberately absent: it is the optional half of answering, and the host
+  reports a missing one as `unsupported` instead of rejecting an adapter that
+  answers out of band (#100 fix direction 1).
+- [x] `tools/ghub-answer-disclosure.test.mjs` covers the reachable failure from
+  #100 — an adapter with `answerQuestion` but no `pendingQuestions` — plus an
+  explicit `false` declaration and an absent one (#100 fix direction 4).
+- [ ] `source` on the capability read is NOT added. #100 records it as out of
+  scope, and issue #97 settled the two vocabularies: `capabilities()` states
+  "can this host act" and keeps `unsupported` for an unconfigured host, while
+  `listQuestions()`/`listReceipts()` state "was this read available" with
+  `source: 'unavailable'`. Adding `source` here would re-open #97 and break
+  `DISCLOSURE-97-1`, which asserts the two-field shape.
 
-## Task 7: merge current main into the branch (2026-12-17)
+### Task 7: merge current main into the branch (2026-12-17)
 
-The branch was stale and conflicting: its earlier merge of `origin/main` had
+The branch was stale and conflicting. Its earlier merge of `origin/main` had
 dropped `permissionRequests`, `resolveCancels`, `settledCancels` and the
 per-peer `session-request-permission` declaration that #120 added, and had also
 removed the `session/prompt-failed` events and `isTurnInFlight()`. Those
 removals were never part of #100.
 
-- [x] Merged `origin/main` (`7fa73ed`) into the branch as a merge commit; the
-  only conflict was `tools/ghub-transport-host.mjs`.
-- [x] Resolution keeps main's file and applies only the #100 change on top:
-  `capabilities()` now reports `source` and requires the adapter's
-  `capabilities.methods['session-answer'] === true` declaration plus both
-  `answerQuestion` and `pendingQuestions` before reporting `available`, and
-  still reports `permissionRequests` from the `session-request-permission`
-  declaration.
-- [x] `tools/ghub-transport-acp.mjs` adds only `'session-answer': true` to
-  `ACP_METHODS`; `session-request-permission` stays conditional on
-  `peer.onRequest` (#120).
-- [x] `tools/ghub-transport.mjs` keeps the one-list validator change from
-  #100's earlier head; the cancel ledger, `resolveCancels`, and the ACP failure
-  events are main's and are untouched.
-- [x] `node --test tools/ghub-answer-disclosure.test.mjs
-  tools/ghub-transport.test.mjs tools/ghub-transport-questions.test.mjs`
-  passes 64/64; `npm test` passes 818/818 (the jsdom suite now runs here).
-- [x] The #110 disclosure test (`permission-request disclosure follows the peer
-  inbound-request handler, not answer availability`) is restored alongside the
-  #100 source test; both cover the merged contract.
+- [x] Merged `origin/main` (`012fdc8`) into the branch as a merge commit. At
+  that time main also carried #97's two-vocabulary decision, #102/#118's Orca
+  gate mapping with the split Node cases, and #127's fix for the
+  `REMOTE-AUTH-8` Chrome test.
+- [x] `tools/ghub-transport-host.mjs` is main's file with only the #100 gate
+  applied: main's two-field `{answer, permissionRequests}` shape is kept, and
+  `permissionRequests` still follows the per-peer `session-request-permission`
+  declaration. The cancel ledger and turn tracking are main's and untouched.
+- [x] `tools/ghub-answer-disclosure.test.mjs` is main's file with the #100
+  cases added to the `unsupported` case; main's split cases stay split so each
+  mapped scenario still cites a case about that scenario alone.
+- [x] `openspec/changes/answer-disclosure-84/specs/.../spec.md` keeps main's
+  five scenarios and states the #100 gate in `Unsupported`/`Disabled`/`Enabled`.
+  `.traceability.yaml` is main's (5 of 5 slugified ids); no scenario was added,
+  so no mapping changed. The separate `Provenance on the capability read`
+  requirement was dropped with `source`.
+- [x] README keeps main's "Two layers, two vocabularies" section verbatim and
+  the answer bullet now names all three conditions for `available`.
+- [x] Measured after the merge, on this worktree: `npm test` passes 902/902
+  (the Chrome `REMOTE-AUTH-8` walkthrough ran, it did not skip) and
+  `orca verify answer-disclosure-84` reports `Coverage: 100% (5/5)` and
+  `Verdict: PASS` — the gate run Task 5 could not complete here now completes.
+- [x] Each of #100's fix directions was checked by removing it and watching the
+  suite go red: dropping `'session-answer': true` from `ACP_METHODS` fails four
+  cases, and dropping the `pendingQuestions` gate fails the `unsupported` case.

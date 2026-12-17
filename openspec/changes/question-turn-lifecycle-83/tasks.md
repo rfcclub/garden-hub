@@ -80,3 +80,35 @@ Two claims in an earlier draft of this plan were aspirational, not true, and are
 corrected here rather than left standing: the README section was described as
 written when `README.md` was untouched, and a `.traceability.yaml` was listed
 that did not exist. Both are now real; the counts above are the measured ones.
+
+### Task 5: Orca evidence shape (issue #102)
+
+The change directory looked like a gate artefact but could never satisfy the
+gate: its traceability keys were short aliases (`turn-ends-normally`) while
+`readTestContract` derives mandatory ids as
+`slugify(requirementTitle + " " + scenarioTitle)`, and it dropped every mapping
+whose key was not mandatory. Every mapping was discarded, so the gate fell back
+to `tests/question-turn-lifecycle-83/<capability>/<id>.test.ts`, which does not
+exist. Even with the keys fixed the gate could not pass, because it executes
+vitest and the behaviour lives in `node:test`.
+
+- [x] `.traceability.yaml` keys are the exact slugified spec ids (10 of 10), and
+  two spec scenarios that share one Node case cite it separately.
+- [x] `tests/question-turn-lifecycle-83/specs/question-turn-lifecycle.test.ts`
+  gives each id one vitest assertion that runs the named Node case and checks
+  its TAP summary through the shared `tests/support/node-case.mjs` bridge, so a
+  renamed or missing case is an infrastructure failure, not a silent pass.
+- [x] `PERMISSION-1c` added: the "no session provenance" scenario asserts that
+  another session's turn ending leaves the question pending and answerable.
+  PERMISSION-1b covers attribution only; it did not pin the turn-ending side.
+- [x] `PERMISSION-20` (`restart-after-drop`) is deliberately **not** in
+  `.traceability.yaml`. It pins an implementation detail — `start()` clearing
+  `disconnected` — and has no counterpart scenario in
+  `specs/question-turn-lifecycle-83/spec.md`, which has exactly 10 scenarios.
+  The contract is derived from that spec, so a key with no spec id is silently
+  discarded; listing it would claim coverage the gate never reads. It still
+  runs, in `npm test`, as one of the 27 cases in
+  `tools/ghub-transport-questions.test.mjs`. Verified: spec scenario ids (10)
+  and traceability keys (10) are the same set, with no missing and no extra id.
+- [x] `orca verify question-turn-lifecycle-83` → 100% (10/10), PASS.
+- [x] `node --test tools/ghub-transport-questions.test.mjs` → 27/27 pass.

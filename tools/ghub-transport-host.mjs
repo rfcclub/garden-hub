@@ -542,35 +542,31 @@ export function createTransportHost({
 
   return {
     configured,
-    // `source` answers "was this read available", like every other transport
-    // read (`listReceipts`, `listQuestions`); `answer` answers "can this host
-    // act". An unconfigured host cannot be read, so its source is
-    // `unavailable`; a configured host is read successfully even when the
-    // answer it reports is `unsupported`.
-    capabilities: () => {
-      if (!configured || !adapter) {
-        return { source: 'unavailable', answer: 'unsupported', permissionRequests: 'unsupported' };
-      }
-      // The adapter's own declaration is the contract: `session-answer` that
-      // is absent or false means the adapter does not claim the method, and
-      // duck-typing a function beside it must not turn that into `available`.
-      // Answering needs both halves — asking for the question and answering it.
-      const declared = adapter.capabilities?.methods?.['session-answer'] === true;
-      const canAnswer = typeof adapter.answerQuestion === 'function';
-      const canAsk = typeof adapter.pendingQuestions === 'function';
-      return {
-        source: 'available',
-        answer: !declared || !canAnswer || !canAsk
-          ? 'unsupported'
-          : enabled.has('session-answer') ? 'available' : 'available-but-disabled',
-        // Receiving permission requests is a separate fact from answering
-        // them: the adapter must declare that its transport carries
-        // agent-initiated requests. An adapter can be answer-capable without
-        // that declaration.
-        permissionRequests: adapter.capabilities?.methods?.['session-request-permission'] === true
-          ? 'available' : 'unsupported',
-      };
-    },
+    // `capabilities()` answers "can this host act"; `listQuestions()` and
+    // `listReceipts()` answer "was this read available". An unconfigured host
+    // is therefore `unsupported` here and `source: 'unavailable'` there —
+    // different questions, deliberately different words. Neither is what an
+    // HTTP caller sees: the dashboard refuses an unconfigured host with 503
+    // before any of this runs (README, "Two layers, two vocabularies").
+    capabilities: () => ({
+      // `available` must mean the owner can answer a question, so it needs all
+      // three halves to hold together (issue #100): the adapter's own
+      // declaration, the method that answers, and the method that produces a
+      // question id to answer. A declaration that is absent or `false` is not a
+      // claim, so duck-typing a function beside a silent adapter cannot produce
+      // `available`.
+      answer: !configured
+        || adapter?.capabilities?.methods?.['session-answer'] !== true
+        || typeof adapter?.answerQuestion !== 'function'
+        || typeof adapter?.pendingQuestions !== 'function'
+        ? 'unsupported' : enabled.has('session-answer') ? 'available' : 'available-but-disabled',
+      // Receiving permission requests is a separate fact from answering them:
+      // the adapter must declare that its transport carries agent-initiated
+      // requests. An adapter can be answer-capable without that declaration.
+      permissionRequests: !configured
+        || adapter?.capabilities?.methods?.['session-request-permission'] !== true
+        ? 'unsupported' : 'available',
+    }),
     enabledCommands: [...enabled].sort(),
     execute,
     getReceipt,

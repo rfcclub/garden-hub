@@ -26,20 +26,6 @@ adapter SHALL NOT produce `available`, and neither SHALL an explicit `false`.
   enabled
 - **THEN** `answer` = `available`
 
-### Requirement: Provenance on the capability read
-
-The capability read SHALL report `source` alongside `answer`, using the same
-vocabulary as every other transport read: `source` answers "was this read
-available", `answer` answers "can this host act".
-
-#### Scenario: Unreadable host
-- **WHEN** the host is unconfigured or has no adapter
-- **THEN** `source` = `unavailable`
-
-#### Scenario: Readable host
-- **WHEN** the host is configured with an adapter
-- **THEN** `source` = `available`, whatever `answer` reports
-
 ### Requirement: Authenticated disclosure
 
 The capabilities route SHALL use the existing transport read authentication and

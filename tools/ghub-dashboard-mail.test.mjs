@@ -1071,7 +1071,9 @@ test('MAIL-CDP-1: headless Chrome phone viewport (390x844) sign-in -> Mail -> se
 
     // Sign in via /auth form so browser holds the HttpOnly session cookie.
     await cdp.send('Page.navigate', { url: `${baseUrl}/auth` });
-    await cdp.waitForExpr(`Boolean(document.querySelector('input[type="password"], #auth-token'))`, 'auth form');
+    // The page script is `defer`: wait for `complete` so the submit handler is
+    // bound before the form is submitted.
+    await cdp.waitForExpr(`Boolean(document.querySelector('input[type="password"], #auth-token')) && document.readyState === 'complete'`, 'auth form');
     await cdp.evaluate(`(() => {
       const input = document.querySelector('#auth-token') || document.querySelector('input[type="password"]');
       input.value = ${JSON.stringify(token)};
@@ -1079,8 +1081,15 @@ test('MAIL-CDP-1: headless Chrome phone viewport (390x844) sign-in -> Mail -> se
       form.requestSubmit ? form.requestSubmit() : form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
     })()`);
 
-    // Wait for dashboard redirect.
-    await cdp.waitForExpr(`Boolean(document.querySelector('.mobile-nav [data-go="mail"]'))`, 'dashboard mobile nav');
+    // Wait for dashboard redirect. The nav markup is static (`dashboard/index.html`
+    // ships the whole `.mobile-nav`), so its presence does not prove `app.js` has
+    // run. The click handler is bound in that deferred script (`app.js:618`), and a
+    // click on an unbound button is lost rather than queued. Wait for `aria-current`
+    // on the Floor button, which only `app.js` sets via `showView('floor')`.
+    await cdp.waitForExpr(
+      `Boolean(document.querySelector('.mobile-nav [data-go="mail"]')) && document.querySelector('[data-go="floor"]')?.getAttribute('aria-current') === 'page'`,
+      'dashboard mobile nav bound by app.js',
+    );
 
     // Open Mail view via mobile nav.
     await cdp.evaluate(`document.querySelector('.mobile-nav [data-go="mail"]').click()`);
