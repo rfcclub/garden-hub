@@ -268,6 +268,13 @@ test('HOST-14: the report names only what this host can answer', () => {
   assert.deepEqual(Object.keys(caps).sort(), ['answer', 'commands', 'interrupt', 'permissionRequests', 'policy', 'resume', 'start']);
 });
 
+test('HOST-14b: policy is unsupported when no adapter is configured, available with one', () => {
+  const without = createTransportHost({ token: TOKEN, stateRoot: configuredStateRoot('policy-caps-none'), enabledCommands: ['session-start'], now: () => NOW });
+  assert.equal(without.capabilities().policy, 'unsupported');
+  const withPeer = createTransportHost({ token: TOKEN, stateRoot: configuredStateRoot('policy-caps-peer'), enabledCommands: ['session-start'], adapter: fakeAdapter(), now: () => NOW });
+  assert.equal(withPeer.capabilities().policy, 'available');
+});
+
 // --- idempotency: replaying a start command returns the first receipt ------
 
 test('HOST-15: replaying a start command returns the first receipt', async () => {

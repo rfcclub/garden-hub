@@ -656,7 +656,7 @@ export function createTransportHost({
         interrupt: commands['session-cancel'],
         // The policy layer is this host's own: it exists whenever the host is
         // configured, because a refusal is what it can always honour.
-        policy: configured ? 'available' : 'unsupported',
+        policy: configured && adapter ? 'available' : 'unsupported',
         // Kept for #84's contract; derived from the same rule as
         // `commands['session-answer']` so the two cannot disagree.
         answer: commands['session-answer'],
