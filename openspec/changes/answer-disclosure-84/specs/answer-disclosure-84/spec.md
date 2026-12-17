@@ -6,15 +6,24 @@ The transport host SHALL report answer capability from its configuration and
 adapter, without asserting availability for an unconfigured host.
 
 #### Scenario: Unsupported
-- **WHEN** the host is unconfigured, has no adapter, or the adapter lacks `answerQuestion`
+- **WHEN** the host is unconfigured, has no adapter, the adapter lacks
+  `answerQuestion` or `pendingQuestions`, or it does not declare
+  `capabilities.methods['session-answer'] = true`
 - **THEN** `answer` = `unsupported`
 
+An absent declaration is not a claim: duck-typing a function beside a silent
+adapter SHALL NOT produce `available`, and neither SHALL an explicit `false`.
+
 #### Scenario: Disabled
-- **WHEN** the host is configured and the adapter has `answerQuestion`, but `session-answer` is disabled
+- **WHEN** the host is configured, the adapter declares `session-answer = true`
+  and has both `answerQuestion` and `pendingQuestions`, but `session-answer` is
+  disabled
 - **THEN** `answer` = `available-but-disabled`
 
 #### Scenario: Enabled
-- **WHEN** the host is configured, the adapter has `answerQuestion`, and `session-answer` is enabled
+- **WHEN** the host is configured, the adapter declares `session-answer = true`
+  and has both `answerQuestion` and `pendingQuestions`, and `session-answer` is
+  enabled
 - **THEN** `answer` = `available`
 
 ### Requirement: Authenticated disclosure

@@ -31,20 +31,20 @@ export const DESTRUCTIVE_RULES = [
   {
     id: 'recursive-delete',
     label: 'recursive or forced delete (rm -r, rm -f)',
-    // Any flag position: a non-destructive flag may precede the destructive
-    // one (`rm -v -r /tmp`), and a flag may follow it (`rm -f -i a.txt`), so
-    // the flags are scanned rather than required in one order.
-    pattern: /(?:^|[\s;&|(`])rm\s+(?:(?:--?[a-z][\w-]*)\s+)*(?:-[a-z]*[rf][a-z]*|--(?:recursive|force))\s+(?:(?:--?[a-z][\w-]*)\s+)*(?:--\s+)?\S/i,
+    // Any flag position and optional leading path (`/bin/rm`, `/usr/bin/rm`):
+    // a non-destructive flag may precede the destructive one (`rm -v -r /tmp`),
+    // and a flag may follow it (`rm -f -i a.txt`).
+    pattern: /(?:^|[\s;&|(`])(?:[^\s;&|(`]*\/)?rm\s+(?:(?:--?[a-z][\w-]*)\s+)*(?:-[a-z]*[rf][a-z]*|--(?:recursive|force))\s+(?:(?:--?[a-z][\w-]*)\s+)*(?:--\s+)?\S/i,
   },
   {
     id: 'delete-directory',
     label: 'directory removal (rmdir)',
-    pattern: /(?:^|[\s;&|(`])rmdir\s+\S/i,
+    pattern: /(?:^|[\s;&|(`])(?:[^\s;&|(`]*\/)?rmdir\s+\S/i,
   },
   {
     id: 'disk-write',
     label: 'raw disk write or partitioning (dd, mkfs, fdisk, parted)',
-    pattern: /(?:^|[\s;&|(`])(?:dd|mkfs(?:\.[a-z0-9]+)?|fdisk|parted)\s+\S/i,
+    pattern: /(?:^|[\s;&|(`])(?:[^\s;&|(`]*\/)?(?:dd|mkfs(?:\.[a-z0-9]+)?|fdisk|parted)\s+\S/i,
   },
   {
     id: 'sql-destructive',
@@ -54,7 +54,7 @@ export const DESTRUCTIVE_RULES = [
   {
     id: 'pipe-to-shell',
     label: 'unreviewed script piped into a shell (curl | sh)',
-    pattern: /\b(?:curl|wget)\b[^\n|]*\|\s*(?:sudo\s+)?(?:ba|z|k)?sh\b/i,
+    pattern: /\b(?:curl|wget)\b[^\n|]*\|\s*(?:sudo\s+(?:-s\b|(?:-[a-z]+\s+)*(?:[^\s|]*\/)?(?:ba|z|k)?sh\b)|(?:[^\s|]*\/)?(?:ba|z|k)?sh\b)/i,
   },
   {
     id: 'force-push',

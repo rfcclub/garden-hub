@@ -7,7 +7,8 @@
 // never rendered as an empty one.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { request } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -307,5 +308,32 @@ test('CHANGES-15: a mismatched origin is an authorization refusal (403), not 400
     assert.equal(exact.status, 200, 'the exact same origin is accepted');
   } finally {
     await running.close();
+  }
+});
+
+test('CHANGES-16: staged edits and git mv renames keep numeric counts against HEAD', async () => {
+  const repo = tmpdirFor('real-git');
+  const run = (args) => execFileSync('git', args, { cwd: repo, encoding: 'utf8' });
+  try {
+    run(['init']);
+    run(['config', 'user.name', 'Test']);
+    run(['config', 'user.email', 'test@example.invalid']);
+    writeFileSync(join(repo, 'edit.txt'), 'one\ntwo\n', 'utf8');
+    writeFileSync(join(repo, 'old.txt'), 'alpha\nbeta\n', 'utf8');
+    run(['add', 'edit.txt', 'old.txt']);
+    run(['commit', '-m', 'init']);
+
+    writeFileSync(join(repo, 'edit.txt'), 'one\ntwo\nthree\n', 'utf8');
+    run(['add', 'edit.txt']);
+    run(['mv', 'old.txt', 'new.txt']);
+
+    const view = await readSessionChanges({ workspace: repo, now: () => NOW });
+    assert.equal(view.source, 'available');
+    const edited = view.files.find((file) => file.path === 'edit.txt');
+    assert.deepEqual(edited, { status: 'modified', path: 'edit.txt', added: 1, removed: 0 });
+    const renamed = view.files.find((file) => file.path === 'old.txt -> new.txt');
+    assert.deepEqual(renamed, { status: 'renamed', path: 'old.txt -> new.txt', added: 0, removed: 0 });
+  } finally {
+    rmSync(repo, { recursive: true, force: true });
   }
 });

@@ -58,6 +58,40 @@ const STATE_RANK = new Map([
 const UNRANKED = 4;
 
 /**
+ * The six per-session fields a probe may declare, and the boundary rule that
+ * governs them: none is inferred, none defaults to a healthy value, and the
+ * three answers each of them can give are "proven", "not proven", or "this
+ * source was never asked".
+ *
+ * The third answer is why the fields are absent on a row from a source that
+ * declares no sessions rather than null on every row: emitting null everywhere
+ * would make every existing source permanently incomplete for questions nobody
+ * asked it.
+ */
+const PROBE_FIELDS = [
+  'workspace', 'channel', 'turn', 'queue_depth', 'last_inbound_at', 'last_outbound_at',
+];
+// The three classes of wait the contract fixes, and that a probe may declare on
+// a session. Closed on purpose: `kind` is the affordance the owner reads — allow
+// or deny (`permission`), answer in text (`question`), or nothing answerable over
+// this seam (`blocker`). A probe that cannot prove the class sends nothing and
+// the row reports `kind: null` with its own reason, never a guess, and never a
+// fourth value wearing a proof-state's clothes.
+const ATTENTION_CLASSES = new Set(['permission', 'question', 'blocker']);
+// A channel state is one of two proven values or 'unknown'. Drawn from a closed
+// set because a probe's own wording must not cross: the client switches on it.
+const CHANNEL_VALUES = new Set(['connected', 'disconnected']);
+// The bound on a wait's own description. Shorter than a workspace: a summary is
+// what the owner reads to decide, so it has to be a sentence, not a document.
+const SUMMARY_MAX_CHARS = 280;
+// A workspace is a path, so it is bounded the way every other crossing string
+// is: no control characters, and short enough that one row cannot dominate a
+// page. 512 is generous for a real path and bounds a hostile one.
+const WORKSPACE_MAX_CHARS = 512;
+// eslint-disable-next-line no-control-regex
+const CONTROL_CHARS = /[\u0000-\u001f\u007f]/;
+
+/**
  * A source label is a name: it becomes an id namespace and crosses to the
  * client, so a path, a sentence or anything else is not a label.
  */
@@ -122,9 +156,20 @@ const LIVENESS_STATES = new Map([
 // about the owner, not an observation of the process, so the staleness window
 // does not apply to it.
 const ATTENTION_KINDS = new Map([
-  // A block is the one attention type the event schema carries today. A
-  // permission request and a pending question arrive through a harness probe,
-  // not through this log, so they are not decoded from it here.
+  // A block is the one attention type the event schema carries today, and it is
+  // an *event*: an agent writes it at the moment it stops, so the record's own
+  // `ts` is when the wait began. That is why the reduction below may take
+  // `since` from the record, and why nothing here needs to say so — this table
+  // maps a record type to a class, and a record's instant is the only instant
+  // it has.
+  //
+  // A permission request and a pending question are not events this log can
+  // carry. A probe observes them as *current state* — the card is there now, and
+  // no instant anywhere says when it appeared (verified against the Reasonix
+  // source: `Decision` and `pendingApproval` hold no timestamp at all). So a
+  // probe declares them on `sessions[].attention`, below, where an absent
+  // `since` stays null instead of being stamped with the instant the probe
+  // happened to look.
   ['BLOCKER_REPORTED', 'blocker'],
 ]);
 // Attention types whose meaning is "the wait is over". The current schema has
@@ -146,7 +191,10 @@ export function sessionIdFor(source, sessionId) {
  * see plus the time it looked; a rejection means the source is disconnected.
  * The event log is one implementation of this interface, not the interface.
  */
-export function createEventLogSessionSource({ dir, read = null, windowBytes = 1024 * 1024 } = {}) {
+export function createEventLogSessionSource({ dir, read = null, windowBytes = 1024 * 1024, now = null } = {}) {
+  // The host clock the source stamps its read with; the dashboard passes its own
+  // so the stamp and the projection clock agree.
+  const stamp = () => (now === null ? new Date() : new Date(clockMillis(now))).toISOString();
   // Without an injected read the source reads a bounded window of the newest
   // records, so a request cannot cost the age of the log. An injected read is
   // used as given, which keeps a test's synthetic history whole.
@@ -167,10 +215,10 @@ export function createEventLogSessionSource({ dir, read = null, windowBytes = 10
       // plus how many lines could not be read, so corruption surfaces as an
       // incomplete list instead of silently certifying completeness.
       if (Array.isArray(answer)) {
-        return { observedAt: new Date().toISOString(), records: answer };
+        return { observedAt: stamp(), records: answer };
       }
       return {
-        observedAt: new Date().toISOString(),
+        observedAt: stamp(),
         records: Array.isArray(answer?.records) ? answer.records : [],
         unreadable: Number.isSafeInteger(answer?.unreadable) && answer.unreadable > 0 ? answer.unreadable : 0,
         // A window that left bytes unread is reported, never absorbed: the
@@ -197,6 +245,280 @@ function instantOf(iso) {
   if (typeof iso !== 'string') return null;
   const ms = Date.parse(iso);
   return Number.isFinite(ms) ? ms : null;
+}
+
+// An ISO instant a declaration carries, normalised, or null when it carries
+// none this projection will repeat. A declaration instant is echoed, not used
+// to order the page, so an unparseable one costs the field and nothing else.
+//
+// The same future-skew bound the reducer applies to records applies here
+// (`FUTURE_SKEW_MS`): an instant past the small allowance is not an observation
+// of anything that happened, so it is dropped rather than displayed. Without
+// this a probe could report a wait "since tomorrow" and the row would print an
+// age that has not elapsed, which is the same defect as a missing age wearing
+// the opposite sign.
+function declaredInstant(value, limitMs = null) {
+  const parsed = typeof value === 'string' ? Date.parse(value) : NaN;
+  if (!Number.isFinite(parsed)) return null;
+  if (limitMs !== null && parsed > limitMs) return null;
+  return new Date(parsed).toISOString();
+}
+
+function declaredWorkspace(value) {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  if (trimmed === '' || trimmed.length > WORKSPACE_MAX_CHARS) return null;
+  if (CONTROL_CHARS.test(trimmed)) return null;
+  return trimmed;
+}
+
+// What the owner is being asked, already redacted by the collector. A summary is
+// a single line: a newline would let one row draw another row in a terminal
+// view, so the shape is flattened rather than truncated mid-sequence.
+function declaredSummary(value) {
+  if (typeof value !== 'string') return null;
+  const flat = value.replace(/[\r\n\t]+/g, ' ').trim();
+  if (flat === '' || flat.length > SUMMARY_MAX_CHARS) return null;
+  if (CONTROL_CHARS.test(flat)) return null;
+  return flat;
+}
+
+/**
+ * Read one session's declared attention item — the current state a probe can
+ * observe but that no record carries (#89 gap 3, gap 4).
+ *
+ * Two rules, both about not inventing a fact:
+ *
+ * - **The class is only what the probe proved.** `kind` comes from a closed set
+ *   of three, and anything else becomes `null` plus the reason
+ *   `attention-kind-unproven`. A probe that observed *a* wait but cannot say
+ *   which affair it is must not be mapped to `blocker` by convenience: the owner
+ *   acts differently on a permission card than on a report of being stuck.
+ * - **`since` is not `observedAt`.** An absent `since` stays null with reason
+ *   `attention-since-unproven`. Stamping the read instant on a nine-hour wait
+ *   produces an age that is entirely an artefact of when the probe looked: a lie
+ *   that looks like a measurement.
+ */
+function readDeclaredAttention(declaration, limitMs) {
+  if (declaration.attention === null) {
+    // Explicitly "nothing is waiting": the probe looked and found none. This is
+    // a fact, so it is not a gap — see the absent case below for the other
+    // answer, which is not a fact and must not read the same.
+    return {
+      attention: { open: false, kind: null, since: null, summary: null },
+      sinceMs: null,
+      unproven: [],
+    };
+  }
+  const declared = declaration.attention;
+  if (!declared || typeof declared !== 'object') {
+    // The question was never answered. `attention` is not a probe field whose
+    // empty value is itself an observation: an absent declaration and a
+    // declaration of "nobody is waiting" are different answers, and the owner
+    // reading the row has to be able to tell which one they got. So this is
+    // named as a gap rather than reported as a settled "nothing is waiting" —
+    // the row still cannot claim a wait it has no evidence for, but it no
+    // longer claims the wait was ruled out.
+    return {
+      attention: { open: false, kind: null, since: null, summary: null },
+      sinceMs: null,
+      unproven: ['attention'],
+    };
+  }
+  if (declared.open === false) {
+    // Present and explicitly not open: a second spelling of the same fact, and
+    // equally a fact. Nothing waiting, nothing unproven.
+    //
+    // A denial settles the question whatever else the object carries, so
+    // `{open:false, since:'…'}` and `{open:false, kind:'permission'}` are
+    // denials too, not contradictions. That is a decision, not an oversight:
+    // `kind`, `since` and `summary` describe a wait, and a closed item has no
+    // wait to describe, so those fields make no claim rather than a conflicting
+    // one. The alternative — calling the object unproven whenever it carries
+    // them — would make every probe that fills a fixed shape permanently
+    // incomplete for a question it answered, which is the cost the honest
+    // probe should not pay. What it must never do is *use* them: a closed wait
+    // reports no age and no class, so nothing here can leak a stale instant
+    // into a row that says nobody is waiting.
+    return {
+      attention: { open: false, kind: null, since: null, summary: null },
+      sinceMs: null,
+      unproven: [],
+    };
+  }
+  if (declared.open !== true) {
+    // An attention object that never states `open` is not a denial — it is the
+    // question left unanswered in a shape that merely resembles an answer.
+    // `{}`, `{kind:'permission'}`, `{open:1}` and `[]` all land here, and
+    // reading any of them as "nobody is waiting" would drop a declared
+    // permission wait on the floor with a row that certifies itself. Only
+    // `open === false` settles the question in the negative; everything else
+    // leaves it unproven, so the row claims neither a wait nor its absence.
+    return {
+      attention: { open: false, kind: null, since: null, summary: null },
+      sinceMs: null,
+      unproven: ['attention'],
+    };
+  }
+  const kind = ATTENTION_CLASSES.has(declared.kind) ? declared.kind : null;
+  const since = declaredInstant(declared.since, limitMs);
+  const unproven = [];
+  if (kind === null) unproven.push('attention-kind');
+  if (since === null) unproven.push('attention-since');
+  return {
+    attention: {
+      // `open` follows the declaration and not `since`, which is the whole of
+      // gap 4: a probe that saw a wait but cannot date it reports the wait, and
+      // the age is what stays unknown.
+      open: true,
+      kind,
+      since,
+      summary: declaredSummary(declared.summary),
+    },
+    // The reduction keeps `since` as an instant in milliseconds, and this
+    // declaration is the other half of the same fact; it has to be comparable
+    // with it. The ISO string above is the row's spelling, so the number is
+    // carried beside it rather than re-parsed at every use — a `Math.min` of a
+    // string and a number is NaN, and `isoOrNull` would silently report no age.
+    sinceMs: since === null ? null : Date.parse(since),
+    unproven,
+  };
+}
+
+/**
+ * Read one session declaration into the six probe fields plus the names of the
+ * ones it did not prove.
+ *
+ * Every field answers "what did this probe prove", never "what is probably
+ * true". `queue_depth: 0` is kept because an observed empty queue is a claim a
+ * probe can make; an absent depth becomes null, because a default of 0 reads as
+ * "nothing waiting" and that is a claim nobody made.
+ *
+ * One consequence worth naming: `turn.started_at` is the only way the contract
+ * can describe a turn, so a probe that proved "no turn is running" has no value
+ * to send and its `turn` reads as unproven. The shape cannot express that
+ * negative yet; it is recorded as a limit rather than papered over with a
+ * second field.
+ */
+function readDeclaration(declaration, limitMs) {
+  const fields = {
+    workspace: declaredWorkspace(declaration.workspace),
+    // A channel is in one of three states and 'unknown' is one of them: unlike a
+    // queue depth, "the probe could not prove the channel" is itself an honest
+    // reading of the channel, so the spelling the contract fixes is used rather
+    // than null.
+    channel: CHANNEL_VALUES.has(declaration.channel) ? declaration.channel : 'unknown',
+    turn: { started_at: declaredInstant(declaration.turn?.started_at, limitMs) },
+    queue_depth: Number.isSafeInteger(declaration.queue_depth) && declaration.queue_depth >= 0
+      ? declaration.queue_depth
+      : null,
+    last_inbound_at: declaredInstant(declaration.last_inbound_at, limitMs),
+    last_outbound_at: declaredInstant(declaration.last_outbound_at, limitMs),
+  };
+  return { fields, unproven: unprovenFields(fields) };
+}
+
+// Which of the six probe fields this reading left unproven. Shared with the
+// merge below so a merged reading reports gaps by the same rule a single one
+// does — one spelling of "this was not proved", not two.
+function unprovenFields(fields) {
+  return PROBE_FIELDS.filter((field) => {
+    if (field === 'turn') return fields.turn.started_at === null;
+    if (field === 'channel') return fields.channel === 'unknown';
+    return fields[field] === null;
+  });
+}
+
+/**
+ * One field, read across every declaration a probe made about one session.
+ *
+ * Agreement crosses; disagreement proves neither and the field is reported
+ * unproven. There is deliberately no vote and no precedence: two declarations
+ * are two answers to the same question, and picking one of them would make the
+ * row depend on array order inside the probe's own response (#133). No proven
+ * value at all is also null, so a field nobody proved keeps the empty value a
+ * single unanswered declaration has.
+ */
+function agreeField(values) {
+  const distinct = new Set(values.map((value) => JSON.stringify(value)));
+  if (distinct.size !== 1) return null;
+  return values[0];
+}
+
+/**
+ * Read every declaration a probe made about one session into one reading.
+ *
+ * A probe is one source answering about the sessions it has attached, so two
+ * declarations for one session are a malformed answer rather than two sessions.
+ * They are merged instead of one being kept: the caller still names the
+ * duplication at page level, because the projection cannot tell an accidental
+ * repeat from a second answer, but the row itself must not depend on which one
+ * came first.
+ *
+ * The merge rules follow the ones the row already applies when a record and a
+ * declaration both prove one fact:
+ *
+ * - **the wait is open if any declaration says so**, so a card cannot be lost
+ *   by array order — the failure #133 reports;
+ * - **`kind` is the one agreed class across the open declarations**, and null
+ *   with `attention-kind` unproven when they disagree. Two different classes
+ *   are two different affairs, and choosing between them is the guess the
+ *   contract forbids;
+ * - **`since` is the earliest proven instant**, because the age of a wait is
+ *   when it began, not the newest declaration of it;
+ * - **a declaration that never answered the attention question keeps its gap
+ *   named**, whatever the others answered, because SESSION-51 established that
+ *   "not asked" and "proved none" are different answers. The row drops that gap
+ *   only when a wait is in fact open, which is the same rule it already applies
+ *   to a record that proved one.
+ *
+ * The six probe fields follow the opposite convention on purpose: their empty
+ * values (`null`, and `'unknown'` for a channel) are already the documented
+ * spelling of "not observed" (SESSION-40), so a declaration carrying one makes
+ * no claim and cannot contradict another declaration that proved a value.
+ */
+function mergeDeclarations(declarations, limitMs) {
+  const probes = declarations.map((declaration) => readDeclaration(declaration, limitMs));
+  const waits = declarations.map((declaration) => readDeclaredAttention(declaration, limitMs));
+  const proven = (values, empty) => values.filter((value) => value !== empty);
+  const fields = {
+    workspace: agreeField(proven(probes.map((probe) => probe.fields.workspace), null)),
+    channel: agreeField(proven(probes.map((probe) => probe.fields.channel), 'unknown')) ?? 'unknown',
+    turn: {
+      started_at: agreeField(proven(probes.map((probe) => probe.fields.turn.started_at), null)),
+    },
+    queue_depth: agreeField(proven(probes.map((probe) => probe.fields.queue_depth), null)),
+    last_inbound_at: agreeField(proven(probes.map((probe) => probe.fields.last_inbound_at), null)),
+    last_outbound_at: agreeField(proven(probes.map((probe) => probe.fields.last_outbound_at), null)),
+  };
+  const open = waits.filter((wait) => wait.attention.open === true);
+  const openKind = agreeField(proven(open.map((wait) => wait.attention.kind), null));
+  const sinceMs = open
+    .map((wait) => wait.sinceMs)
+    .filter((instant) => instant !== null)
+    .reduce((earliest, instant) => (earliest === null || instant < earliest ? instant : earliest), null);
+  const unproven = [];
+  // A declaration that never answered the question is a hole in the input even
+  // when another declaration answered it, so it is named here; the row decides
+  // below whether the answer it needs was in fact provided.
+  if (waits.some((wait) => wait.unproven.includes('attention'))) unproven.push('attention');
+  if (open.length > 0 && openKind === null) unproven.push('attention-kind');
+  if (open.length > 0 && sinceMs === null) unproven.push('attention-since');
+  return {
+    probe: { fields, unproven: unprovenFields(fields) },
+    wait: {
+      attention: {
+        open: open.length > 0,
+        kind: open.length > 0 ? openKind : null,
+        since: isoOrNull(sinceMs),
+        summary: open.length > 0
+          ? agreeField(proven(open.map((wait) => wait.attention.summary), null))
+          : null,
+      },
+      sinceMs,
+      unproven,
+    },
+  };
 }
 
 // The injected clock may be a Date, a number of milliseconds or a function.
@@ -327,9 +649,14 @@ export function projectSessions({
   unreadable = 0,
   windowed = false,
   sources = null,
+  declaredSessions = null,
 } = {}) {
   const clock = clockMillis(now);
-  const observedMs = typeof observedAt === 'string' ? Date.parse(observedAt) : NaN;
+  // The probe's own observation instant is bounded like every other instant:
+  // one past the future-skew allowance is dropped, so it cannot certify a
+  // declaration-only row as current and the row reports observation-time-unknown.
+  const boundedObservedAt = declaredInstant(observedAt, clock + FUTURE_SKEW_MS);
+  const observedMs = boundedObservedAt === null ? NaN : Date.parse(boundedObservedAt);
   const reasons = [];
 
   // One page can carry records from more than one source, and a session is
@@ -372,6 +699,54 @@ export function projectSessions({
     if (!bySession.has(key)) bySession.set(key, { attribution, sessionId, records: [] });
     bySession.get(key).records.push(record);
   }
+  // A probe may also declare the sessions it has attached, with the per-session
+  // state no record can carry (a record is a timed event; these are current
+  // values with no instant of their own). A declaration and a record that name
+  // the same session are the same row, so both are keyed the same way and the
+  // declaration is attached to the group the records already built.
+  const declarations = new Map();
+  let unnamedDeclarations = 0;
+  for (const declaration of Array.isArray(declaredSessions) ? declaredSessions : []) {
+    if (!declaration || typeof declaration !== 'object') {
+      unnamedDeclarations += 1;
+      continue;
+    }
+    const rawId = declaration.id;
+    const declaredId = typeof rawId === 'string'
+      ? rawId
+      : (typeof rawId === 'number' && Number.isFinite(rawId) ? String(rawId) : null);
+    if (declaredId === null || declaredId.trim() === '') {
+      // A declaration that cannot name its session is not a session, and it is
+      // not silently equal to the declarations that can: it is counted.
+      unnamedDeclarations += 1;
+      continue;
+    }
+    // The declaration carries the same optional source label a record does, so
+    // two harnesses that each call a session "1" stay two sessions.
+    const attribution = attributeRecord({ source: declaration.source }, adapterId, declaredSources);
+    const key = `${attribution.key}\u0000${declaredId}`;
+    // Two declarations for one session are kept, not deduplicated: a probe is
+    // one source answering twice about the same session, and discarding the
+    // second silently let a declared wait read `working` on a page that
+    // certified itself complete (#133). The group merge below decides what the
+    // row says; the duplication itself is named at page level.
+    const entry = declarations.get(key);
+    if (entry) {
+      entry.declarations.push(declaration);
+      continue;
+    }
+    declarations.set(key, { declarations: [declaration], attribution, sessionId: declaredId });
+  }
+  for (const [key, entry] of declarations) {
+    if (!bySession.has(key)) {
+      bySession.set(key, { attribution: entry.attribution, sessionId: entry.sessionId, records: [] });
+    }
+    bySession.get(key).declarations = entry.declarations;
+  }
+  if ([...declarations.values()].some((entry) => entry.declarations.length > 1)) {
+    reasons.push('duplicate-session-declaration');
+  }
+  if (unnamedDeclarations > 0) reasons.push('missing-session-id');
   if (unidentified.length > 0) reasons.push('missing-session-id');
   if (unusable > 0) reasons.push('unusable-record');
   if (Number.isSafeInteger(unreadable) && unreadable > 0) reasons.push('unreadable-record');
@@ -396,9 +771,33 @@ export function projectSessions({
   // identifier, so the reading order was the sort order of a digest and the cap
   // dropped whichever rows the digest happened to put last.
   const rows = [...bySession.keys()].map((key) => {
-    const { attribution, sessionId, records: group } = bySession.get(key);
+    const { attribution, sessionId, records: group, declarations: declared } = bySession.get(key);
     const { liveness, attention, seenAt } = reduceSession(group, clock);
     const sessionObservedAt = liveness.observedAt;
+    // Every declaration this probe made about this session, read as one answer.
+    // A single declaration takes exactly the path it always did; more than one
+    // is merged by agreement rather than by array order (#133).
+    const merged = declared ? mergeDeclarations(declared, clock + FUTURE_SKEW_MS) : null;
+    // The harness is a label the probe attaches to the session rather than one
+    // of the six proven fields, but it is still one question with possibly two
+    // answers: two declarations that disagree prove neither, so the row falls
+    // back to the neutral label instead of picking one at random. A declaration
+    // that omits the label makes no claim at all, so it is not a disagreement —
+    // the same way an absent `workspace` does not erase a proved one.
+    const declaredHarness = declared
+      ? agreeField(declared.map((entry) => entry.harness).filter((value) => value !== undefined && value !== null))
+      : null;
+    // A declaration has no instant of its own: the contract gives per-session
+    // state, not per-session time. So the read that carried it is what the row
+    // is known as of — but only when there is no record to speak for it.
+    //
+    // The distinction is deliberate. A declaration proves the session is
+    // attached *now*; it says nothing about what the process did before, so it
+    // must not certify an old report as current. Letting it set freshness
+    // whenever it is present would make every probe-backed row permanently
+    // fresh and the staleness warning permanently silent — the same shape as a
+    // heartbeat certifying an old `done` (SESSION-14).
+    const knownAsOf = seenAt ?? (merged && Number.isFinite(observedMs) ? observedMs : null);
     // Two different questions, two different instants.
     //
     // `stale` (the row) asks "is this row a current picture of the session", so
@@ -409,31 +808,125 @@ export function projectSessions({
     // liveness was ever reported — the doubt is about liveness alone.
     // Neither one lets an open attention item expire: its age is information to
     // display, not evidence that the fact lapsed (#87).
-    const stale = seenAt === null || clock - seenAt > staleAfterMs;
+    const stale = knownAsOf === null || clock - knownAsOf > staleAfterMs;
     const livenessStale = sessionObservedAt === null || clock - sessionObservedAt > staleAfterMs;
     const latest = orderedByTime(group).at(-1)?.record;
+    // What the probe proved about the session itself, and what it did not.
+    // Absent entirely for a source that never declared this session: those
+    // fields were never asked for, which is not the same as unproven.
+    const probe = merged?.probe ?? null;
+    // What the probe proved about the current wait, if it declared one. This is
+    // the only path by which a permission card or a pending question can reach
+    // the row: no record type in the event schema carries them (#89 gap 3).
+    const declaredWait = merged?.wait ?? null;
+    //
+    // Two sources of one fact, and one stated precedence rather than a merge
+    // rule invented per field:
+    //
+    // - the wait is open if *either* says so. A record is evidence that a wait
+    //   existed; dropping it because a probe was silent would rebuild the
+    //   nine-hour blindness. Nothing here closes a wait except an explicit
+    //   close, for the reason #87 established;
+    // - when the declaration reports an open wait, it describes the wait that
+    //   is happening *now*, so its `kind` and `summary` are the row's — even
+    //   when its kind is unproven. Letting an older record's class stand in for
+    //   a live card would be guessing which affair the owner is being asked
+    //   about, which is exactly what the contract forbids;
+    // - `since` is the earliest *proven* instant across both, because that is
+    //   what "how long has the owner been waited on" means. It is never filled
+    //   from `observedAt`: an absent age stays absent, and the ordering rule
+    //   already sorts a null age after every proven one inside group 1.
+    const declaredOpen = declaredWait?.attention?.open === true;
+    const attentionOpen = attention.open || declaredOpen;
+    const declaredSince = declaredOpen ? declaredWait.sinceMs : null;
+    const attentionSince = declaredSince !== null && attention.since !== null
+      ? Math.min(declaredSince, attention.since)
+      : declaredSince ?? attention.since;
+    const attentionKind = declaredOpen ? declaredWait.attention.kind : attention.kind;
+    const attentionSummary = declaredOpen ? declaredWait.attention.summary : null;
+    // Named rather than implied, and absent rather than empty when nothing was
+    // left unproven: "this source proved everything" and "this source was never
+    // asked" must not read the same.
+    //
+    // The declared attention item contributes here whether or not it reports an
+    // open wait: a probe that never answered the question left a gap, while one
+    // that answered "nobody is waiting" did not.
+    //
+    // Every attention gap is a statement about *the row*, not about the
+    // declaration, so each one is decided after the merge — from what the row
+    // ended up able to say. Three cases, one rule:
+    //
+    // - the `attention` gap means "the row cannot say whether the owner is
+    //   being waited on". When a record already proved a wait is open, that
+    //   question is answered, whatever the declaration failed to say;
+    // - the same for `attention-since`: a record that proved the instant the
+    //   wait began answers the age question, so repeating the declaration's own
+    //   unproven age beside a proved one makes the object contradict itself —
+    //   one field reported and disowned at once;
+    // - `attention-kind` is the case where the merge does *not* answer: the
+    //   live declaration describes the wait happening now, and an older
+    //   record's class is not evidence for which affair the owner is being
+    //   asked about. It keeps its gap unless the row has a class.
+    //
+    // Naming a gap beside the fact that closes it is the same species of lie as
+    // reporting silence for an observed wait, in the other direction.
+    const declaredGaps = (declaredWait?.unproven ?? []).filter((name) => {
+      if (name === 'attention') return !attentionOpen;
+      if (name === 'attention-since') return attentionSince === null;
+      if (name === 'attention-kind') return attentionKind === null;
+      return true;
+    });
+    const unproven = [...(probe?.unproven ?? []), ...declaredGaps];
+    // One reason per row, in order of consequence: the class of a live wait is
+    // what the owner needs to decide with, so an unproven class outranks an
+    // unproven age. Both names still travel in `unproven`.
+    const attentionReason = attentionOpen && attentionKind === null ? 'attention-kind-unproven'
+      : attentionOpen && attentionSince === null ? 'attention-since-unproven'
+        : null;
     // A record from an undeclared source is legible but not vouched for: the
     // row is shown (dropping it is the defect) with the state it reported and
     // a provenance that says why the page does not certify it. The state is
     // never overwritten to hide the row: an invisible blocker is the failure
     // this projection exists to prevent. `stale` stays its own field, so a row
     // that is both undeclared and stale says both.
+    //
+    // The order of these questions is the order of their consequence, and each
+    // row names one reason for itself: an unvouched source outranks everything,
+    // an observed wait is a report rather than a silence, a declared session
+    // with nothing to say is the silence this issue exists to surface, and a
+    // probe that sent records but left fields unproven comes last — its doubt is
+    // about five fields, not about the session.
+    //
+    // `no-observation` is deliberately not reached by a declaration that carries
+    // a wait. That reason says "the probe attached to this session and had
+    // nothing to report", and a probe that saw a card had something to report;
+    // labelling its row as silence would bury the very fact the row exists to
+    // surface under a liveness gap. The liveness axis still says what it does
+    // (`liveness.state`, `liveness.stale`) without claiming the whole row was
+    // unobserved.
     const reason = attribution.trusted === false ? UNTRUSTED_REASON
-      : seenAt === null ? 'observation-time-unknown'
-        : stale ? 'stale'
-          : null;
-    const state = attention.open ? 'waiting' : (livenessStale ? 'unknown' : liveness.state);
+      : declaredOpen ? attentionReason ?? (unproven.length > 0 ? 'probe-fields-unproven' : null)
+        : merged && seenAt === null ? 'no-observation'
+          : seenAt === null ? 'observation-time-unknown'
+            : stale ? 'stale'
+              : unproven.length > 0 ? 'probe-fields-unproven' : null;
+    const state = attentionOpen ? 'waiting' : (livenessStale ? 'unknown' : liveness.state);
     const row = {
       id: sessionIdFor(attribution.source, attribution.labelUsable ? sessionId : `${attribution.digest}:${sessionId}`),
-      harness: harnessLabel(latest?.runtime, harnesses),
-      // The event log carries no workspace label, so none is invented here.
-      workspace: null,
+      // A record's own runtime is the best evidence of which harness a session
+      // belongs to; a declaration is the only evidence there is when the
+      // session sent nothing. Both go through the allowlist, so neither can
+      // carry a label the configuration did not name.
+      harness: harnessLabel(latest?.runtime ?? declaredHarness, harnesses),
+      // The event log carries no workspace label, so none is invented here; a
+      // declaration may prove one, and an unprovable one stays null.
+      workspace: probe ? probe.fields.workspace : null,
       // The field the slice-1 client reads, derived from both axes so that
       // client keeps working unmodified: an open item makes the session
       // waiting, whatever the process is doing. Liveness that could not be
       // confirmed as recent is unknown, never done.
       state,
-      observed_at: isoOrNull(seenAt),
+      observed_at: isoOrNull(knownAsOf),
       stale,
       liveness: {
         state: livenessStale && liveness.state !== 'unknown' ? 'unknown' : liveness.state,
@@ -441,23 +934,41 @@ export function projectSessions({
         stale: livenessStale,
       },
       attention: {
-        open: attention.open,
-        kind: attention.kind,
-        since: isoOrNull(attention.since),
-        summary: null,
+        open: attentionOpen,
+        kind: attentionKind,
+        since: isoOrNull(attentionSince),
+        summary: attentionSummary,
       },
       provenance: {
         source: attribution.source,
         kind: liveness.kind,
-        observed_at: isoOrNull(seenAt),
+        observed_at: isoOrNull(knownAsOf),
         complete: reason === null,
         reason,
+        // Named rather than implied, and absent rather than empty when nothing
+        // was left unproven: "this source proved all six" and "this source was
+        // never asked" must not read the same.
+        ...(unproven.length > 0 ? { unproven } : {}),
       },
     };
+    // The six probe fields are additions, not questions every source answers.
+    // A source that declares nothing keeps exactly slice 1's row, so an
+    // existing adapter does not become permanently incomplete for fields nobody
+    // asked it to prove.
+    if (probe) {
+      row.channel = probe.fields.channel;
+      row.turn = probe.fields.turn;
+      row.queue_depth = probe.fields.queue_depth;
+      row.last_inbound_at = probe.fields.last_inbound_at;
+      row.last_outbound_at = probe.fields.last_outbound_at;
+    }
     // The sort keys stay inside the projection: none of them is a new field the
     // client has to understand, and the identifier is used only as a tiebreak,
     // never as the order itself.
-    return { row, trusted: attribution.trusted !== false, instant: seenAt, tie: row.id };
+    // `knownAsOf`, not `seenAt`: a declared session that sent nothing is still
+    // as fresh as the read that found it, and the order inside a rank should
+    // follow what the row reports as its own observation time.
+    return { row, trusted: attribution.trusted !== false, instant: knownAsOf, tie: row.id };
   });
 
   if (unidentified.length > 0) {
@@ -678,6 +1189,10 @@ export async function readSessions({ sessionSource, now = new Date(), staleAfter
       sources: Array.isArray(answer.sources) ? answer.sources : null,
       unreadable: Number.isSafeInteger(answer.unreadable) ? answer.unreadable : 0,
       windowed: answer.windowed === true,
+      // A probe may also declare the sessions it has attached. Absent means the
+      // source was never asked, which keeps slice 1's behaviour exactly; an
+      // empty array means it was asked and has none.
+      declaredSessions: Array.isArray(answer.sessions) ? answer.sessions : null,
     });
     return { ...projected, adapter: typeof sessionSource.id === 'string' ? sessionSource.id : SOURCE_ID };
   } catch {

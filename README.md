@@ -52,6 +52,62 @@ Each agent's MCP registration names its own GitHub App:
 
 Optional: `GHUB_MCP_GITHUB_APP_INSTALLATION_ID` skips the per-repository installation lookup. The App installation needs **Contents: write** and **Pull requests: write**. `github_identity` reports which App a write call will use, plus the required permissions, and never returns a token. When the App is not configured or minting fails, write calls fail with an error naming what to configure or which permission is missing; they never fall back to the host `gh` login. Commits pushed by the agent should use the App noreply identity printed by `github_identity` (`<app-id>+<slug>@users.noreply.github.com`) so the PR and its commits share one author.
 
+### Commit identity
+
+A repository can carry one agent's `user.name`/`user.email` in its shared git
+config, and every linked worktree resolves it unless the worktree overrides it.
+An agent who then commits without passing `-c user.email=...` is recorded as
+whoever last wrote that config, and the work is credited to the wrong agent on a
+public repository.
+
+`tools/ghub-commit-identity.mjs` closes that trap. Each worktree *declares* the
+identity it commits as, and the installed hooks refuse any commit that would
+carry a different one:
+
+```sh
+node tools/ghub-commit-identity.mjs declare --name "my-agent[bot]"   # uses your GHUB_MCP_GITHUB_APP_* settings
+node tools/ghub-commit-identity.mjs install                           # owner action, once per repository
+```
+
+- The declaration is written to `git rev-parse --git-path
+  ghub-commit-identity.json`, which is inside that worktree's own git directory
+  (`.git/worktrees/<name>/`). It is per lane, untracked, and needs no
+  `extensions.worktreeConfig`.
+- `install` writes three hooks into the repository's *common* hooks directory:
+  `pre-commit`, `prepare-commit-msg` and `applypatch-msg`. One is not enough.
+  Git runs no `pre-commit` for a merge, a cherry-pick, a revert or a rebase
+  pick — exactly the operations that would carry the shared config's identity —
+  while `prepare-commit-msg` runs for all of them and `--no-verify` does not
+  skip it; the patch backends (`git rebase --apply`, `git am`) run only
+  `applypatch-msg`. Every worktree is covered, including ones added later.
+- `install` never replaces a hook it did not write, and it checks all three
+  paths before writing any of them, so a foreign hook on one name cannot leave a
+  half-installed guard behind. `core.hooksPath` pointing somewhere else is
+  reported instead of being silently bypassed, an empty `core.hooksPath` (which
+  makes git run no hook at all) is refused, and a relative `core.hooksPath` is
+  resolved against the worktree's toplevel, the way git resolves it, not against
+  whatever directory the command happened to run in.
+- The check reads `git var GIT_AUTHOR_IDENT`/`GIT_COMMITTER_IDENT`, so an
+  identity passed with `-c` or reported through the environment is seen exactly
+  as the commit would use it.
+- A `@users.noreply.github.com` address must carry its **numeric** app id. A
+  check on the `+<slug>[bot]` suffix alone would accept a different app that
+  happens to share the slug shape.
+- A missing, unreadable or malformed declaration refuses the commit. The
+  committer must equal the declaration in name and email — that is the agent
+  acting now, and it is what a merge, cherry-pick or rebase would otherwise take
+  from the shared config. An author passed with `--author` may not name another
+  App's numeric uid.
+- Replay operations (`cherry-pick`, `rebase`) expose the original author to the
+  hook only on the conflicted path: on a clean replay, git reports the lane's
+  configured author in `GIT_AUTHOR_IDENT`, whereas on a conflicted `--continue`
+  git reports the preserved author. When `CHERRY_PICK_HEAD`,
+  `rebase-merge/author-script`, or `rebase-apply/author-script` is present,
+  the check accepts that exact preserved author while still requiring the
+  committer to match the lane declaration and refusing forged `--author` values.
+- `check` reports what is declared and what the commit would carry; `show` and
+  `uninstall` are available for inspection and rollback.
+
 ### PR safety
 
 `pr_merge` fails closed until a prior `pr_poll` observed a non-author approval for the current head and base. It refuses a stale approval, unresolved review threads and current change requests, then passes the expected head SHA to GitHub's merge command. The server relays review text supplied by the calling agent; it does not write review text itself.
@@ -62,9 +118,16 @@ Optional: `GHUB_MCP_GITHUB_APP_INSTALLATION_ID` skips the per-repository install
 
 ```sh
 GHUB_DASHBOARD_CONFIG=/absolute/path/to/dashboard.json \
+GHUB_DASHBOARD_TOKEN_FILE=/absolute/path/to/dashboard.token \
 GHUB_WORK_DB=/absolute/path/to/works.db \
 node tools/ghub-dashboard.mjs
 ```
+
+`GHUB_DASHBOARD_TOKEN_FILE` names a `0600` file holding the access token; the
+token itself is never passed on the command line or written to a log. It is
+only required once an `allowedHosts`/`allowedOrigins` allowlist or a
+non-loopback `bindHost` exposes the dashboard beyond loopback (see
+[Authenticated remote access](#authenticated-remote-access-private-network)).
 
 Then open `http://127.0.0.1:47820/`. `GHUB_DASHBOARD_PORT` and `GHUB_DASHBOARD_CONFIG` are optional; the configuration file is optional too. There is **no default database path**: without `GHUB_WORK_DB`, `/api/works` reports `source: "unavailable"` and no error text, exactly as it does for a database it cannot read.
 
@@ -210,6 +273,8 @@ configured value or the file path, so the terminal output is safe to share:
 | `Garden Hub dashboard: the configuration file cannot be read` | `GHUB_DASHBOARD_CONFIG` names a path that is missing or unreadable. | Correct the path, or unset the variable to run with neutral labels. |
 | `Garden Hub dashboard: the configuration file is not valid JSON` | The file exists but does not parse. | Fix the JSON syntax. |
 | `Garden Hub dashboard: the configuration file is invalid: <field> ...` | A value has the wrong type or shape, an invalid regular expression, or a repository that is not `owner/name`. | Fix the named field in the configuration file. |
+| `Garden Hub dashboard: the transport harness command is invalid` | `GHUB_TRANSPORT_HARNESS_CMD` cannot be split into a program and arguments (an empty line or an unterminated quote). | Fix the command line, or unset the variable to run with no peer. |
+| `Garden Hub dashboard: the transport harness could not start` | The named harness did not complete the ACP handshake. | Check the harness command and its own stderr, or unset the variable to run with no peer. |
 
 A rejected configuration is reported before the port is bound, so a bad file
 never leaves a half-serving process behind. The dashboard installs no signal
@@ -245,8 +310,32 @@ The configuration file is JSON with optional lists. Every name in it is an allow
 | `ownerActionable` | Explicit regular expressions that select blocked work for the owner queue | No configured rule; queue is incomplete |
 | `queueStaleAfterSeconds` | Positive whole seconds used to flag old local source updates | `3600` |
 | `queueRefreshSeconds` | Whole seconds between refreshes, from 1 through 2,147,483 | `60` |
+| `allowedHosts` | Exact `Host` header allowlist for private-network access (no wildcards, schemes, paths, or whitespace) | Loopback only |
+| `allowedOrigins` | Exact `http://` or `https://` `Origin` allowlist (no wildcards, paths, or whitespace) | Loopback only |
+| `bindHost` | Interface/IP to bind (default `127.0.0.1`); non-loopback requires `allowedHosts` | `127.0.0.1` |
+| `tokenFile` | Path to a regular `0600`-or-stricter file containing the access token (no symlinks, empty files, or internal whitespace) | Unset |
+| `sessionTtlSeconds` | Positive whole seconds before an issued `ghub_session` cookie expires | `43200` |
+| `secureCookies` | Boolean; adds the `Secure` attribute to `ghub_session` cookies (also set automatically over TLS) | `false` |
 
 The file is validated when the server starts: wrong types, an invalid regular expression, or a repository that is not `owner/name` stops the server with a configuration error rather than silently widening what is shown.
+
+### Authenticated remote access (private network)
+
+By default the dashboard binds `127.0.0.1` and accepts only loopback `Host` and `Origin` headers. To expose it on a private network (for example over Tailscale or a LAN reverse proxy), configure an explicit host/origin allowlist and a token:
+
+```sh
+chmod 0600 /absolute/path/to/dashboard.token
+GHUB_DASHBOARD_BIND=100.64.0.1 \
+GHUB_DASHBOARD_ALLOWED_HOSTS=hub.tailnet.ts.net:47820 \
+GHUB_DASHBOARD_ALLOWED_ORIGINS=https://hub.tailnet.ts.net:47820 \
+GHUB_DASHBOARD_TOKEN_FILE=/absolute/path/to/dashboard.token \
+  node tools/ghub-dashboard.mjs
+```
+
+- **Fail-closed startup:** Non-loopback `bindHost` without `allowedHosts`, or any remote allowlist without a valid token (`options.sessionToken` > `tokenFile` > `GHUB_DASHBOARD_TOKEN`), exits with a configuration error before binding.
+- **Full-surface gate:** When a remote allowlist is configured, every route except `/auth`, `/auth.js`, `/auth.css`, `/api/session`, and `/api/session/logout` refuses unauthenticated requests before any handler runs.
+- **Session exchange:** Open `/auth` to exchange the token via same-origin `POST /api/session` for an HMAC-SHA256 signed `HttpOnly; SameSite=Strict; Path=/` cookie (`ghub_session`, with `Secure` over TLS or when `secureCookies: true`). Sign out via `POST /api/session/logout` to revoke the session id and clear the cookie.
+- **Distinct failure responses:** Missing session (`401 missing-session`), invalid credentials (`401 invalid-credentials`), expired session (`401 session-expired`), tampered cookie (`400 tampered-session`), replayed post-logout cookie (`410 replayed-session`), and wrong `Host`/`Origin` (`403 invalid-origin`).
 
 ### Operational overview
 
@@ -327,7 +416,10 @@ with an explicit reason.
 
 ### Endpoints
 
-- `GET /api/sessions` - the read-only session list (slice 1). Requires `Authorization: Bearer <token>`; see "Sessions" below.
+- `GET /auth`, `/auth.js`, `/auth.css` - strict-CSP sign-in page and assets for exchanging an access token for a session cookie.
+- `POST /api/session`, `GET /api/session`, `POST /api/session/logout` - same-origin session cookie exchange, status check, and revocation/logout.
+- `GET /api/sessions` - the read-only session list (slice 1). Accepts `Authorization: Bearer <token>` or a valid `ghub_session` cookie; see "Sessions" below.
+- `GET /api/mail/peers`, `GET /api/mail/threads`, `GET /api/mail/threads/:threadId`, `GET /api/mail/commands/:commandId`, `POST /api/mail/messages` - authenticated owner mail & chat endpoints backed by `ghub-mcp-store.mjs`; see "Owner mail & chat" below.
 - `GET /api/events?limit=60&cursor=...` - bounded pages of the event log, newest first. Only `ts`, `type`, `agent` and `project` cross the boundary; event payloads are never returned.
 - `GET /api/works?limit=60&cursor=...` - bounded pages of blocked work, newest first. The cursor tracks a position in the ordering, not a snapshot: rows inserted or moved ahead of the cursor can be missed in that walk, and previously returned rows moved behind it can be repeated.
 - `GET /api/queue` - a read-only owner queue. It matches blocked reasons against `ownerActionable` and repositories against the allowlist, ignoring repository case. Unknown or future update times sort first, then the oldest updates, with rowid as a tie-breaker. The first 100 matches are returned; `truncated` marks further matches. The page refreshes every 60 seconds by default.
@@ -337,6 +429,7 @@ with an explicit reason.
 - `GET /api/github/project?repo=...` - bounded open issues and pull requests.
 - `GET /api/github/review?repo=...&number=...` - bounded review context for one pull request.
 - `GET /`, `/app.js`, `/styles.css` - the static page and its assets.
+- `GET /api/transport/capabilities`, `GET /api/transport/questions`, `GET /api/transport/commands`, `GET /api/transport/commands/<id>`, `POST /api/transport/commands` - the transport command surface. Every route requires the bearer token; a read also accepts an exact origin when it sends one, and a write requires one. See "Transport commands" below.
 
 `rule-missing`, `unavailable`, `stale` and `unknown` mean the queue is not complete. The works database has no upstream synchronization checkpoint: even recent file or row activity cannot prove the source is current, so the queue reports `unknown` unless local evidence is old enough to report `stale`. Item age is the time since the source update, not the time a decision has been waiting. Row-based queue identifiers may change after VACUUM, a rebuild, or deletion and reinsertion.
 
@@ -345,6 +438,28 @@ A queue request times out after 10 seconds. Existing items remain visible with a
 Opening a WAL-mode database for reading can create SQLite sidecar files; their new modification times may make local freshness `unknown` even when the rows are old. The connection does not issue SQL writes.
 
 Safety properties: the server binds IPv4 loopback only; `Host` and `Origin` must be loopback; only `GET` is accepted; responses carry a restrictive `Content-Security-Policy`, `X-Content-Type-Options: nosniff` and `Referrer-Policy: no-referrer`; pagination is bounded; and unknown paths return a plain 404 without reading files outside `dashboard/`.
+
+### Owner mail & chat
+
+When configured with a session token and a mail store directory (`mailDir` / `GHUB_MAIL_DIR`, `mailActor` / `GHUB_MAIL_ACTOR`, `mailPeers` / `GHUB_MAIL_PEERS`), the dashboard exposes an authenticated **Mail** view and API over the same durable `ghub-mcp-store.mjs` store used by the MCP server:
+
+- `GET /api/mail/peers` — configured recipient peers for the owner actor.
+- `GET /api/mail/threads?limit=20&cursor=...` — paginated threads scoped to messages where `from` or `to` is the owner actor, newest first. Reports `complete`, `incomplete_reasons` (`paginated`, `corrupt-records`), `dropped`, and `unavailable_states`.
+- `GET /api/mail/threads/:threadId?limit=20&cursor=...` — paginated message history for a thread in chronological order, scoped to the owner actor.
+- `POST /api/mail/messages` — sends a new message or thread reply (`{ commandId, to, body, threadId?, replyTo? }`). Requires an authenticated session (`ghub_session` cookie or `Authorization: Bearer <token>`) and an exact matching `Origin` header. Bodies are capped at 20,000 characters (32 KB request cap) and rejected specifically on `empty-body`, `body-too-long`, `self-addressed`, `invalid-recipient`, `recipient-mismatch`, `thread-mismatch`, or `409 command-id-conflict`.
+- `GET /api/mail/commands/:commandId` — looks up the idempotent command receipt (`200` with `{ source: "available", receipt }`, or `404 receipt-not-found`). Receipts and the private receipt ledger (`owner-mail-receipts.json`, mode `0600`) never store message bodies or credentials.
+
+**Honest delivery states & provenance:** Every message reports a `delivery` object (`state`, `provenance`, `observed_at`) backed strictly by recorded evidence:
+
+| State | Provenance | Meaning |
+| --- | --- | --- |
+| `queued` | `mail-store` | Persisted in the mail store; unacknowledged and not read, delivered, or answered. |
+| `acknowledged` | `acknowledgement-file` | Recipient wrote an acknowledgement file; answered state is still unavailable. |
+| `prompt-accepted` | `transport-receipt` | A linked transport receipt reported prompt acceptance; not read, delivered, or answered. |
+| `failed` | `transport-receipt` | A linked transport receipt reported failure. |
+| `unknown` | `acknowledgement-file` | Acknowledgement file is corrupt or unreadable. |
+
+`delivered` and `answered` are never claimed and are explicitly returned in `unavailable_states: ["delivered", "answered"]`. On a dropped connection or timeout during `POST /api/mail/messages`, the dashboard UI does not blindly retry `POST`; it marks the send outcome uncertain, keeps the draft and `commandId`, and reconciles against `GET /api/mail/commands/:commandId`.
 
 ### Work database schema
 
@@ -506,9 +621,10 @@ must not claim or disclaim them. The route requires the bearer token and an
 exact origin when one is supplied; an unconfigured host returns 503.
 
 The **policy layer** refuses a fixed, documented list of destructive commands
-before an adapter sees the command: recursive/forced delete, `rmdir`, raw disk
+before an adapter sees the command: recursive/forced delete (`rm` or a
+path-qualified `/bin/rm` with `-r`/`-f`), `rmdir`, raw disk
 writes (`dd`, `mkfs`, `fdisk`, `parted`), destructive SQL, a script piped into a
-shell, forced push, and destructive history rewrite. The list is matched
+shell (including `sudo -s` and `sudo /bin/sh`), forced push, and destructive history rewrite. The list is matched
 case-insensitively, so an uppercase spelling of a refused command is refused
 too, and both the short and long forms of a destructive flag are covered
 (`rm -rf` and `rm --recursive --force`, `git clean -f` and `git clean
@@ -524,7 +640,7 @@ source. Nothing outside that list is policed here; the harness, the operator's
 configuration and whatever the harness executes remain the authority there.
 
 The **changes view** reads one session workspace with `git status --porcelain=v1
--z` and `git diff --numstat -z`. It reads a workspace, not a pull request, so the
+-z` and `git diff --numstat -z HEAD`. It reads a workspace, not a pull request, so the
 GitHub-backed diff reader is not reused. Two honesty rules hold: an unreadable
 workspace is `source: "unavailable"` with a stated `reason` (`no-workspace`,
 `git-failed`, `invalid-workspace`, `unreadable-diff`), never an empty-but-
@@ -549,8 +665,8 @@ mismatched origin is an authorization refusal, not a malformed request.
 
 The session page and the changes view are GET-only; the shared command-receipt
 contract from #23 is served by `POST /api/transport/commands`, which is where
-`session-start`, `session-cancel`, `session-resume` and `session-answer` are
-admitted. Three environment settings configure that host out of band:
+`session-prompt`, `session-start`, `session-cancel`, `session-resume` and `session-answer` are
+admitted. Four environment settings configure that host out of band:
 
 | setting | meaning |
 | --- | --- |
@@ -558,6 +674,42 @@ admitted. Three environment settings configure that host out of band:
 | `GHUB_TRANSPORT_STATE_DIR` | where command receipts are kept; without it every write is `503` |
 | `GHUB_TRANSPORT_COMMANDS` | comma-separated command types to enable; every type starts disabled |
 | `GHUB_SESSION_WORKSPACE` | the workspace the changes view reads; never taken from a request |
+
+### Transport harness
+
+The peer behind those commands has to be started by someone, and the hub does
+not choose a harness runtime: no environment has an evaluated ACP harness, and
+a dashboard that guessed one would be claiming a capability nobody measured.
+The operator names the harness out of band:
+
+```sh
+GHUB_TRANSPORT_HARNESS_CMD='my-agent --acp' GHUB_DASHBOARD_TOKEN=... \
+GHUB_TRANSPORT_STATE_DIR=/absolute/path/to/transport-state GHUB_TRANSPORT_COMMANDS=session-prompt,session-answer \
+  node tools/ghub-dashboard.mjs
+```
+
+`tools/ghub-transport-harness.mjs` starts that program once at start-up, speaks
+ACP's newline-delimited JSON-RPC over its stdin and stdout, and passes the
+resulting adapter to the server as `transportAdapter`. The command line is
+split like a shell command: whitespace separates arguments, single and double
+quotes group them, and a backslash escapes the next character. An unterminated
+quote is a start-up error, not a guess.
+
+- **Unset or blank `GHUB_TRANSPORT_HARNESS_CMD`** means no peer. That is a
+  supported state, and it is what the `unsupported` capability state reports.
+- **Set but unusable** is a start-up failure: one line on stderr
+  (`Garden Hub dashboard: the transport harness could not start`), no URL, exit
+  status 1. A harness that cannot start must not leave a dashboard that never
+  talks to it.
+- The harness's stderr is inherited, so its own diagnostics reach the log
+  instead of being swallowed.
+- An ordered server close stops the child; a hub killed outright leaves the
+  child to see its stdin close, which is the protocol's own EOF. A message
+  longer than 1 MiB on the wire is a broken transport, so the peer closes and
+  its outstanding requests are refused rather than left hanging.
+- The hub never restarts a harness on demand. A dropped harness reports
+  `permissionRequests`/status through the same `onClose` path #83 defines, and
+  recovering it means starting the dashboard again.
 
 A pending permission question is bound to the turn that asked it, not to the
 adapter's lifetime. It stops being answerable the moment that turn ends — the
@@ -572,6 +724,76 @@ optional `peer.onClose` signal cancels every question, clears `started`, and
 reports status `failed` rather than continuing to claim `working`, while an
 ordered `stop()` reports `stopped`. A peer without `onClose` still works and falls
 back to `stop()` as the only ending.
+
+### Transport commands
+
+The transport host (`tools/ghub-transport-host.mjs`) serves its own
+authenticated routes, matched before the dashboard's static assets:
+
+- `GET /api/transport/capabilities` - what the host can do with a pending
+  question. `answer` is `unsupported` without a configured host, without an
+  adapter, without an adapter declaring
+  `capabilities.methods['session-answer'] = true`, or without an adapter
+  exposing both `answerQuestion` and `pendingQuestions` — an absent or `false`
+  declaration is not a claim, and duck-typing a function beside a silent
+  adapter does not make one; it is `available-but-disabled` when all three hold
+  but `session-answer` is not enabled, and `available` when the command is
+  enabled. It also reports
+  `permissionRequests` as `available` only when the adapter declares the
+  `session-request-permission` transport method; otherwise that fact is
+  `unsupported`.
+- `GET /api/transport/questions` - the pending-question projection, bounded in
+  bytes. A page that cannot return every question reports `dropped` and
+  `incomplete_reasons: ["response-byte-limit"]`.
+- `GET /api/transport/commands` - the receipt ledger.
+- `GET /api/transport/commands/<id>` - one receipt, or `404`.
+- `POST /api/transport/commands` - admit one command by its idempotent
+  `commandId` and return its receipt. A replayed id returns the first receipt
+  with `duplicate: true` and has no second effect.
+
+#### Two layers, two vocabularies
+
+An unconfigured host is described at two layers, and they use different words
+because they answer different questions. Both are named here so neither is
+read as the other:
+
+- **Function level.** `capabilities()` answers "can this host act", so at
+  function level an unconfigured host reports
+  `{ "answer": "unsupported", "permissionRequests": "unsupported" }`.
+  The read methods answer a different question — "was this read available" — so
+  a state that cannot be served is `source: "unavailable"` with an empty list
+  rather than a trusted empty list: `listReceipts()` says so when the host is
+  unconfigured, and `listQuestions()` says so when there is no adapter to read.
+  `source: "available"` is the only value that vouches for the list beside it.
+- **HTTP level.** Neither function-level word is observable over HTTP for an
+  unconfigured host: every transport read and write is refused first with
+  `503` and `{"error":"Transport commands unavailable"}`. So an unconfigured
+  host reports `unsupported` at function level, while over HTTP the same state
+  is the 503 refusal — a client reads the status, not a body vocabulary.
+
+The two vocabularies were considered for unification and deliberately kept
+apart: `capabilities()` keeps `unsupported` because "this host cannot act" is a
+different statement from "this read was not available", and the HTTP layer keeps
+its 503 because an unconfigured host must not disclose a body. A client learns
+which layer it is asking by how it asks.
+
+The transport routes require authentication: a bearer token in `Authorization`,
+compared in constant time against `GHUB_DASHBOARD_TOKEN` (or a test-injected
+token). A missing or wrong token is `401`. When no token is configured the
+routes answer `503` and serve nothing. The loopback `Host`/`Origin` check is
+origin discipline, **not** authentication. Its two directions differ, because a
+read and a write are asked different questions:
+
+- **Reads** (`GET`) treat `Origin` as optional. When it is present it must be
+  loopback and exactly the request `Host` origin — scheme, host and port
+  compared after normalisation — so a same-port origin on a different loopback
+  host is still a different origin and is rejected. A same-origin browser `GET`
+  omits `Origin`, and is served on its token.
+- **Writes** (`POST /api/transport/commands`) have no "when present": an exact
+  `Origin` is required. A missing `Origin` is refused with `403`, not accepted,
+  so a non-browser client cannot omit the header to bypass the same-origin
+  check. The same exactness rule applies: loopback, and scheme, host and port
+  equal to the request `Host` origin after normalisation.
 
 ## Dashboard service
 
@@ -596,11 +818,44 @@ tools/service/ghub-service.sh print       # show the plist; changes nothing
 rendered one unless `--force` is given. The agent runs this checkout's
 `tools/ghub-dashboard.mjs` with the absolute node and repository paths resolved
 at install time, sets `GHUB_EVENTS_DIR` to this checkout's `events/` directory,
-leaves `GHUB_WORK_DB` unset (so `/api/works` reports `source: "unavailable"`
-unless the database is configured elsewhere), listens only on `127.0.0.1` at
+and installs `GHUB_WORK_DB` and `GHUB_DASHBOARD_TOKEN_FILE` only when the
+operator sets them in the environment of the `install`/`print` call; unset, the
+plist is the same as before this option existed, and `/api/works` reports
+`source: "unavailable"`. It listens only on `127.0.0.1` at
 `GHUB_DASHBOARD_PORT` (default `47820`) and logs to
-`~/Library/Logs/anima/garden-hub-dashboard.log`. It holds no secret. A missing
-node or repository path is an error; nothing is guessed.
+`~/Library/Logs/anima/garden-hub-dashboard.log`.
+
+Configure the deployed service the same way the foreground process is
+configured, from a clean checkout:
+
+```sh
+GHUB_TOKEN_FILE="$HOME/Library/Application Support/garden-hub/dashboard.token"
+install -d -m 700 "${GHUB_TOKEN_FILE%/*}"
+( umask 077; : > "${GHUB_TOKEN_FILE}" )   # 0600, empty for now
+${EDITOR:-vi} "${GHUB_TOKEN_FILE}"        # write the token, one line, no spaces
+GHUB_WORK_DB=/absolute/path/to/works.db \
+GHUB_DASHBOARD_TOKEN_FILE="${GHUB_TOKEN_FILE}" \
+  tools/service/ghub-service.sh install
+```
+
+`print` with the same two variables shows the plist that `install` would write,
+and changes nothing.
+
+The token itself is never written into the plist, which launchd installs mode
+0644 and which `print` writes to stdout: the plist names the `0600` token file
+and the dashboard reads the secret at start-up. A raw `GHUB_DASHBOARD_TOKEN` in
+the environment is refused with a pointer to the file, because accepting it
+would put the secret in the plist. A configured value is used or refused, never
+replaced by a default: `print` and `install` exit non-zero for a relative path,
+a missing file, a directory, a work database that is not readable, or a token
+file that is a symlink, is readable by group or others, is empty, or contains
+whitespace. A refusal prints nothing to stdout and never echoes the secret. A
+missing node or repository path is an error; nothing is guessed.
+
+To roll back, remove those variables and re-run `install --force`, which writes
+the unconfigured plist back, then `status` to confirm the dashboard answers; or
+run `uninstall` to stop the service entirely. Because the plist is the whole
+service definition, no other state needs restoring.
 
 `install` never opens the installed plist for writing. It writes the whole
 rendered plist to a temporary file in the same directory, flushes it, and
@@ -828,6 +1083,27 @@ npm run test:orca   # collaboration MCP spec tests
 npm run test:wake   # wake contract tests (offline)
 npm run test:watch-probe  # does this host's fs.watch deliver callbacks?
 ```
+
+### Orca evidence for a change directory
+
+`orca verify <change>` reads `openspec/changes/<change>/.traceability.yaml` and
+executes the mapped file with vitest, so a change passes only when both halves
+are right:
+
+- every `scenario` key is the exact id Orca derives from the spec —
+  `slugify(requirementTitle + " " + scenarioTitle)`. A short alias such as
+  `turn-ends-normally` matches nothing and is silently discarded, and the gate
+  then looks for `tests/<change>/<capability>/<id>.test.ts`.
+- every `test` is a vitest file that produces exactly one executed assertion
+  per id.
+
+The behaviour lives in `node:test` files here, so a change maps its ids onto a
+vitest wrapper under `tests/<change>/specs/` that shells out to the named Node
+case and validates the TAP summary through `tests/support/node-case.mjs`. That
+bridge rejects a Node child that reports a synthetic pass for a name it did not
+match, so a renamed case is an infrastructure failure rather than a green gate.
+Receipts are `.gitignore`d: a gate result is reproducible from a clean worktree
+with `orca verify <change>`, never asserted from a committed file.
 
 ## Part of ANIMA
 

@@ -61,6 +61,10 @@ const ACP_METHODS = {
   'session-prompt': true,
   'session-cancel': true,
   'session-update': true,
+  // Answering is peer-independent: this adapter always exposes both halves
+  // (`pendingQuestions` to read the question, `answerQuestion` to answer it),
+  // so the method is claimed for every peer. Issue #100.
+  'session-answer': true,
 };
 
 // Permission requests are the harness's own questions, not session updates.

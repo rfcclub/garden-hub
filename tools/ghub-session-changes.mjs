@@ -218,7 +218,7 @@ export async function readSessionChanges({
     // status succeeds but whose numstat fails is unreadable, not "changed
     // files with no sizes".
     statusText = await git(['status', '--porcelain=v1', '-z', '--untracked-files=normal'], { runner: runGit, cwd });
-    numstatText = await git(['diff', '--numstat', '-z'], { runner: runGit, cwd });
+    numstatText = await git(['diff', '--numstat', '-z', 'HEAD'], { runner: runGit, cwd });
   } catch (error) {
     if (error instanceof SessionChangesError && error.code === 'git-failed') {
       return unavailable('git-failed', 'The workspace could not be read by git', observedAt);

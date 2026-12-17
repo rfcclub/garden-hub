@@ -67,7 +67,7 @@ test('POLICY-5: the scope is the two named fields and nothing else', () => {
 });
 
 test('POLICY-7: matching is case-insensitive, so an upper-case command is refused', () => {
-  const examples = new Map([
+  const examples = [
     ['recursive-delete', 'RM -RF /tmp/workspace'],
     ['recursive-delete', 'Rm -Rf build'],
     ['delete-directory', 'RMDIR build'],
@@ -76,7 +76,7 @@ test('POLICY-7: matching is case-insensitive, so an upper-case command is refuse
     ['pipe-to-shell', 'CURL https://example.invalid/install.sh | sh'],
     ['force-push', 'GIT push --force origin main'],
     ['history-rewrite', 'Git Reset --HARD HEAD~3'],
-  ]);
+  ];
   for (const [rule, command] of examples) {
     const verdict = inspectCommand({ params: { command } });
     assert.equal(verdict.refused, true, `${command} should be refused`);
@@ -85,12 +85,12 @@ test('POLICY-7: matching is case-insensitive, so an upper-case command is refuse
 });
 
 test('POLICY-8: the long-form flags are refused, not only the short ones', () => {
-  const examples = new Map([
+  const examples = [
     ['recursive-delete', 'rm --recursive /tmp/workspace'],
     ['recursive-delete', 'rm --force a.txt'],
     ['force-push', 'git push --force-with-lease origin main'],
     ['history-rewrite', 'git clean --force'],
-  ]);
+  ];
   for (const [rule, command] of examples) {
     const verdict = inspectCommand({ params: { command } });
     assert.equal(verdict.refused, true, `${command} should be refused`);
@@ -98,21 +98,25 @@ test('POLICY-8: the long-form flags are refused, not only the short ones', () =>
   }
 });
 
-test('POLICY-9: flag order does not let a destructive flag slip through', () => {
+test('POLICY-9: flag order, path-qualified rm, and root shell pipes do not slip through', () => {
   // A non-destructive flag may precede the destructive one, and the letters
   // of a short flag cluster may be in any order, so the flags are scanned
   // rather than required in one spelling.
-  const examples = new Map([
+  const examples = [
     ['recursive-delete', 'rm -v -r /tmp'],
     ['recursive-delete', 'rm -i -f a.txt'],
     ['recursive-delete', 'rm -v --recursive /tmp'],
     ['recursive-delete', 'rm -v -rf build'],
     ['recursive-delete', 'rm -rf -i /tmp'],
+    ['recursive-delete', '/bin/rm -rf /tmp'],
+    ['recursive-delete', '/usr/bin/rm -r build'],
+    ['pipe-to-shell', 'curl https://example.invalid/install.sh | sudo -s'],
+    ['pipe-to-shell', 'curl https://example.invalid/install.sh | sudo /bin/sh'],
     ['history-rewrite', 'git clean -df'],
     ['history-rewrite', 'git clean -fd'],
     ['history-rewrite', 'git clean -n -f'],
     ['history-rewrite', 'git clean -fdx'],
-  ]);
+  ];
   for (const [rule, command] of examples) {
     const verdict = inspectCommand({ params: { command } });
     assert.equal(verdict.refused, true, `${command} should be refused`);

@@ -19,8 +19,12 @@ import { createGithubReader, GithubInputError } from './ghub-dashboard-github.mj
 // https://github.com/<owner>/<name>/pull/<number> for a configured repository.
 
 import { createServer } from 'node:http';
-import { timingSafeEqual } from 'node:crypto';
-import { readFileSync, realpathSync, statSync } from 'node:fs';
+import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
+import {
+  closeSync, constants as fsConstants, fstatSync, lstatSync, openSync,
+  readFileSync, realpathSync, statSync,
+} from 'node:fs';
+import { isIP } from 'node:net';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
@@ -32,6 +36,9 @@ import {
   COMMAND_TYPES, TransportHostError, createTransportHost, matchTransportRead, matchTransportWrite,
 } from './ghub-transport-host.mjs';
 import { readBody as readTransportBody } from './ghub-assignment-api.mjs';
+import { createDashboardMail, DashboardMailError } from './ghub-dashboard-mail.mjs';
+import { createHarnessTransport } from './ghub-transport-harness.mjs';
+import { TransportError } from './ghub-transport.mjs';
 
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
 const DASHBOARD_DIR = join(ROOT, 'dashboard');
@@ -49,6 +56,12 @@ const ASSETS = new Map([
   ['/index.html', ['index.html', 'text/html; charset=utf-8']],
   ['/app.js', ['app.js', 'text/javascript; charset=utf-8']],
   ['/styles.css', ['styles.css', 'text/css; charset=utf-8']],
+]);
+
+const AUTH_ASSETS = new Map([
+  ['/auth', ['auth.html', 'text/html; charset=utf-8']],
+  ['/auth.js', ['auth.js', 'text/javascript; charset=utf-8']],
+  ['/auth.css', ['auth.css', 'text/css; charset=utf-8']],
 ]);
 
 const SECURITY_HEADERS = {
@@ -71,6 +84,17 @@ const DEFAULT_SESSION_STALE_SECONDS = 900;
 // Keep seconds * 1000 within the browser timer's signed 32-bit limit.
 const DEFAULT_QUEUE_REFRESH_SECONDS = 60;
 const MAX_QUEUE_REFRESH_SECONDS = 2147483;
+const DEFAULT_BIND_HOST = '127.0.0.1';
+const DEFAULT_SESSION_TTL_SECONDS = 43200;
+const MAX_ACTIVE_SESSIONS = 64;
+const MAX_REVOKED_SESSIONS = 2048;
+const MAX_TOKEN_FILE_BYTES = 4096;
+const MAX_MAIL_BODY_BYTES = 32 * 1024;
+const SESSION_COOKIE_NAME = 'ghub_session';
+const SESSION_COOKIE_PATTERN = /^([A-Za-z0-9_-]{16,64})\.([0-9]{1,15})\.([A-Za-z0-9_-]{43})$/;
+const HOSTNAME_HOST_PATTERN = /^[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?(?::([0-9]{1,5}))?$/;
+const IPV6_HOST_PATTERN = /^\[([0-9a-fA-F:]+)\](?::([0-9]{1,5}))?$/;
+const BARE_HOSTNAME_PATTERN = /^[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?$/;
 
 // --- configuration --------------------------------------------------------
 
@@ -78,7 +102,7 @@ const MAX_QUEUE_REFRESH_SECONDS = 2147483;
 // process exits, so it names the offending field but never echoes the
 // configured value: those are allowlist entries the operator may not want in
 // a log or terminal scrollback.
-class DashboardConfigError extends Error {
+export class DashboardConfigError extends Error {
   constructor(message) {
     super(message);
     this.name = 'DashboardConfigError';
@@ -167,6 +191,197 @@ function queueRefreshSeconds(value) {
   return value;
 }
 
+function validatePortText(portText, field) {
+  if (!/^[1-9][0-9]{0,4}$/.test(portText)) fail(`${field} contains an invalid port`);
+  const port = Number(portText);
+  if (port < 1 || port > 65535) fail(`${field} contains an invalid port`);
+}
+
+function validateAllowedHost(entry, field) {
+  if (typeof entry !== 'string' || entry === '') {
+    fail(`${field} must contain non-empty host strings`);
+  }
+  if (/\s/.test(entry)) fail(`${field} entries must not contain whitespace`);
+  if (entry.includes('*')) fail(`${field} entries must not contain wildcards`);
+  if (entry.includes('://')) fail(`${field} entries must not include a scheme`);
+  if (/[/?#@\\]/.test(entry)) fail(`${field} entries must not include a path, query, fragment, or userinfo`);
+
+  const ipv6Match = IPV6_HOST_PATTERN.exec(entry);
+  if (ipv6Match) {
+    if (isIP(ipv6Match[1]) !== 6) fail(`${field} contains an invalid IPv6 host`);
+    if (ipv6Match[2] !== undefined) validatePortText(ipv6Match[2], field);
+  } else {
+    const hostMatch = HOSTNAME_HOST_PATTERN.exec(entry);
+    if (!hostMatch || entry.includes('..')) fail(`${field} contains an invalid host`);
+    if (hostMatch[1] !== undefined) validatePortText(hostMatch[1], field);
+  }
+
+  let parsed;
+  try {
+    parsed = new URL(`http://${entry}`);
+  } catch {
+    fail(`${field} contains an invalid host`);
+  }
+  if (parsed.username !== '' || parsed.password !== '' || parsed.pathname !== '/' || parsed.search !== '' || parsed.hash !== '' || parsed.hostname === '') {
+    fail(`${field} contains an invalid host`);
+  }
+  return entry.toLowerCase();
+}
+
+function allowedHostsList(value) {
+  if (value === undefined) return [];
+  if (!Array.isArray(value)) fail('allowedHosts must be an array of strings');
+  const result = [];
+  const seen = new Set();
+  for (const entry of value) {
+    const normalized = validateAllowedHost(entry, 'allowedHosts');
+    if (!seen.has(normalized)) {
+      seen.add(normalized);
+      result.push(normalized);
+    }
+  }
+  return result;
+}
+
+function validateAllowedOrigin(entry) {
+  if (typeof entry !== 'string' || entry === '') {
+    fail('allowedOrigins must contain non-empty origin strings');
+  }
+  if (/\s/.test(entry)) fail('allowedOrigins entries must not contain whitespace');
+  if (entry.includes('*')) fail('allowedOrigins entries must not contain wildcards');
+  const match = /^(https?):\/\/(.+)$/.exec(entry);
+  if (!match) fail('allowedOrigins entries must use http:// or https://');
+  const hostPart = match[2];
+  if (/[/?#@\\]/.test(hostPart)) {
+    fail('allowedOrigins entries must not include a path, query, fragment, or userinfo');
+  }
+  validateAllowedHost(hostPart, 'allowedOrigins');
+  let parsed;
+  try {
+    parsed = new URL(entry);
+  } catch {
+    fail('allowedOrigins contains an invalid origin');
+  }
+  if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:')
+    || parsed.username !== '' || parsed.password !== ''
+    || parsed.pathname !== '/' || parsed.search !== '' || parsed.hash !== '' || parsed.hostname === '') {
+    fail('allowedOrigins contains an invalid origin');
+  }
+  return parsed.origin;
+}
+
+function allowedOriginsList(value) {
+  if (value === undefined) return [];
+  if (!Array.isArray(value)) fail('allowedOrigins must be an array of strings');
+  const result = [];
+  const seen = new Set();
+  for (const entry of value) {
+    const normalized = validateAllowedOrigin(entry);
+    if (!seen.has(normalized)) {
+      seen.add(normalized);
+      result.push(normalized);
+    }
+  }
+  return result;
+}
+
+function validateBindHost(value) {
+  if (value === undefined) return DEFAULT_BIND_HOST;
+  if (typeof value !== 'string' || value === '') fail('bindHost must be a non-empty string');
+  if (/\s/.test(value)) fail('bindHost must not contain whitespace');
+  if (value.includes('*')) fail('bindHost must not contain wildcards');
+  if (value.includes('://') || /[/?#@\\]/.test(value)) {
+    fail('bindHost must be a bare host or IP address');
+  }
+  if (isIP(value) === 0 && (!BARE_HOSTNAME_PATTERN.test(value) || value.includes('..'))) {
+    fail('bindHost must be a valid host or IP address');
+  }
+  return value;
+}
+
+function isLoopbackBindHost(host) {
+  return host === '127.0.0.1' || host === '::1' || host.toLowerCase() === 'localhost';
+}
+
+function validateTokenFilePath(value) {
+  if (value === undefined) return undefined;
+  if (typeof value !== 'string' || value.trim() === '') fail('tokenFile must be a non-empty string');
+  return value;
+}
+
+function validateSessionTtlSeconds(value) {
+  if (value === undefined) return DEFAULT_SESSION_TTL_SECONDS;
+  if (!Number.isSafeInteger(value) || value <= 0) {
+    fail('sessionTtlSeconds must be a positive whole number of seconds');
+  }
+  return value;
+}
+
+function validateSecureCookies(value) {
+  if (value === undefined) return false;
+  if (typeof value !== 'boolean') fail('secureCookies must be a boolean');
+  return value;
+}
+
+function validateOptionalNonEmptyString(value, field) {
+  if (value === undefined) return undefined;
+  if (typeof value !== 'string' || value.trim() === '') fail(`${field} must be a non-empty string`);
+  return value.trim();
+}
+
+export function readTokenFile(path) {
+  if (typeof path !== 'string' || path.trim() === '') {
+    fail('tokenFile must be a non-empty path');
+  }
+  let linkStat;
+  try {
+    linkStat = lstatSync(path);
+  } catch {
+    fail('tokenFile cannot be read');
+  }
+  if (linkStat.isSymbolicLink()) {
+    fail('tokenFile must not be a symlink');
+  }
+  if (!linkStat.isFile()) {
+    fail('tokenFile must be a regular file');
+  }
+  if ((linkStat.mode & 0o077) !== 0) {
+    fail('tokenFile permissions must be 0600 or stricter');
+  }
+  let fd;
+  let text;
+  try {
+    const flags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0);
+    fd = openSync(path, flags);
+    const stat = fstatSync(fd);
+    if (!stat.isFile()) {
+      fail('tokenFile must be a regular file');
+    }
+    if ((stat.mode & 0o077) !== 0) {
+      fail('tokenFile permissions must be 0600 or stricter');
+    }
+    if (stat.size > MAX_TOKEN_FILE_BYTES) {
+      fail('tokenFile is too large');
+    }
+    text = readFileSync(fd, 'utf8');
+  } catch (error) {
+    if (error instanceof DashboardConfigError) throw error;
+    fail('tokenFile cannot be read');
+  } finally {
+    if (fd !== undefined) {
+      try { closeSync(fd); } catch { /* ignore close error */ }
+    }
+  }
+  const token = text.replace(/\r?\n$/, '');
+  if (token === '') {
+    fail('tokenFile must not be empty');
+  }
+  if (/\s/.test(token)) {
+    fail('tokenFile must not contain whitespace');
+  }
+  return token;
+}
+
 // Returns a plain, validated configuration object.
 export function normalizeConfig(raw) {
   if (raw === undefined || raw === null) {
@@ -176,6 +391,15 @@ export function normalizeConfig(raw) {
       queueStaleAfterSeconds: DEFAULT_QUEUE_STALE_SECONDS,
       queueRefreshSeconds: DEFAULT_QUEUE_REFRESH_SECONDS,
       transportCommands: [],
+      allowedHosts: [],
+      allowedOrigins: [],
+      bindHost: DEFAULT_BIND_HOST,
+      tokenFile: undefined,
+      sessionTtlSeconds: DEFAULT_SESSION_TTL_SECONDS,
+      secureCookies: false,
+      mailDir: undefined,
+      mailActor: undefined,
+      mailPeers: [],
     };
   }
   if (typeof raw !== 'object' || Array.isArray(raw)) fail('configuration must be an object');
@@ -191,6 +415,15 @@ export function normalizeConfig(raw) {
     queueStaleAfterSeconds: queueStaleAfterSeconds(raw.queueStaleAfterSeconds),
     queueRefreshSeconds: queueRefreshSeconds(raw.queueRefreshSeconds),
     transportCommands: transportCommandsList(raw.transportCommands),
+    allowedHosts: allowedHostsList(raw.allowedHosts),
+    allowedOrigins: allowedOriginsList(raw.allowedOrigins),
+    bindHost: validateBindHost(raw.bindHost),
+    tokenFile: validateTokenFilePath(raw.tokenFile),
+    sessionTtlSeconds: validateSessionTtlSeconds(raw.sessionTtlSeconds),
+    secureCookies: validateSecureCookies(raw.secureCookies),
+    mailDir: validateOptionalNonEmptyString(raw.mailDir, 'mailDir'),
+    mailActor: validateOptionalNonEmptyString(raw.mailActor, 'mailActor'),
+    mailPeers: stringList(raw.mailPeers, 'mailPeers'),
   };
 }
 
@@ -245,6 +478,15 @@ function compileConfig(raw) {
     queueStaleAfterSeconds: config.queueStaleAfterSeconds,
     queueRefreshSeconds: config.queueRefreshSeconds,
     transportCommands: config.transportCommands,
+    allowedHosts: config.allowedHosts,
+    allowedOrigins: config.allowedOrigins,
+    bindHost: config.bindHost,
+    tokenFile: config.tokenFile,
+    sessionTtlSeconds: config.sessionTtlSeconds,
+    secureCookies: config.secureCookies,
+    mailDir: config.mailDir,
+    mailActor: config.mailActor,
+    mailPeers: config.mailPeers,
     // Every accepted pull-request URL is built from the repository allowlist.
     pullRequestPatterns: config.repositories.map(
       (repository) => new RegExp(`^https://github\\.com/${repository.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}/pull/[0-9]+$`, 'i'),
@@ -546,12 +788,42 @@ function json(res, status, value, extra) {
   respond(res, status, 'application/json; charset=utf-8', JSON.stringify(value), extra);
 }
 
-function pageParameter(searchParams) {
-  const limitText = searchParams.get('limit') ?? '60';
+function pageParameter(searchParams, defaultLimit = '60') {
+  const limitText = searchParams.get('limit') ?? defaultLimit;
   const cursor = searchParams.get('cursor');
   if (!PAGE_LIMIT_PATTERN.test(limitText)) return { error: true };
   if (cursor !== null && (cursor.length > 512 || !CURSOR_PATTERN.test(cursor))) return { error: true };
   return { limit: Number(limitText), cursor };
+}
+
+function readMailBody(req) {
+  return new Promise((resolve, reject) => {
+    let size = 0;
+    let settled = false;
+    const chunks = [];
+    req.on('data', (chunk) => {
+      if (settled) return;
+      size += chunk.length;
+      if (size > MAX_MAIL_BODY_BYTES) {
+        settled = true;
+        chunks.length = 0;
+        req.pause();
+        reject(new DashboardMailError(413, 'Request body too large', 'payload-too-large'));
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => {
+      if (settled) return;
+      settled = true;
+      resolve(Buffer.concat(chunks).toString('utf8'));
+    });
+    req.on('error', () => {
+      if (settled) return;
+      settled = true;
+      reject(new DashboardMailError(400, 'Invalid request', 'invalid-request'));
+    });
+  });
 }
 
 // The cursor carries only the ordering values of the last row shown, never a
@@ -592,14 +864,77 @@ function normalizedOrigin(value) {
   }
 }
 
+function parseStrictOrigin(value) {
+  if (typeof value !== 'string' || value === '' || /\s/.test(value)) return null;
+  if (!/^(https?):\/\/([^/?#@\\]+)$/.test(value)) return null;
+  let parsed;
+  try {
+    parsed = new URL(value);
+  } catch {
+    return null;
+  }
+  if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:')
+    || parsed.username !== '' || parsed.password !== ''
+    || parsed.pathname !== '/' || parsed.search !== '' || parsed.hash !== '' || parsed.hostname === '') {
+    return null;
+  }
+  return parsed;
+}
+
+function originHostMatches(originUrl, host) {
+  if (!originUrl || typeof host !== 'string' || host === '') return false;
+  try {
+    return new URL(`${originUrl.protocol}//${host.toLowerCase()}`).host === originUrl.host;
+  } catch {
+    return false;
+  }
+}
+
+function parseSessionCookieHeader(cookieHeader) {
+  if (typeof cookieHeader !== 'string' || cookieHeader === '') return { state: 'missing' };
+  const matches = [];
+  for (const part of cookieHeader.split(';')) {
+    const trimmed = part.trim();
+    if (trimmed === '') continue;
+    const eq = trimmed.indexOf('=');
+    if (eq === -1) continue;
+    const name = trimmed.slice(0, eq).trim();
+    if (name === SESSION_COOKIE_NAME) {
+      matches.push(trimmed.slice(eq + 1).trim());
+    }
+  }
+  if (matches.length === 0) return { state: 'missing' };
+  if (matches.length > 1) return { state: 'duplicate' };
+  if (matches[0] === '') return { state: 'missing' };
+  return { state: 'present', value: matches[0] };
+}
+
+function buildSessionCookie(value, { maxAge, secure }) {
+  const parts = [
+    `${SESSION_COOKIE_NAME}=${value}`,
+    'HttpOnly',
+    'SameSite=Strict',
+    'Path=/',
+    `Max-Age=${maxAge}`,
+  ];
+  if (secure) parts.push('Secure');
+  return parts.join('; ');
+}
+
+// timingSafeEqual throws ERR_CRYPTO_TIMING_SAFE_EQUAL_LENGTH when the two
+// buffers differ in length, and a caller-supplied value may be any length, so
+// the length is compared first. A mismatch is a failed comparison, never an
+// exception: callers turn that into 400/401 instead of an unhandled 500.
+function constantTimeEquals(given, expected) {
+  if (given.length !== expected.length) return false;
+  return timingSafeEqual(given, expected);
+}
+
 function tokenMatches(header, token) {
   if (typeof header !== 'string' || typeof token !== 'string' || token === '') return false;
   const match = /^Bearer ([^\s]+)$/.exec(header);
   if (!match) return false;
-  const given = Buffer.from(match[1]);
-  const expected = Buffer.from(token);
-  if (given.length !== expected.length) return false;
-  return timingSafeEqual(given, expected);
+  return constantTimeEquals(Buffer.from(match[1]), Buffer.from(token));
 }
 
 export function createDashboardServer(options = {}) {
@@ -612,22 +947,121 @@ export function createDashboardServer(options = {}) {
     assignmentsDir,
     assignmentIdentities,
     staleAfterSeconds,
-    sessionToken = process.env.GHUB_DASHBOARD_TOKEN || undefined,
     sessionSource: injectedSource,
     sessionStaleAfterSeconds: injectedStale,
     transportAdapter = null,
     transportStateDir,
     transportCommands: injectedTransportCommands,
-    transportToken = sessionToken,
     changesWorkspace,
     changesRunGit,
     now,
   } = options;
   const config = compileConfig(configPath ? loadConfigFile(configPath) : rawConfig);
+
+  const envAllowedHosts = process.env.GHUB_DASHBOARD_ALLOWED_HOSTS;
+  const resolvedAllowedHosts = options.allowedHosts !== undefined
+    ? allowedHostsList(options.allowedHosts)
+    : config.allowedHosts.length > 0
+      ? config.allowedHosts
+      : (envAllowedHosts !== undefined && envAllowedHosts !== ''
+        ? allowedHostsList(envAllowedHosts.split(','))
+        : []);
+
+  const envAllowedOrigins = process.env.GHUB_DASHBOARD_ALLOWED_ORIGINS;
+  const resolvedAllowedOrigins = options.allowedOrigins !== undefined
+    ? allowedOriginsList(options.allowedOrigins)
+    : config.allowedOrigins.length > 0
+      ? config.allowedOrigins
+      : (envAllowedOrigins !== undefined && envAllowedOrigins !== ''
+        ? allowedOriginsList(envAllowedOrigins.split(','))
+        : []);
+
+  const envBindHost = process.env.GHUB_DASHBOARD_BIND;
+  const resolvedBindHost = options.bindHost !== undefined
+    ? validateBindHost(options.bindHost)
+    : config.bindHost !== DEFAULT_BIND_HOST
+      ? config.bindHost
+      : (envBindHost !== undefined && envBindHost !== ''
+        ? validateBindHost(envBindHost)
+        : DEFAULT_BIND_HOST);
+
+  const envTokenFile = process.env.GHUB_DASHBOARD_TOKEN_FILE;
+  const resolvedTokenFile = options.tokenFile !== undefined
+    ? validateTokenFilePath(options.tokenFile)
+    : config.tokenFile !== undefined
+      ? config.tokenFile
+      : (envTokenFile !== undefined && envTokenFile !== ''
+        ? validateTokenFilePath(envTokenFile)
+        : undefined);
+
+  const resolvedSessionTtlSeconds = options.sessionTtlSeconds !== undefined
+    ? validateSessionTtlSeconds(options.sessionTtlSeconds)
+    : config.sessionTtlSeconds;
+
+  const resolvedSecureCookies = options.secureCookies !== undefined
+    ? validateSecureCookies(options.secureCookies)
+    : config.secureCookies;
+
+  const envMailDir = process.env.GHUB_MAIL_DIR;
+  const resolvedMailDir = options.mailDir !== undefined
+    ? (options.mailDir === null ? undefined : validateOptionalNonEmptyString(options.mailDir, 'mailDir'))
+    : config.mailDir !== undefined
+      ? config.mailDir
+      : (envMailDir !== undefined && envMailDir !== ''
+        ? validateOptionalNonEmptyString(envMailDir, 'mailDir')
+        : undefined);
+
+  const envMailActor = process.env.GHUB_MAIL_ACTOR;
+  const resolvedMailActor = options.mailActor !== undefined
+    ? validateOptionalNonEmptyString(options.mailActor, 'mailActor')
+    : config.mailActor !== undefined
+      ? config.mailActor
+      : (envMailActor !== undefined && envMailActor !== ''
+        ? validateOptionalNonEmptyString(envMailActor, 'mailActor')
+        : 'owner');
+
+  const envMailPeers = process.env.GHUB_MAIL_PEERS;
+  const resolvedMailPeers = options.mailPeers !== undefined
+    ? stringList(options.mailPeers, 'mailPeers')
+    : config.mailPeers.length > 0
+      ? config.mailPeers
+      : (envMailPeers !== undefined && envMailPeers !== ''
+        ? stringList(envMailPeers.split(',').map((entry) => entry.trim()).filter(Boolean), 'mailPeers')
+        : []);
+
+  if (!isLoopbackBindHost(resolvedBindHost) && resolvedAllowedHosts.length === 0) {
+    fail('non-loopback bindHost requires allowedHosts');
+  }
+
+  const remoteAuthEnabled = resolvedAllowedHosts.length > 0
+    || resolvedAllowedOrigins.length > 0
+    || !isLoopbackBindHost(resolvedBindHost);
+
+  // Credential precedence: options.sessionToken > tokenFile > GHUB_DASHBOARD_TOKEN.
+  let sessionToken;
+  if (typeof options.sessionToken === 'string' && options.sessionToken !== '') {
+    sessionToken = options.sessionToken;
+  } else if (resolvedTokenFile !== undefined) {
+    sessionToken = readTokenFile(resolvedTokenFile);
+  } else if (typeof process.env.GHUB_DASHBOARD_TOKEN === 'string' && process.env.GHUB_DASHBOARD_TOKEN !== '') {
+    sessionToken = process.env.GHUB_DASHBOARD_TOKEN;
+  } else {
+    sessionToken = undefined;
+  }
+
+  if (remoteAuthEnabled && (typeof sessionToken !== 'string' || sessionToken === '' || /\s/.test(sessionToken))) {
+    fail('remote access requires a valid session token or tokenFile');
+  }
+
+  const transportToken = options.transportToken !== undefined ? options.transportToken : sessionToken;
+  const allowedHostSet = new Set(resolvedAllowedHosts);
+  const allowedOriginSet = new Set(resolvedAllowedOrigins);
+  const allowedOriginHostSet = new Set(resolvedAllowedOrigins.map((entry) => new URL(entry).host.toLowerCase()));
+
   const store = eventsDir ?? storeDir();
   const github = createGithubReader({ repositories: config.repositories, run: githubRunner });
   const clock = typeof now === 'function' ? now : () => new Date();
-  const sessionSource = injectedSource ?? createEventLogSessionSource({ dir: store });
+  const sessionSource = injectedSource ?? createEventLogSessionSource({ dir: store, now: clock });
   const sessionStale = injectedStale ?? config.sessionStaleAfterSeconds;
   const assignments = createAssignmentApi({
     stateRoot: assignmentsDir,
@@ -645,6 +1079,203 @@ export function createDashboardServer(options = {}) {
     adapter: transportAdapter,
     ...(now === undefined ? {} : { now }),
   });
+
+  const dashboardMail = createDashboardMail({
+    mailDir: resolvedMailDir,
+    actor: resolvedMailActor,
+    peers: resolvedMailPeers,
+    transportHost,
+    ...(now === undefined ? {} : { now }),
+  });
+
+  // Per-server HMAC-SHA256 key and bounded session tables.
+  const sessionSigningKey = randomBytes(32);
+  const activeSessions = new Map();
+  const revokedSessions = new Set();
+
+  function signSessionPayload(payload) {
+    return createHmac('sha256', sessionSigningKey).update(payload).digest('base64url');
+  }
+
+  function isSecureCookieRequest(req) {
+    return Boolean(resolvedSecureCookies || req.socket?.encrypted);
+  }
+
+  function isAllowedHost(host) {
+    if (typeof host !== 'string' || host === '') return false;
+    if (!remoteAuthEnabled) return HOST_PATTERN.test(host);
+    const lower = host.toLowerCase();
+    if (allowedHostSet.size > 0) return allowedHostSet.has(lower);
+    return allowedOriginHostSet.has(lower) || HOST_PATTERN.test(host);
+  }
+
+  function isAllowedOrigin(origin, host, { requireHostMatch = false } = {}) {
+    if (typeof origin !== 'string') return false;
+    if (!remoteAuthEnabled) {
+      if (!ORIGIN_PATTERN.test(origin)) return false;
+      if (requireHostMatch) return normalizedOrigin(origin) === originOf(host);
+      return true;
+    }
+    const parsed = parseStrictOrigin(origin);
+    if (!parsed) return false;
+    if (allowedOriginSet.size > 0 && !allowedOriginSet.has(parsed.origin)) return false;
+    return originHostMatches(parsed, host);
+  }
+
+  function createSessionRecord() {
+    const nowMs = clock().getTime();
+    for (const [existingSid, record] of activeSessions) {
+      if (nowMs >= record.expMs) activeSessions.delete(existingSid);
+    }
+    while (activeSessions.size >= MAX_ACTIVE_SESSIONS) {
+      const oldest = activeSessions.keys().next().value;
+      activeSessions.delete(oldest);
+    }
+    const sid = randomBytes(16).toString('base64url');
+    const expSec = Math.floor(nowMs / 1000) + resolvedSessionTtlSeconds;
+    const expMs = expSec * 1000;
+    activeSessions.set(sid, { createdAtMs: nowMs, expMs });
+    const payload = `${sid}.${expSec}`;
+    const sig = signSessionPayload(payload);
+    return {
+      sid,
+      cookieValue: `${payload}.${sig}`,
+      expiresAt: new Date(expMs).toISOString(),
+    };
+  }
+
+  function revokeSessionId(sid) {
+    activeSessions.delete(sid);
+    if (revokedSessions.has(sid)) return;
+    while (revokedSessions.size >= MAX_REVOKED_SESSIONS) {
+      const oldest = revokedSessions.keys().next().value;
+      revokedSessions.delete(oldest);
+    }
+    revokedSessions.add(sid);
+  }
+
+  function verifySignedCookieValue(value) {
+    const match = SESSION_COOKIE_PATTERN.exec(value);
+    if (!match) return null;
+    const [, sid, expText, sig] = match;
+    const expectedSig = signSessionPayload(`${sid}.${expText}`);
+    if (!constantTimeEquals(Buffer.from(sig), Buffer.from(expectedSig))) {
+      return null;
+    }
+    const expSec = Number(expText);
+    if (!Number.isSafeInteger(expSec)) return null;
+    return { sid, expSec };
+  }
+
+  function verifySessionCookie(req) {
+    const parsedCookie = parseSessionCookieHeader(req.headers.cookie);
+    if (parsedCookie.state === 'missing') {
+      return { ok: false, status: 401, error: 'Unauthorized', reason: 'missing-session' };
+    }
+    if (parsedCookie.state === 'duplicate') {
+      return { ok: false, status: 400, error: 'Bad request', reason: 'tampered-session' };
+    }
+    const verified = verifySignedCookieValue(parsedCookie.value);
+    if (!verified) {
+      return { ok: false, status: 400, error: 'Bad request', reason: 'tampered-session' };
+    }
+    if (revokedSessions.has(verified.sid)) {
+      return { ok: false, status: 410, error: 'Gone', reason: 'replayed-session' };
+    }
+    const nowMs = clock().getTime();
+    if (nowMs >= verified.expSec * 1000) {
+      activeSessions.delete(verified.sid);
+      return { ok: false, status: 401, error: 'Unauthorized', reason: 'session-expired' };
+    }
+    const record = activeSessions.get(verified.sid);
+    if (!record || nowMs >= record.expMs) {
+      activeSessions.delete(verified.sid);
+      return { ok: false, status: 401, error: 'Unauthorized', reason: 'session-expired' };
+    }
+    return { ok: true, sid: verified.sid, expiresAt: new Date(record.expMs).toISOString() };
+  }
+
+  async function handleSessionLogin(req, res, host, origin) {
+    if (origin === undefined || !isAllowedOrigin(origin, host, { requireHostMatch: true })) {
+      return json(res, 403, { error: 'Forbidden', reason: 'invalid-origin' });
+    }
+    if (typeof sessionToken !== 'string' || sessionToken === '') {
+      return json(res, 503, { error: 'Authentication not configured' });
+    }
+    let bodyText;
+    try {
+      bodyText = await readTransportBody(req);
+    } catch (error) {
+      const status = error && typeof error.status === 'number' ? error.status : 400;
+      return json(res, status, { error: status === 413 ? 'Request body too large' : 'Invalid request' });
+    }
+    let input;
+    try {
+      input = JSON.parse(bodyText);
+    } catch {
+      return json(res, 400, { error: 'Invalid request body' });
+    }
+    if (!input || typeof input !== 'object' || Array.isArray(input)) {
+      return json(res, 400, { error: 'Invalid request body' });
+    }
+    if (typeof input.token !== 'string' || !tokenMatches(`Bearer ${input.token}`, sessionToken)) {
+      return json(res, 401, { error: 'Unauthorized', reason: 'invalid-credentials' });
+    }
+    const created = createSessionRecord();
+    const setCookie = buildSessionCookie(created.cookieValue, {
+      maxAge: resolvedSessionTtlSeconds,
+      secure: isSecureCookieRequest(req),
+    });
+    return json(res, 200, { authenticated: true, expires_at: created.expiresAt }, { 'Set-Cookie': setCookie });
+  }
+
+  function handleSessionStatus(req, res) {
+    const cookieResult = verifySessionCookie(req);
+    if (cookieResult.ok) {
+      return json(res, 200, {
+        authenticated: true,
+        remote_auth: remoteAuthEnabled,
+        expires_at: cookieResult.expiresAt,
+      });
+    }
+    if (cookieResult.reason !== 'missing-session') {
+      return json(res, cookieResult.status, {
+        authenticated: false,
+        error: cookieResult.error,
+        reason: cookieResult.reason,
+      });
+    }
+    if (tokenMatches(req.headers.authorization, sessionToken)) {
+      return json(res, 200, {
+        authenticated: true,
+        remote_auth: remoteAuthEnabled,
+        expires_at: null,
+      });
+    }
+    return json(res, 401, {
+      authenticated: false,
+      error: 'Unauthorized',
+      reason: 'missing-session',
+    });
+  }
+
+  function handleSessionLogout(req, res, host, origin) {
+    if (origin === undefined || !isAllowedOrigin(origin, host, { requireHostMatch: true })) {
+      return json(res, 403, { error: 'Forbidden', reason: 'invalid-origin' });
+    }
+    const parsedCookie = parseSessionCookieHeader(req.headers.cookie);
+    if (parsedCookie.state === 'present') {
+      const verified = verifySignedCookieValue(parsedCookie.value);
+      if (verified) {
+        revokeSessionId(verified.sid);
+      }
+    }
+    const clearCookie = buildSessionCookie('', {
+      maxAge: 0,
+      secure: isSecureCookieRequest(req),
+    });
+    return json(res, 200, { authenticated: false }, { 'Set-Cookie': clearCookie });
+  }
 
   function transportJsonError(res, error) {
     if (error instanceof TransportHostError) {
@@ -668,7 +1299,7 @@ export function createDashboardServer(options = {}) {
       return { status: 401, error: 'Unauthorized', extra: { 'WWW-Authenticate': 'Bearer' } };
     }
     if (originHeader !== undefined
-      && (typeof originHeader !== 'string' || normalizedOrigin(originHeader) !== originOf(host))) {
+      && !isAllowedOrigin(originHeader, host, { requireHostMatch: true })) {
       return { status: 403, error: 'Forbidden' };
     }
     return null;
@@ -734,14 +1365,151 @@ export function createDashboardServer(options = {}) {
     }
   }
 
-  return createServer((req, res) => {
+  function mailJsonError(res, error) {
+    if (error instanceof DashboardMailError) {
+      const extra = error.status === 413 ? { Connection: 'close' } : undefined;
+      return json(res, error.status, {
+        error: error.message,
+        ...(error.reason ? { reason: error.reason } : {}),
+      }, extra);
+    }
+    return json(res, 500, { error: 'Mail request failed' });
+  }
+
+  async function handleMailRequest(req, res, url, host, originHeader) {
+    if (req.method === 'POST' && url.pathname === '/api/mail/messages') {
+      if (originHeader === undefined || !isAllowedOrigin(originHeader, host, { requireHostMatch: true })) {
+        return json(res, 403, { error: 'Forbidden', reason: 'invalid-origin' });
+      }
+    } else if (originHeader !== undefined && !isAllowedOrigin(originHeader, host, { requireHostMatch: true })) {
+      return json(res, 403, { error: 'Forbidden', reason: 'invalid-origin' });
+    }
+
+    if (typeof sessionToken !== 'string' || sessionToken === '') {
+      return json(res, 503, { error: 'Mail requires an authenticated host', reason: 'auth-not-configured' });
+    }
+
+    const cookieResult = verifySessionCookie(req);
+    if (!cookieResult.ok) {
+      if (cookieResult.reason !== 'missing-session') {
+        return json(res, cookieResult.status, {
+          error: cookieResult.error,
+          reason: cookieResult.reason,
+        });
+      }
+      if (!tokenMatches(req.headers.authorization, sessionToken)) {
+        const hasAuthHeader = typeof req.headers.authorization === 'string' && req.headers.authorization !== '';
+        return json(res, 401, {
+          error: 'Unauthorized',
+          reason: hasAuthHeader ? 'invalid-credentials' : 'missing-session',
+        }, { 'WWW-Authenticate': 'Bearer' });
+      }
+    }
+
+    const threadMatch = /^\/api\/mail\/threads\/([^/]+)$/.exec(url.pathname);
+    const commandMatch = /^\/api\/mail\/commands\/([^/]+)$/.exec(url.pathname);
+
+    if (url.pathname === '/api/mail/peers') {
+      if (req.method !== 'GET') return json(res, 405, { error: 'Method not allowed' }, { Allow: 'GET' });
+      if (!dashboardMail.configured) return json(res, 503, { error: 'Mail store unavailable', reason: 'mail-unavailable' });
+      try {
+        return json(res, 200, dashboardMail.listPeers());
+      } catch (error) {
+        return mailJsonError(res, error);
+      }
+    }
+
+    if (url.pathname === '/api/mail/threads') {
+      if (req.method !== 'GET') return json(res, 405, { error: 'Method not allowed' }, { Allow: 'GET' });
+      if (!dashboardMail.configured) return json(res, 503, { error: 'Mail store unavailable', reason: 'mail-unavailable' });
+      const page = pageParameter(url.searchParams, '20');
+      if (page.error) return json(res, 400, { error: 'Invalid page', reason: 'invalid-page' });
+      try {
+        return json(res, 200, dashboardMail.listThreads(page));
+      } catch (error) {
+        return mailJsonError(res, error);
+      }
+    }
+
+    if (threadMatch) {
+      if (req.method !== 'GET') return json(res, 405, { error: 'Method not allowed' }, { Allow: 'GET' });
+      if (!dashboardMail.configured) return json(res, 503, { error: 'Mail store unavailable', reason: 'mail-unavailable' });
+      let threadId;
+      try {
+        threadId = decodeURIComponent(threadMatch[1]);
+      } catch {
+        return json(res, 400, { error: 'Invalid threadId', reason: 'invalid-thread-id' });
+      }
+      const page = pageParameter(url.searchParams, '20');
+      if (page.error) return json(res, 400, { error: 'Invalid page', reason: 'invalid-page' });
+      try {
+        return json(res, 200, dashboardMail.getThreadHistory(threadId, page));
+      } catch (error) {
+        return mailJsonError(res, error);
+      }
+    }
+
+    if (commandMatch) {
+      if (req.method !== 'GET') return json(res, 405, { error: 'Method not allowed' }, { Allow: 'GET' });
+      if (!dashboardMail.configured) return json(res, 503, { error: 'Mail store unavailable', reason: 'mail-unavailable' });
+      let commandId;
+      try {
+        commandId = decodeURIComponent(commandMatch[1]);
+      } catch {
+        return json(res, 400, { error: 'Invalid commandId', reason: 'invalid-command-id' });
+      }
+      try {
+        const receipt = dashboardMail.getReceipt(commandId);
+        if (!receipt) return json(res, 404, { error: 'Not found', reason: 'receipt-not-found' });
+        return json(res, 200, { source: 'available', receipt });
+      } catch (error) {
+        return mailJsonError(res, error);
+      }
+    }
+
+    if (url.pathname === '/api/mail/messages') {
+      if (req.method !== 'POST') return json(res, 405, { error: 'Method not allowed' }, { Allow: 'POST' });
+      if (!dashboardMail.configured) return json(res, 503, { error: 'Mail store unavailable', reason: 'mail-unavailable' });
+      let bodyText;
+      try {
+        bodyText = await readMailBody(req);
+      } catch (error) {
+        return mailJsonError(res, error);
+      }
+      let input;
+      try {
+        input = JSON.parse(bodyText);
+      } catch {
+        return json(res, 400, { error: 'Invalid request body', reason: 'invalid-body' });
+      }
+      if (!input || typeof input !== 'object' || Array.isArray(input)) {
+        return json(res, 400, { error: 'Invalid request body', reason: 'invalid-body' });
+      }
+      try {
+        const receipt = await dashboardMail.sendMessage({
+          commandId: input.commandId,
+          to: input.to,
+          body: input.body,
+          threadId: input.threadId,
+          replyTo: input.replyTo,
+        });
+        return json(res, 200, { source: 'available', receipt });
+      } catch (error) {
+        return mailJsonError(res, error);
+      }
+    }
+
+    return json(res, 404, { error: 'Not found' });
+  }
+
+  const server = createServer((req, res) => {
     const host = req.headers.host;
     const origin = req.headers.origin;
-    if (typeof host !== 'string' || !HOST_PATTERN.test(host)) {
-      return json(res, 403, { error: 'Forbidden' });
+    if (!isAllowedHost(host)) {
+      return json(res, 403, { error: 'Forbidden', reason: 'invalid-origin' });
     }
-    if (origin !== undefined && !ORIGIN_PATTERN.test(origin)) {
-      return json(res, 403, { error: 'Forbidden' });
+    if (origin !== undefined && !isAllowedOrigin(origin, host)) {
+      return json(res, 403, { error: 'Forbidden', reason: 'invalid-origin' });
     }
 
     let url;
@@ -749,6 +1517,58 @@ export function createDashboardServer(options = {}) {
       url = new URL(req.url, 'http://127.0.0.1');
     } catch {
       return json(res, 400, { error: 'Invalid request' });
+    }
+
+    // Public auth routes: served before the remote authentication gate.
+    const authAsset = AUTH_ASSETS.get(url.pathname);
+    if (authAsset) {
+      if (req.method !== 'GET') {
+        return json(res, 405, { error: 'Method not allowed' }, { Allow: 'GET' });
+      }
+      let body;
+      try {
+        body = readFileSync(join(DASHBOARD_DIR, authAsset[0]));
+      } catch {
+        return json(res, 503, { error: 'Dashboard assets unavailable' });
+      }
+      return respond(res, 200, authAsset[1], body);
+    }
+
+    if (url.pathname === '/api/session') {
+      if (req.method === 'GET') return handleSessionStatus(req, res);
+      if (req.method === 'POST') return void handleSessionLogin(req, res, host, origin);
+      return json(res, 405, { error: 'Method not allowed' }, { Allow: 'GET, POST' });
+    }
+
+    if (url.pathname === '/api/session/logout') {
+      if (req.method === 'POST') return handleSessionLogout(req, res, host, origin);
+      return json(res, 405, { error: 'Method not allowed' }, { Allow: 'POST' });
+    }
+
+    // Full-surface auth gate when remote allowlist is configured: every route
+    // outside the public auth surface requires a valid session cookie or Bearer
+    // sessionToken before any route handler runs.
+    if (remoteAuthEnabled) {
+      const cookieResult = verifySessionCookie(req);
+      if (!cookieResult.ok) {
+        if (cookieResult.reason !== 'missing-session') {
+          return json(res, cookieResult.status, {
+            error: cookieResult.error,
+            reason: cookieResult.reason,
+          });
+        }
+        if (!tokenMatches(req.headers.authorization, sessionToken)) {
+          const hasAuthHeader = typeof req.headers.authorization === 'string' && req.headers.authorization !== '';
+          return json(res, 401, {
+            error: 'Unauthorized',
+            reason: hasAuthHeader ? 'invalid-credentials' : 'missing-session',
+          }, { 'WWW-Authenticate': 'Bearer' });
+        }
+      }
+    }
+
+    if (url.pathname.startsWith('/api/mail/')) {
+      return void handleMailRequest(req, res, url, host, origin);
     }
 
     // Assignment writes and transport commands are the only non-GET routes.
@@ -830,10 +1650,17 @@ export function createDashboardServer(options = {}) {
           unsupported: unsupportedCapabilities(),
         });
       }
-      if (!tokenMatches(req.headers.authorization, sessionToken)) {
+      const cookieResult = verifySessionCookie(req);
+      if (!cookieResult.ok && !tokenMatches(req.headers.authorization, sessionToken)) {
+        if (cookieResult.reason !== 'missing-session') {
+          return json(res, cookieResult.status, {
+            error: cookieResult.error,
+            reason: cookieResult.reason,
+          });
+        }
         return json(res, 401, { error: 'Unauthorized' }, { 'WWW-Authenticate': 'Bearer' });
       }
-      if (origin !== undefined && normalizedOrigin(origin) !== originOf(host)) {
+      if (origin !== undefined && !isAllowedOrigin(origin, host, { requireHostMatch: true })) {
         return json(res, 400, { error: 'Origin does not match this host' });
       }
       return void readSessions({
@@ -959,6 +1786,9 @@ export function createDashboardServer(options = {}) {
 
     return json(res, 404, { error: 'Not found' });
   });
+
+  server.dashboardBindHost = resolvedBindHost;
+  return server;
 }
 
 // --- CLI ------------------------------------------------------------------
@@ -978,7 +1808,9 @@ if (main) {
     process.exitCode = 1;
   } else {
     let server;
+    let transport = null;
     let configError = null;
+    let transportError = null;
     try {
       const transportStateDir = process.env.GHUB_TRANSPORT_STATE_DIR || undefined;
       const transportCommands = (process.env.GHUB_TRANSPORT_COMMANDS || '')
@@ -987,32 +1819,86 @@ if (main) {
       // band. It is never taken from a request, so a caller cannot point the
       // server at a directory of its choosing (#94).
       const changesWorkspace = process.env.GHUB_SESSION_WORKSPACE || undefined;
+      // The production owner of the peer (issue #86). The hub never starts a
+      // harness on demand: the operator names one out of band, and an unset
+      // variable is the honest "no peer" state that the capability read and
+      // the command refusal both report.
+      // A command line that cannot be split is a start-up failure like a
+      // rejected configuration: one line and no URL, never a stack trace.
+      transport = createHarnessTransport();
       server = createDashboardServer({
         configPath: process.env.GHUB_DASHBOARD_CONFIG || undefined,
         dbPath: process.env.GHUB_WORK_DB || undefined,
         ...(transportStateDir ? { transportStateDir } : {}),
         ...(transportCommands.length > 0 ? { transportCommands } : {}),
         ...(changesWorkspace ? { changesWorkspace } : {}),
+        ...(transport ? { transportAdapter: transport.adapter } : {}),
       });
     } catch (error) {
       // A first run fails here when the configuration file is missing,
       // unparseable or invalid. Report the one-line cause instead of an
-      // uncaught throw and a module stack trace, and never print a URL.
-      if (!(error instanceof DashboardConfigError)) throw error;
-      configError = error;
+      // uncaught throw and a module stack trace, and never print a URL. A
+      // harness command line that cannot be split fails the same way.
+      if (error instanceof TransportError && error.code === 'invalid-command') {
+        transportError = 'invalid-command';
+      } else if (error instanceof DashboardConfigError) {
+        configError = error;
+      } else {
+        // Any other failure reached us after `createHarnessTransport` may have
+        // spawned the child, and the re-throw below leaves the process: a
+        // harness started for a server that was never built would outlive the
+        // failure, so stop it before the error escapes.
+        if (transport) transport.peer.close();
+        throw error;
+      }
+    }
+    // A harness the operator named is started before the route serves anything,
+    // so a harness that cannot start is a start-up failure rather than a
+    // command that fails later. The adapter's own start is the ACP handshake.
+    if (!configError && transport && !transportError) {
+      try {
+        await transport.adapter.start();
+      } catch {
+        transportError = true;
+      }
     }
     if (configError) {
+      // The configuration is rejected before anything serves; a harness that
+      // was already started has nothing to serve and must not be left running.
+      if (transport) transport.peer.close();
       console.error(`Garden Hub dashboard: ${configError.message}`);
       process.exitCode = 1;
+    } else if (transportError === 'invalid-command') {
+      // The command line itself is malformed; there is no child to stop and
+      // the harness output never crossed a boundary, so nothing else is said.
+      console.error('Garden Hub dashboard: the transport harness command is invalid');
+      process.exitCode = 1;
+    } else if (transportError) {
+      // One line, no URL, and no command line or harness output: the message
+      // names the component that failed, which is what the operator can act on.
+      console.error('Garden Hub dashboard: the transport harness could not start');
+      transport.peer.close();
+      process.exitCode = 1;
     } else {
+      const listenHost = server.dashboardBindHost ?? DEFAULT_BIND_HOST;
+      const displayHost = listenHost.includes(':') ? `[${listenHost}]` : listenHost;
+      // A harness child outlives neither a failed bind nor an ordered close.
+      const stopTransport = () => {
+        if (transport) transport.peer.close();
+      };
       server
-        .listen(port, '127.0.0.1', function ready() {
-          console.log(`Garden Hub dashboard: http://127.0.0.1:${this.address().port}/`);
+        .listen(port, listenHost, function ready() {
+          console.log(`Garden Hub dashboard: http://${displayHost}:${this.address().port}/`);
         })
         .on('error', () => {
-          console.error('Garden Hub dashboard could not start on loopback');
+          console.error(`Garden Hub dashboard could not start on ${listenHost === DEFAULT_BIND_HOST ? 'loopback' : listenHost}`);
           process.exitCode = 1;
+          stopTransport();
         });
+      // The dashboard installs no signal handler (SIGTERM ends it outright, as
+      // documented); a killed hub leaves the child to see its stdin close,
+      // which is the protocol's own EOF.
+      server.on('close', stopTransport);
     }
   }
 }

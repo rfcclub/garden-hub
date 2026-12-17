@@ -8,6 +8,7 @@ import { request } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
+import { TransportError } from './ghub-transport.mjs';
 import { TransportHostError, createTransportHost, checkExactOrigin } from './ghub-transport-host.mjs';
 
 const TOKEN = 'fixture-transport-token';
@@ -64,29 +65,27 @@ test('HOST-2: session-resume is unsupported when no adapter is wired', () => {
   assert.deepEqual(host.enabledCommands, ['session-resume']);
 });
 
-test('HOST-3: unknown command type is refused', () => {
+test('HOST-3: disabled command type is refused', async () => {
   const host = createTransportHost({ token: TOKEN, stateRoot: tmpdirFor('types'), enabledCommands: [], adapter: null, now: () => NOW });
-  assert.rejects(() => host.execute({ headers: { origin: ORIGIN, authorization: `Bearer ${TOKEN}` }, host: HOST, commandId: 'cmd-1', type: 'session-start' }), (error) => error instanceof TransportHostError && error.status === 403 && error.message === 'Command type is disabled');
+  await assert.rejects(() => host.execute({ headers: { origin: ORIGIN, authorization: `Bearer ${TOKEN}` }, host: HOST, commandId: 'cmd-1', type: 'session-start' }), (error) => error instanceof TransportHostError && error.status === 403 && error.message === 'Command type is disabled');
 });
 
-test('HOST-4: start without adapter returns a deterministic refusal, not 503', async () => {
+test('HOST-4: start without adapter fails closed with 503 naming missing peer', async () => {
   const stateRoot = configuredStateRoot('start-refused');
   const host = createTransportHost({ token: TOKEN, stateRoot, enabledCommands: ['session-start'], adapter: null, now: () => NOW });
-  const receipt = await host.execute({ headers: { origin: ORIGIN, authorization: `Bearer ${TOKEN}` }, host: HOST, commandId: 'cmd-start-1', type: 'session-start', params: {} });
-  assert.equal(receipt.outcome.status, 'refused');
-  assert.equal(receipt.outcome.reason, 'no-peer');
-  assert.equal(receipt.outcome.message, 'Transport adapter unavailable');
-  assert.equal(receipt.recorded_at, NOW.toISOString());
+  await assert.rejects(
+    () => host.execute({ headers: { origin: ORIGIN, authorization: `Bearer ${TOKEN}` }, host: HOST, commandId: 'cmd-start-1', type: 'session-start', params: {} }),
+    (error) => error instanceof TransportHostError && error.status === 503 && error.message === 'No transport peer configured',
+  );
 });
 
-test('HOST-5: interrupt without adapter returns a deterministic refusal, not 503', async () => {
+test('HOST-5: interrupt without adapter fails closed with 503 naming missing peer', async () => {
   const stateRoot = configuredStateRoot('cancel-refused');
   const host = createTransportHost({ token: TOKEN, stateRoot, enabledCommands: ['session-cancel'], adapter: null, now: () => NOW });
-  const receipt = await host.execute({ headers: { origin: ORIGIN, authorization: `Bearer ${TOKEN}` }, host: HOST, commandId: 'cmd-cancel-1', type: 'session-cancel', params: { sessionId: 'sess-1' } });
-  assert.equal(receipt.outcome.status, 'refused');
-  assert.equal(receipt.outcome.reason, 'no-peer');
-  assert.equal(receipt.outcome.message, 'Transport adapter unavailable');
-  assert.equal(receipt.recorded_at, NOW.toISOString());
+  await assert.rejects(
+    () => host.execute({ headers: { origin: ORIGIN, authorization: `Bearer ${TOKEN}` }, host: HOST, commandId: 'cmd-cancel-1', type: 'session-cancel', params: { sessionId: 'sess-1' } }),
+    (error) => error instanceof TransportHostError && error.status === 503 && error.message === 'No transport peer configured',
+  );
 });
 
 // --- start command with a live adapter --------------------------------------
@@ -143,6 +142,31 @@ test('HOST-8b: resume reports the harness session when it can honour it', async 
   assert.deepEqual(receipt.outcome, { sessionId: 'sess-known' });
 });
 
+test('HOST-8c: resume reports rpc-error rejections as unknown while preserving local transport failures', async () => {
+  const rpcAdapter = fakeAdapter({
+    async request(method) {
+      assert.equal(method, 'session/load');
+      throw new TransportError('rpc-error', 'unknown session');
+    },
+  });
+  const host = createTransportHost({ token: TOKEN, stateRoot: configuredStateRoot('resume-rpc'), enabledCommands: ['session-resume'], adapter: rpcAdapter, now: () => NOW });
+  const receipt = await host.execute({ headers: { origin: ORIGIN, authorization: `Bearer ${TOKEN}` }, host: HOST, commandId: 'cmd-resume-rpc', type: 'session-resume', params: { sessionId: 'missing' } });
+  assert.equal(receipt.outcome.status, 'unknown');
+  assert.equal(receipt.outcome.reason, 'not-found');
+  assert.equal(receipt.outcome.message, 'unknown session');
+
+  const brokenAdapter = fakeAdapter({
+    async request() {
+      throw new TransportError('invalid-state', 'ACP adapter is not started');
+    },
+  });
+  const brokenHost = createTransportHost({ token: TOKEN, stateRoot: configuredStateRoot('resume-broken'), enabledCommands: ['session-resume'], adapter: brokenAdapter, now: () => NOW });
+  await assert.rejects(
+    () => brokenHost.execute({ headers: { origin: ORIGIN, authorization: `Bearer ${TOKEN}` }, host: HOST, commandId: 'cmd-resume-broken', type: 'session-resume', params: { sessionId: 'missing' } }),
+    (error) => error instanceof TransportHostError && error.status === 502 && error.message === 'Transport command failed',
+  );
+});
+
 test('HOST-9: resume with missing sessionId is refused before the adapter', async () => {
   const saw = [];
   const adapter = fakeAdapter({
@@ -180,7 +204,7 @@ test('HOST-9b: session-answer on an adapter without answerQuestion is a clean 50
       commandId: 'cmd-answer-nope', type: 'session-answer', params: { questionId: 'q-1', optionId: 'allow-once' },
     }),
     (error) => error instanceof TransportHostError && error.status === 503
-      && error.message === 'Transport adapter unavailable',
+      && error.message === 'Transport adapter cannot answer questions',
   );
 });
 
@@ -241,7 +265,7 @@ test('HOST-14: the report names only what this host can answer', () => {
   // surface).
   const host = createTransportHost({ token: TOKEN, stateRoot: tmpdirFor('caps'), enabledCommands: ['session-start'], adapter: fakeAdapter(), now: () => NOW });
   const caps = host.capabilities();
-  assert.deepEqual(Object.keys(caps).sort(), ['answer', 'interrupt', 'permissionRequests', 'policy', 'resume', 'start']);
+  assert.deepEqual(Object.keys(caps).sort(), ['answer', 'commands', 'interrupt', 'permissionRequests', 'policy', 'resume', 'start']);
 });
 
 // --- idempotency: replaying a start command returns the first receipt ------

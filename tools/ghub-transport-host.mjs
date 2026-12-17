@@ -111,7 +111,7 @@ export function checkExactOrigin(headers, host) {
   if (normalized !== `http://${host.toLowerCase()}`) fail(403, 'Forbidden');
 }
 
-function assertCommandId(value, field = 'commandId') {
+export function assertCommandId(value, field = 'commandId') {
   if (typeof value !== 'string' || !COMMAND_ID_PATTERN.test(value)) {
     fail(400, `Invalid ${field}`);
   }
@@ -119,6 +119,20 @@ function assertCommandId(value, field = 'commandId') {
     fail(400, `Invalid ${field}`);
   }
   return value;
+}
+
+export function receiptFor(commandId, type, outcome, at) {
+  // The receipt id is derived from the command id so a retry can be matched
+  // to the first receipt without storing anything secret.
+  const digest = createHash('sha256').update(commandId).digest('hex').slice(0, 32);
+  return {
+    id: `rcpt-${digest}`,
+    command_id: commandId,
+    type,
+    outcome,
+    recorded_at: at,
+    duplicate: false,
+  };
 }
 
 function assertCommandType(value) {
@@ -186,20 +200,6 @@ export function createTransportHost({
     writeJsonAtomically(statePath(), state);
   }
 
-  function receiptFor(commandId, type, outcome, at) {
-    // The receipt id is derived from the command id so a retry can be matched
-    // to the first receipt without storing anything secret.
-    const digest = createHash('sha256').update(commandId).digest('hex').slice(0, 32);
-    return {
-      id: `rcpt-${digest}`,
-      command_id: commandId,
-      type,
-      outcome,
-      recorded_at: at,
-      duplicate: false,
-    };
-  }
-
   // --- deterministic policy --------------------------------------------------
   //
   // The deny-list itself lives in ghub-transport-policy.mjs, where it is
@@ -212,7 +212,6 @@ export function createTransportHost({
       fail(422, `Refused by policy ${verdict.rule}: ${verdict.label}`);
     }
   }
-
   // Commands run concurrently, so the idempotency check cannot be a plain
   // check-then-act split across the command's await. Two things make the
   // ledger safe: `inflight` collapses concurrent retries of one command id
@@ -342,9 +341,11 @@ export function createTransportHost({
   }
 
   async function runCommand(type, params, commandId) {
-    if (!adapter) {
-      return { status: 'refused', reason: 'no-peer', message: 'Transport adapter unavailable' };
-    }
+    // No peer is not a transient fault: nothing in the hub starts a harness on
+    // demand, so a retry cannot help until the operator names one. The refusal
+    // says which component is missing, and the capability read reports the same
+    // fact before the command is attempted (issue #86).
+    if (!adapter) fail(503, 'No transport peer configured');
     if (type === 'session-prompt') {
       applyPolicy(params);
       const turnKey = sessionKeyFor(params);
@@ -391,10 +392,13 @@ export function createTransportHost({
       try {
         return await adapter.request('session/load', params);
       } catch (error) {
-        // A resume the harness cannot honour is reported as unknown, never
-        // as resumed. The adapter surfaces its own errors; anything unknown
-        // here is treated as not-found rather than swallowed.
-        if (error instanceof TransportError) throw error;
+        // A resume the harness cannot honour is reported as unknown, never as
+        // resumed. Peer/RPC rejections (`rpc-error`, `harness-error`) fall
+        // through to `unknown`; local adapter-state, dropped-transport or
+        // malformed-response errors still surface to the caller.
+        if (error instanceof TransportError && error.code !== 'rpc-error' && error.code !== 'harness-error') {
+          throw error;
+        }
         return { status: 'unknown', reason: 'not-found', message: error instanceof Error ? error.message : 'unknown session' };
       }
     }
@@ -425,7 +429,13 @@ export function createTransportHost({
       return initial;
     }
     if (type === 'session-answer') {
-      if (typeof adapter.answerQuestion !== 'function') fail(503, 'Transport adapter unavailable');
+      if (commandCapability('session-answer') === 'unsupported') {
+        // Gate execution on `commandCapability()`, the function `capabilities()`
+        // also uses. It requires the adapter to declare `session-answer` and to
+        // provide both `answerQuestion` and `pendingQuestions`, so disclosure
+        // and execution never disagree (issue #139).
+        fail(503, 'Transport adapter cannot answer questions');
+      }
       const questionId = typeof params.questionId === 'string' ? params.questionId.trim() : '';
       const optionId = typeof params.optionId === 'string' ? params.optionId.trim() : '';
       if (questionId === '' || optionId === '') fail(400, 'Invalid question answer');
@@ -584,34 +594,84 @@ export function createTransportHost({
     return page(count);
   }
 
+  // Three states, one meaning each (#84's contract, applied to every command
+  // type for #86):
+  //
+  //   unsupported           there is no peer this host could ever run the
+  //                         command through, so retrying cannot help; the
+  //                         operator has to name a harness
+  //   available-but-disabled  the peer exists and the operator has not enabled
+  //                         this command type
+  //   available             the peer exists and the command type is enabled
+  //
+  // A 503 alone could not tell the first state from a transient fault, which is
+  // what issue #86 reports: an operator who enabled a command type saw a 503
+  // that read like "try again" instead of "nothing is behind this route".
+  function commandCapability(type) {
+    if (!configured || !adapter) return 'unsupported';
+    // Answering needs more than a peer: the adapter has to carry the answer
+    // surface, and it has to say so (issue #100). All three halves have to hold
+    // together — the adapter's own declaration, the method that answers, and
+    // the method that produces a question id to answer. A declaration that is
+    // absent or `false` is not a claim, so duck-typing a function beside a
+    // silent adapter cannot produce `available`. Without all three the command
+    // is as unreachable as it is with no peer, which is why
+    // `commands['session-answer']` and `answer` agree rather than the one
+    // payload contradicting itself.
+    if (type === 'session-answer') {
+      if (adapter?.capabilities?.methods?.['session-answer'] !== true) return 'unsupported';
+      if (typeof adapter.answerQuestion !== 'function') return 'unsupported';
+      if (typeof adapter.pendingQuestions !== 'function') return 'unsupported';
+    }
+    if (type === 'session-start') {
+      if (typeof adapter.request !== 'function' || adapter?.capabilities?.methods?.['session-new'] !== true) {
+        return 'unsupported';
+      }
+    }
+    if (type === 'session-resume') {
+      if (typeof adapter.request !== 'function' || adapter?.capabilities?.methods?.['session-load'] !== true) {
+        return 'unsupported';
+      }
+    }
+    if (type === 'session-cancel') {
+      if (typeof adapter.send !== 'function') return 'unsupported';
+    }
+    return enabled.has(type) ? 'available' : 'available-but-disabled';
+  }
+
   return {
     configured,
-    capabilities: () => ({
-      start: !configured || typeof adapter?.request !== 'function' || !adapter.capabilities?.methods?.['session-new']
-        ? 'unsupported' : enabled.has('session-start') ? 'available' : 'available-but-disabled',
-      resume: !configured || typeof adapter?.request !== 'function' || !adapter.capabilities?.methods?.['session-load']
-        ? 'unsupported' : enabled.has('session-resume') ? 'available' : 'available-but-disabled',
-      interrupt: !configured || typeof adapter?.send !== 'function'
-        ? 'unsupported' : enabled.has('session-cancel') ? 'available' : 'available-but-disabled',
-      // The policy layer is this host's own: it exists whenever the host is
-      // configured, because a refusal is what it can always honour.
-      policy: configured ? 'available' : 'unsupported',
-      // The changes view and the terminal attach are *not* reported here.
-      // This object answers "what can this host do", and neither one is a
-      // host command: changes is an authenticated read on the dashboard
-      // (`/api/sessions/changes`), and terminal attach has no implementation
-      // anywhere. Listing them here would either claim a capability this
-      // host does not have or imply a surface is missing when it has an
-      // owner — #84 forbids both (#94).
-      answer: !configured || typeof adapter?.answerQuestion !== 'function'
-        ? 'unsupported' : enabled.has('session-answer') ? 'available' : 'available-but-disabled',
-      // Receiving permission requests is a separate fact from answering them:
-      // the adapter must declare that its transport carries agent-initiated
-      // requests. An adapter can be answer-capable without that declaration.
-      permissionRequests: !configured
-        || adapter?.capabilities?.methods?.['session-request-permission'] !== true
-        ? 'unsupported' : 'available',
-    }),
+    // `capabilities()` answers "can this host act"; `listQuestions()` and
+    // `listReceipts()` answer "was this read available". An unconfigured host
+    // is therefore `unsupported` here and `source: 'unavailable'` there —
+    // different questions, deliberately different words. Neither is what an
+    // HTTP caller sees: the dashboard refuses an unconfigured host with 503
+    // before any of this runs (README, "Two layers, two vocabularies").
+    capabilities: () => {
+      const commands = {};
+      for (const type of COMMAND_TYPES) commands[type] = commandCapability(type);
+      return {
+        start: commands['session-start'],
+        resume: commands['session-resume'],
+        interrupt: commands['session-cancel'],
+        // The policy layer is this host's own: it exists whenever the host is
+        // configured, because a refusal is what it can always honour.
+        policy: configured ? 'available' : 'unsupported',
+        // Kept for #84's contract; derived from the same rule as
+        // `commands['session-answer']` so the two cannot disagree.
+        answer: commands['session-answer'],
+        // Receiving permission requests is a separate fact from answering them:
+        // the adapter must declare that its transport carries agent-initiated
+        // requests. An adapter can be answer-capable without that declaration.
+        permissionRequests: !configured
+          || adapter?.capabilities?.methods?.['session-request-permission'] !== true
+          ? 'unsupported' : 'available',
+        // Every command type's own state, so the read names *unreachable, no
+        // peer* next to *enabled but answerless* instead of leaving both to a
+        // 503 that they happen to share.
+        commands,
+      };
+    },
     enabledCommands: [...enabled].sort(),
     execute,
     getReceipt,
