@@ -26,7 +26,7 @@ const CHANGES = 'ghub-session-changes.test.mjs';
 const POLICY = 'ghub-transport-policy.test.mjs';
 const DISCLOSURE = 'ghub-answer-disclosure.test.mjs';
 
-test('start work: refused honestly without a peer', () => runNodeCase(HOST, 'HOST-4'));
+test('start work: refused with 503 naming the missing peer', () => runNodeCase(HOST, 'HOST-4'));
 test('start work: start delegates to the adapter', () => runNodeCase(HOST, 'HOST-6'));
 test('interrupt and resume: interrupt records a request', () => runNodeCase(HOST, 'HOST-5b'));
 test('interrupt and resume: unknown resume is unknown', () => runNodeCase(HOST, 'HOST-8'));

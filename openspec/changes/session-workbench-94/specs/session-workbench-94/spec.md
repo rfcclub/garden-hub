@@ -12,11 +12,13 @@ and the dashboard footnote) must match this document when it lands.
 
 The transport host SHALL admit a `session-start` command type that delegates to
 the adapter's `session/new` request, and SHALL refuse it honestly when no peer is
-wired. The refusal MUST NOT be a 503 that reads like a transient fault.
+wired. The refusal is a `503` that names the missing component (`No transport
+peer configured`), the same fail-closed answer every command type gives (#86);
+no receipt is recorded because nothing was attempted.
 
 #### Scenario: SWB-1 start is refused honestly without a peer
 - **WHEN** `session-start` is enabled and executed with no transport adapter wired
-- **THEN** the receipt outcome is `{ status: "refused", reason: "no-peer" }` and the command returns a receipt, not a 503
+- **THEN** the command fails closed with a `TransportHostError` of status 503 and message `No transport peer configured`, not a receipt
 
 #### Scenario: SWB-2 start delegates to the adapter
 - **WHEN** an adapter is wired and `session-start` executes with params
