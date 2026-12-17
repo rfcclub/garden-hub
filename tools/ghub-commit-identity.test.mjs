@@ -810,25 +810,16 @@ test('IDENT-35: a conflicted rebase --continue accepts the preserved author when
   });
   assert.equal(mainCommit.status, 0, mainCommit.stderr);
 
-  // Make a conflicting commit on lane authored by another non-lane agent (e.g. a picked commit
-  // from a third contributor) so author != MIRIAM during rebase conflict.
+  // Conflicting commit on lane, then rebase Coda's branch onto lane so the replayed commit stops with Coda as author.
   writeFileSync(join(lane, 'shared.txt'), 'lane version\n');
   gitOk(lane, ['add', 'shared.txt'], options);
   const laneCommit = commit(lane, {
     ...options,
     message: 'lane change',
     args: ['-c', `user.name=${MIRIAM.name}`, '-c', `user.email=${MIRIAM.email}`],
-    commitArgs: ['--author', 'Human <human@example.invalid>'],
   });
   assert.equal(laneCommit.status, 0, laneCommit.stderr);
 
-  // Also test when the rebased commit itself is authored by another App (Coda):
-  // rebase main onto a branch that contains Coda's commit conflicting with Miriam's base.
-  const other = join(dirname(lane), 'other-branch-seed');
-  gitOk(main, ['worktree', 'add', '-q', '-b', 'rebase-src', other, 'HEAD'], options);
-  gitOk(lane, ['checkout', '-q', '-b', 'lane-rebase'], options);
-  // Reset lane-rebase back to root before main, commit Miriam's edit, then cherry-pick Coda's commit on top?
-  // Simpler: rebase Coda's commit (on a branch from initial) onto lane's conflicting commit!
   gitOk(main, ['branch', '-f', 'coda-work', 'main'], options);
   gitOk(lane, ['checkout', '-q', 'coda-work'], options);
   const conflict = git(lane, [
