@@ -565,6 +565,15 @@ for (const [name, mutate] of [
     chmodSync(file, 0o600);
     return { ...f.env, GHUB_DASHBOARD_TOKEN_FILE: file };
   }],
+  // MAX_TOKEN_FILE_BYTES in the dashboard (4096): a file one byte larger is
+  // accepted by the installer and then refused at start-up, so `print` must
+  // refuse it too and never install an agent that cannot start.
+  ['a token file larger than the dashboard accepts', (f) => {
+    const file = join(f.root, 'oversized.token');
+    writeFileSync(file, `${'a'.repeat(4097)}\n`);
+    chmodSync(file, 0o600);
+    return { ...f.env, GHUB_DASHBOARD_TOKEN_FILE: file };
+  }],
   ['the raw token in the environment', (f) => ({ ...f.env, GHUB_DASHBOARD_TOKEN: 'tok-in-env-abcdefghijklmnop' })],
 ]) {
   test(`SVC-CONFIG-5: print refuses ${name}`, () => {

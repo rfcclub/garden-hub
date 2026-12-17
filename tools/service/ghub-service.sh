@@ -226,7 +226,8 @@ resolve_work_db() {
 
 # A token file is read by the dashboard, not by this script, so the checks here
 # only keep an operator from installing a path the dashboard would refuse at
-# start-up (a missing file, a link, a world-readable file, an empty file). The
+# start-up (a missing file, a link, a world-readable file, an empty file, a
+# file larger than the dashboard's MAX_TOKEN_FILE_BYTES). The
 # same rules as `readTokenFile` in tools/ghub-dashboard.mjs, checked with the
 # node that will run the agent so the answer is never platform-specific.
 resolve_token_file() {
@@ -249,6 +250,9 @@ resolve_token_file() {
       if (link.isSymbolicLink()) { console.log("GHUB_DASHBOARD_TOKEN_FILE must not be a symbolic link"); process.exit(1); }
       if (!link.isFile()) { console.log("GHUB_DASHBOARD_TOKEN_FILE must be a regular file"); process.exit(1); }
       if ((link.mode & 0o077) !== 0) { console.log("GHUB_DASHBOARD_TOKEN_FILE permissions must be 0600 or stricter"); process.exit(1); }
+      // MAX_TOKEN_FILE_BYTES in the dashboard: a larger file would install and
+      // then refuse to start, which is exactly what these checks exist to stop.
+      if (link.size > 4096) { console.log("GHUB_DASHBOARD_TOKEN_FILE is too large"); process.exit(1); }
       let text;
       try { text = fs.readFileSync(file, "utf8"); } catch { console.log("GHUB_DASHBOARD_TOKEN_FILE cannot be read"); process.exit(1); }
       const token = text.replace(/\r?\n$/, "");
