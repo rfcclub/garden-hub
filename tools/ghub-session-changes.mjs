@@ -218,7 +218,24 @@ export async function readSessionChanges({
     // status succeeds but whose numstat fails is unreadable, not "changed
     // files with no sizes".
     statusText = await git(['status', '--porcelain=v1', '-z', '--untracked-files=normal'], { runner: runGit, cwd });
-    numstatText = await git(['diff', '--numstat', '-z', 'HEAD'], { runner: runGit, cwd });
+    try {
+      numstatText = await git(['diff', '--numstat', '-z', 'HEAD'], { runner: runGit, cwd });
+    } catch (diffError) {
+      if (!(diffError instanceof SessionChangesError) || diffError.code !== 'git-failed') throw diffError;
+      // An unborn repository (no commits yet) rejects `HEAD` with exit 128;
+      // confirm `HEAD` is absent before falling back to the empty tree so real
+      // `git diff` errors on a committed repository still fail closed.
+      let headExists = false;
+      try {
+        await git(['rev-parse', '--verify', '--quiet', 'HEAD'], { runner: runGit, cwd });
+        headExists = true;
+      } catch (revError) {
+        if (!(revError instanceof SessionChangesError) || revError.code !== 'git-failed') throw diffError;
+      }
+      if (headExists) throw diffError;
+      const emptyTree = (await git(['hash-object', '-t', 'tree', '/dev/null'], { runner: runGit, cwd })).trim();
+      numstatText = await git(['diff', '--numstat', '-z', emptyTree], { runner: runGit, cwd });
+    }
   } catch (error) {
     if (error instanceof SessionChangesError && error.code === 'git-failed') {
       return unavailable('git-failed', 'The workspace could not be read by git', observedAt);
