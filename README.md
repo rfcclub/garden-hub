@@ -591,13 +591,16 @@ are returned in an `unsupported` array with `status: "unsupported"`. Answer
 capability is not reported by the dashboard; it is disclosed by the transport
 host, below. The authenticated
 `GET /api/transport/capabilities` reports `answer` as `unsupported` without a
-configured host or an adapter with `answerQuestion`, `available-but-disabled`
-when that method exists but `session-answer` is disabled, and `available` when
-the command is enabled. It also reports `permissionRequests` as `available`
-only when the adapter declares the `session-request-permission` transport
-method; otherwise that fact is `unsupported`. The transport read requires the
-bearer token and an exact origin when one is supplied; an unconfigured host
-returns 503.
+configured host, without an adapter declaring
+`capabilities.methods['session-answer']`, or without an adapter exposing both
+`answerQuestion` and `pendingQuestions` (issue #100: a host that can answer but
+cannot be asked what to answer would promise a question id that never arrives);
+`available-but-disabled` when all three hold but `session-answer` is disabled,
+and `available` when the command is enabled. It also reports
+`permissionRequests` as `available` only when the adapter declares the
+`session-request-permission` transport method; otherwise that fact is
+`unsupported`. The transport read requires the bearer token and an exact origin
+when one is supplied; an unconfigured host returns 503.
 
 The same read reports every command type under `commands`, so the disclosure
 distinguishes the three states issue #86 names:
@@ -671,9 +674,13 @@ authenticated routes, matched before the dashboard's static assets:
 
 - `GET /api/transport/capabilities` - what the host can do with a pending
   question. `answer` is `unsupported` without a configured host, without an
-  adapter, or without an adapter exposing `answerQuestion`; it is
-  `available-but-disabled` when the adapter can answer but `session-answer` is
-  not enabled, and `available` when the command is enabled. It also reports
+  adapter, without an adapter declaring
+  `capabilities.methods['session-answer'] = true`, or without an adapter
+  exposing both `answerQuestion` and `pendingQuestions` — an absent or `false`
+  declaration is not a claim, and duck-typing a function beside a silent
+  adapter does not make one; it is `available-but-disabled` when all three hold
+  but `session-answer` is not enabled, and `available` when the command is
+  enabled. It also reports
   `permissionRequests` as `available` only when the adapter declares the
   `session-request-permission` transport method; otherwise that fact is
   `unsupported`.

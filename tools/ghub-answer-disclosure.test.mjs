@@ -23,11 +23,33 @@ const base = { stateRoot: '/fixture', token: 'fixture-token', adapter };
 // of them without the other two riding along.
 test('answer disclosure reports unsupported without a configured host, a token or an answer method', () => {
   const plainAdapter = { ...adapter, answerQuestion: undefined };
+  // The reachable failure in issue #100: an adapter that can answer but cannot
+  // be asked what to answer. It is legal under the seam's own validator, so
+  // `available` here would promise a question id that can never be read.
+  const cannotListAdapter = { ...adapter, pendingQuestions: undefined };
+  // A declaration that is present but `false` is not a claim, and neither is an
+  // absent one: duck-typing a function beside a silent adapter must not stand
+  // in for the adapter stating that it can answer.
+  const declaresFalseAdapter = {
+    ...adapter,
+    capabilities: { ...adapter.capabilities, methods: { ...adapter.capabilities.methods, 'session-answer': false } },
+  };
+  // The declaration is absent, not `false`: `validateCapabilities` requires a
+  // boolean per declared method, so absence is the only way to say nothing.
+  const declaresNothingMethods = { ...adapter.capabilities.methods };
+  delete declaresNothingMethods['session-answer'];
+  const declaresNothingAdapter = {
+    ...adapter,
+    capabilities: { ...adapter.capabilities, methods: declaresNothingMethods },
+  };
   for (const options of [
     { ...base, stateRoot: undefined, enabledCommands: ['session-answer'] },
     { ...base, token: undefined, enabledCommands: ['session-answer'] },
     { ...base, adapter: null, enabledCommands: ['session-answer'] },
     { ...base, adapter: plainAdapter, enabledCommands: ['session-answer'] },
+    { ...base, adapter: cannotListAdapter, enabledCommands: ['session-answer'] },
+    { ...base, adapter: declaresFalseAdapter, enabledCommands: ['session-answer'] },
+    { ...base, adapter: declaresNothingAdapter, enabledCommands: ['session-answer'] },
   ]) {
     assert.equal(createTransportHost(options).capabilities().answer, 'unsupported');
   }

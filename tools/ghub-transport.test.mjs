@@ -15,7 +15,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import {
-  TransportError, assertOptionsSupported, assertTransportAdapter, projectTransportEvent,
+  TransportError, TRANSPORT_METHODS, assertOptionsSupported, assertTransportAdapter,
+  projectTransportEvent, validateCapabilities,
 } from './ghub-transport.mjs';
 import { createAcpAdapter, createReplayPeer } from './ghub-transport-acp.mjs';
 import { TransportHostError, createTransportHost, checkExactOrigin } from './ghub-transport-host.mjs';
@@ -87,6 +88,31 @@ test('TRANSPORT-3: assertOptionsSupported names the first offending option', () 
     () => assertTransportAdapter({ capabilities }),
     (error) => error instanceof TransportError && error.message.includes('start'),
   );
+});
+
+test('TRANSPORT-3b: the validator enforces exactly the exported method list, and the optional half stays optional', () => {
+  // The export and the validator were two lists: `TRANSPORT_METHODS` named a
+  // method the loop never checked, so the export claimed a requirement nothing
+  // enforced. One list is the requirement.
+  const complete = {
+    capabilities: { options: {}, methods: {} },
+    start() {}, stop() {}, request() {}, send() {}, onEvent() {}, onStatus() {}, diagnostics() {},
+  };
+  assert.deepEqual(validateCapabilities(complete.capabilities), { options: {}, methods: {} });
+  for (const method of TRANSPORT_METHODS) {
+    const missing = { ...complete };
+    delete missing[method];
+    assert.throws(
+      () => assertTransportAdapter(missing),
+      (error) => error instanceof TransportError && error.message.includes(method),
+      `an adapter without ${method}() must be refused`,
+    );
+  }
+  // `pendingQuestions` is the optional half of answering: an adapter without it
+  // is still seam-legal, and the host reports its answer as `unsupported`
+  // (issue #100) instead of refusing the adapter outright.
+  assert.equal(TRANSPORT_METHODS.includes('pendingQuestions'), false);
+  assert.doesNotThrow(() => assertTransportAdapter(complete));
 });
 
 test('TRANSPORT-4: a projected event labels its provenance and refuses an invented kind', () => {

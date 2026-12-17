@@ -564,10 +564,19 @@ export function createTransportHost({
   function commandCapability(type) {
     if (!configured || !adapter) return 'unsupported';
     // Answering needs more than a peer: the adapter has to carry the answer
-    // surface. Without it the command is as unreachable as it is with no peer,
-    // which is why `commands['session-answer']` and `answer` agree rather than
-    // the one payload contradicting itself.
-    if (type === 'session-answer' && typeof adapter.answerQuestion !== 'function') return 'unsupported';
+    // surface, and it has to say so (issue #100). All three halves have to hold
+    // together — the adapter's own declaration, the method that answers, and
+    // the method that produces a question id to answer. A declaration that is
+    // absent or `false` is not a claim, so duck-typing a function beside a
+    // silent adapter cannot produce `available`. Without all three the command
+    // is as unreachable as it is with no peer, which is why
+    // `commands['session-answer']` and `answer` agree rather than the one
+    // payload contradicting itself.
+    if (type === 'session-answer') {
+      if (adapter?.capabilities?.methods?.['session-answer'] !== true) return 'unsupported';
+      if (typeof adapter.answerQuestion !== 'function') return 'unsupported';
+      if (typeof adapter.pendingQuestions !== 'function') return 'unsupported';
+    }
     return enabled.has(type) ? 'available' : 'available-but-disabled';
   }
 
