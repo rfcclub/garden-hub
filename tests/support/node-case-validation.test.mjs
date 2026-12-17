@@ -117,4 +117,24 @@ describe('a result line without a subtest header is still a test', () => {
     ], { pass: 0, fail: 1 });
     assert.throws(() => checkNodeResult(result, 'headerless-leaf'), assert.AssertionError);
   });
+
+  test('sibling result lines at one indent stay children of their parent', () => {
+    // Two headerless siblings: the second must not be read as a second root,
+    // which would clear the stack and orphan the tree.
+    const result = {
+      status: 0,
+      signal: null,
+      stderr: '',
+      stdout: [
+        'TAP version 13',
+        '# Subtest: parent',
+        '    ok 1 - first-child',
+        '    ok 2 - second-child',
+        'ok 3 - parent',
+        '1..3', '# tests 3', '# suites 1', '# pass 3', '# fail 0',
+        '# cancelled 0', '# skipped 0', '# todo 0', '',
+      ].join('\n'),
+    };
+    assert.equal(checkNodeResult(result, 'parent'), 1);
+  });
 });

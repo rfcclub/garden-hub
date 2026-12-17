@@ -84,6 +84,13 @@ function parseTap(result, tap) {
     if (outcome) {
       const indent = outcome[1].length;
       while (stack.length > 0 && stack[stack.length - 1].indent > indent) stack.pop();
+      // A completed node at this same indentation is a sibling that has already
+      // reported: pop it so this line attaches to the shared parent instead of
+      // clearing the stack and orphaning the tree.
+      while (stack.length > 0 && stack[stack.length - 1].indent === indent &&
+             stack[stack.length - 1].outcome !== null && stack[stack.length - 1].name !== outcome[4]) {
+        stack.pop();
+      }
       let node = stack[stack.length - 1];
       if (!node || node.indent !== indent || node.name !== outcome[4]) {
         // No open header for this result line: this reporter prints leaf
