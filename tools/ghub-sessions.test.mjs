@@ -944,3 +944,496 @@ test('SESSION-37: a new block after session-ended reports its own since rather t
   assert.equal(session.attention.open, true);
   assert.equal(session.attention.since, t3);
 });
+
+// --- a probe's session declaration (#89, scope items 1-2) ------------------
+//
+// `read()` could only say "here are records". A probe that has a session
+// attached and nothing to report had no way to say so, so the silent session —
+// the one the owner must see — was indistinguishable from a session that is not
+// there. And the six fields a probe can prove about a session (workspace,
+// channel, turn, queue depth, last inbound/outbound) had nowhere to live: a
+// record is a timed event, and these are current state with no instant of their
+// own.
+//
+// So `read()` may also declare `sessions`. A declaration is per-session state,
+// not an event: it produces a row on its own, and every field it does not prove
+// is null ('unknown' for `channel`), named in `provenance.unproven`, and the
+// row's `provenance.complete` goes false. A source that never declares
+// `sessions` is unaffected, down to the absence of these keys on its rows.
+
+test('SESSION-38: a declared session with nothing to report is a row, not an absence', async () => {
+  const { readSessions } = await import('./ghub-sessions.mjs');
+  const source = {
+    id: 'codex',
+    read: () => ({ observedAt: iso(0), records: [], sessions: [{ id: 'sess-1', harness: 'codex' }] }),
+  };
+  const page = await readSessions({
+    sessionSource: source, now: () => NOW, harnesses: new Map([['codex', 'Codex']]),
+  });
+
+  assert.equal(page.sessions.length, 1, 'a silent session is the one the owner must see');
+  const [session] = page.sessions;
+  assert.equal(session.state, 'unknown', 'nothing was observed about what the process is doing');
+  assert.equal(session.liveness.state, 'unknown');
+  assert.equal(session.liveness.observed_at, null);
+  assert.equal(session.attention.open, false);
+  assert.equal(session.attention.kind, null);
+
+  // The probe looked just now and saw the session, so the row is current; what
+  // it could not report is the process, not the existence.
+  assert.equal(session.observed_at, iso(0));
+  assert.equal(session.stale, false);
+  assert.equal(session.harness, 'Codex', 'the declaration names the harness, and labels stay allowlisted');
+  assert.equal(session.workspace, null);
+
+  assert.equal(session.provenance.reason, 'no-observation');
+  assert.equal(session.provenance.complete, false);
+  // Seven questions, not six: the six probe fields, plus whether the owner is
+  // being waited on. A declaration that names a session and never addresses
+  // attention has left the one question this slice exists for unanswered, so it
+  // is named here rather than counted as a silence.
+  assert.deepEqual(session.provenance.unproven,
+    ['workspace', 'channel', 'turn', 'queue_depth', 'last_inbound_at', 'last_outbound_at',
+      'attention']);
+
+  // The page neither calls itself complete nor explains itself with a reason it
+  // never earned: this source was read, it declared a session, that session
+  // said nothing.
+  assert.equal(page.complete, false);
+  assert.ok(page.incomplete_reasons.includes('no-observation'));
+  assert.equal(page.incomplete_reasons.includes('empty-source'), false,
+    'the source is not empty; it named a session');
+});
+
+test('SESSION-39: the six probe fields cross the boundary, and proven ones are not flagged', async () => {
+  const { readSessions } = await import('./ghub-sessions.mjs');
+  const source = {
+    id: 'codex',
+    read: () => ({
+      observedAt: iso(0),
+      records: [{ instance_id: 'sess-1', type: 'HEARTBEAT', event_id: 'a', ts: iso(-2 * 60_000) }],
+      sessions: [{
+        id: 'sess-1',
+        harness: 'codex',
+        workspace: '/work/garden-hub',
+        channel: 'connected',
+        turn: { started_at: iso(-3 * 60_000) },
+        queue_depth: 2,
+        last_inbound_at: iso(-4 * 60_000),
+        last_outbound_at: iso(-5 * 60_000),
+        // The row is only certifiable if the probe also answered the wait
+        // question. `null` is the explicit "I looked and nobody is waiting",
+        // which is an answer; omitting it would leave that question unproven
+        // and the row incomplete however many of the six it proved.
+        attention: null,
+      }],
+    }),
+  };
+  const page = await readSessions({ sessionSource: source, now: () => NOW });
+  const [session] = page.sessions;
+
+  assert.equal(session.workspace, '/work/garden-hub');
+  assert.equal(session.channel, 'connected');
+  assert.deepEqual(session.turn, { started_at: iso(-3 * 60_000) });
+  assert.equal(session.queue_depth, 2);
+  assert.equal(session.last_inbound_at, iso(-4 * 60_000));
+  assert.equal(session.last_outbound_at, iso(-5 * 60_000));
+
+  // Nothing was left unproven, so the row is certified and carries no list to
+  // explain. `unproven` absent is the difference between "this source was never
+  // asked" and "this source proved everything".
+  assert.equal(session.provenance.complete, true);
+  assert.equal(session.provenance.reason, null);
+  assert.equal('unproven' in session.provenance, false);
+  assert.equal(page.complete, true);
+});
+
+test('SESSION-40: queue_depth is null unless observed, and 0 is an observation', async () => {
+  const { readSessions } = await import('./ghub-sessions.mjs');
+  const source = {
+    id: 'probe',
+    read: () => ({
+      observedAt: iso(0),
+      records: [],
+      sessions: [
+        // An empty queue the probe actually looked at is a claim: it stays 0.
+        { id: 'empty', harness: 'codex', queue_depth: 0 },
+        // Absent is not empty; the field defaults to nothing, never to healthy.
+        { id: 'absent', harness: 'codex' },
+        // A value of the wrong shape is not a depth either.
+        { id: 'stringy', harness: 'codex', queue_depth: '3' },
+        { id: 'negative', harness: 'codex', queue_depth: -1 },
+        { id: 'fractional', harness: 'codex', queue_depth: 1.5 },
+      ],
+    }),
+  };
+  const page = await readSessions({ sessionSource: source, now: () => NOW });
+  assert.equal(page.sessions.length, 5);
+  const depths = page.sessions.map((session) => session.queue_depth).sort((a, b) => {
+    if (a === b) return 0;
+    if (a === null) return 1;
+    if (b === null) return -1;
+    return a - b;
+  });
+  assert.deepEqual(depths, [0, null, null, null, null],
+    'one row proved an empty queue; four could not prove a depth and say null rather than 0');
+
+  // And a row that could not prove its depth says so, instead of implying the
+  // queue is empty.
+  for (const session of page.sessions) {
+    if (session.queue_depth !== null) continue;
+    assert.ok(session.provenance.unproven.includes('queue_depth'));
+  }
+});
+
+test('SESSION-41: a declared session that has records keeps both axes and the declared fields', async () => {
+  const { readSessions } = await import('./ghub-sessions.mjs');
+  const source = {
+    id: 'codex',
+    read: () => ({
+      observedAt: iso(0),
+      records: [
+        { instance_id: 's', type: 'BLOCKER_REPORTED', event_id: 'a', ts: iso(-9 * HOUR_MS) },
+        { instance_id: 's', type: 'HEARTBEAT', event_id: 'b', ts: iso(-1 * 60_000) },
+      ],
+      sessions: [{ id: 's', harness: 'codex', workspace: '/work/garden-hub' }],
+    }),
+  };
+  const page = await readSessions({ sessionSource: source, now: () => NOW });
+  const [session] = page.sessions;
+
+  // The wait comes from the records and is unaffected by the declaration.
+  assert.equal(session.state, 'waiting');
+  assert.equal(session.attention.since, iso(-9 * HOUR_MS));
+  assert.equal(session.liveness.state, 'working');
+  // The path comes from the declaration.
+  assert.equal(session.workspace, '/work/garden-hub');
+  // The row is fresh (a heartbeat a minute ago), so staleness is not its reason;
+  // what is missing is the five fields this probe cannot prove.
+  assert.equal(session.stale, false);
+  assert.equal(session.provenance.reason, 'probe-fields-unproven');
+  assert.equal(session.provenance.complete, false);
+  assert.deepEqual(session.provenance.unproven,
+    ['channel', 'turn', 'queue_depth', 'last_inbound_at', 'last_outbound_at']);
+});
+
+test('SESSION-42: a declaration that cannot name its session is not a session', async () => {
+  const { readSessions } = await import('./ghub-sessions.mjs');
+  const source = {
+    id: 'codex',
+    read: () => ({
+      observedAt: iso(0),
+      records: [],
+      sessions: [
+        { harness: 'codex' },
+        { id: '   ', harness: 'codex' },
+        { id: null, harness: 'codex' },
+        { id: 'ok', harness: 'codex' },
+      ],
+    }),
+  };
+  const page = await readSessions({ sessionSource: source, now: () => NOW });
+
+  assert.equal(page.sessions.length, 1, 'only the declaration that names itself becomes a row');
+  assert.equal(page.complete, false);
+  assert.ok(page.incomplete_reasons.includes('missing-session-id'));
+});
+
+test('SESSION-43: a source that declares no sessions keeps slice 1 behaviour exactly', async () => {
+  const { projectSessions } = await import('./ghub-sessions.mjs');
+  const records = [
+    { instance_id: 'run-a', type: 'HEARTBEAT', event_id: 'a', ts: iso(-2 * 60_000) },
+  ];
+
+  const undeclared = projectSessions({ records, observedAt: iso(0), now: () => NOW });
+  const emptyDeclaration = projectSessions({
+    records, declaredSessions: [], observedAt: iso(0), now: () => NOW,
+  });
+
+  for (const page of [undeclared, emptyDeclaration]) {
+    const [session] = page.sessions;
+    assert.equal(session.state, 'working');
+    // The six keys are absent, not null: this source was never asked these
+    // questions, so it has no unproven claim to report. Emitting nulls here
+    // would make every existing source permanently incomplete.
+    for (const key of ['channel', 'turn', 'queue_depth', 'last_inbound_at', 'last_outbound_at']) {
+      assert.equal(key in session, false, `${key} is absent on an undeclared row`);
+    }
+    assert.equal('unproven' in session.provenance, false);
+    assert.equal(session.provenance.complete, true);
+    assert.equal(page.complete, true);
+  }
+
+  // And a declaration that says nothing at all is still a row, because the
+  // probe named the session: silence is the fact, not an absence.
+  const declared = projectSessions({
+    records: [], declaredSessions: [{ id: 'quiet', harness: 'codex' }],
+    observedAt: iso(0), now: () => NOW,
+  });
+  assert.equal(declared.sessions.length, 1);
+  assert.equal(declared.sessions[0].state, 'unknown');
+});
+
+test('SESSION-44: a declaration from an undeclared source is shown, never vouched for', async () => {
+  const { readSessions } = await import('./ghub-sessions.mjs');
+  const source = {
+    id: 'composite',
+    read: () => ({
+      observedAt: iso(0),
+      sources: ['codex'],
+      records: [],
+      sessions: [
+        { id: '1', source: 'codex', harness: 'codex', workspace: '/a' },
+        { id: '1', source: 'claude', harness: 'claude', workspace: '/b' },
+      ],
+    }),
+  };
+  const page = await readSessions({ sessionSource: source, now: () => NOW });
+
+  // Two harnesses may each legitimately use "1"; the declaration carries the
+  // same source label a record does, so the two stay two sessions.
+  assert.equal(page.sessions.length, 2);
+  assert.deepEqual(page.sessions.map((session) => session.provenance.source).sort(), ['claude', 'codex']);
+  assert.equal(new Set(page.sessions.map((session) => session.id)).size, 2);
+
+  const unvouched = page.sessions.find((session) => session.provenance.source === 'claude');
+  assert.equal(unvouched.provenance.complete, false);
+  assert.equal(unvouched.provenance.reason, 'undeclared-source');
+  assert.equal(unvouched.workspace, '/b', 'the row is shown with what it declared, not dropped');
+  assert.ok(page.incomplete_reasons.includes('undeclared-source'));
+});
+
+test('SESSION-45: a declared wait crosses without records, and its class is only what was proved', async () => {
+  const { readSessions } = await import('./ghub-sessions.mjs');
+  const source = {
+    id: 'reasonix',
+    read: () => ({
+      observedAt: iso(0),
+      records: [],
+      sessions: [
+        // A card the probe can classify: the owner may allow or deny.
+        { id: 'tool', harness: 'reasonix', attention: { open: true, kind: 'permission', since: iso(-9 * HOUR_MS), summary: 'Run tests?' } },
+        // A wait the probe saw but cannot classify. The class is null, and the
+        // row still reports the wait: silence is the failure this exists to stop.
+        { id: 'unclassified', harness: 'reasonix', attention: { open: true, kind: 'plan_approval', since: iso(-2 * HOUR_MS) } },
+        // Explicitly nothing waiting. Not the same as never asked.
+        { id: 'idle', harness: 'reasonix', attention: null },
+      ],
+    }),
+  };
+  const page = await readSessions({ sessionSource: source, now: () => NOW });
+
+  const waiting = page.sessions.filter((s) => s.state === 'waiting');
+  assert.equal(waiting.length, 2, 'a wait observed with no records is still a wait');
+
+  const proven = page.sessions.find((s) => s.attention.kind === 'permission');
+  assert.equal(proven.state, 'waiting');
+  assert.equal(proven.attention.open, true);
+  assert.equal(proven.attention.since, iso(-9 * HOUR_MS));
+  assert.equal(proven.attention.summary, 'Run tests?');
+  assert.ok(proven.provenance.unproven.includes('channel'),
+    'the six probe fields are still unproven on a row that proved its wait');
+
+  const unclassified = page.sessions.find((s) => s.attention.open && s.attention.kind === null);
+  assert.ok(unclassified, 'a fourth kind is never invented; the class stays null');
+  assert.equal(unclassified.state, 'waiting');
+  assert.equal(unclassified.provenance.reason, 'attention-kind-unproven');
+
+  const idle = page.sessions.find((s) => s.attention.open === false);
+  assert.equal(idle.state, 'unknown', 'no liveness and no wait is unknown, never done');
+});
+
+test('SESSION-46: a wait with no proven age is representable, and the age is never the read instant', async () => {
+  const { readSessions } = await import('./ghub-sessions.mjs');
+  const source = {
+    id: 'reasonix',
+    read: () => ({
+      observedAt: iso(0),
+      records: [],
+      sessions: [
+        // A live card whose appearance instant nothing records (verified: the
+        // Reasonix decision path carries no timestamp at all).
+        { id: 'undated', harness: 'reasonix', attention: { open: true, kind: 'permission' } },
+      ],
+    }),
+  };
+  const page = await readSessions({ sessionSource: source, now: () => NOW });
+  const [session] = page.sessions;
+
+  assert.equal(session.attention.open, true, 'the wait is reported even though its age is unknown');
+  assert.equal(session.attention.since, null, 'the read instant must not become the wait age');
+  assert.equal(session.state, 'waiting');
+  assert.equal(session.provenance.reason, 'attention-since-unproven');
+  assert.equal(session.provenance.complete, false);
+  assert.ok(session.provenance.unproven.includes('attention-since'));
+});
+
+test('SESSION-47: an undated wait sorts after every dated one, and is never dropped', async () => {
+  const { readSessions } = await import('./ghub-sessions.mjs');
+  const source = {
+    id: 'reasonix',
+    read: () => ({
+      observedAt: iso(0),
+      records: [],
+      sessions: [
+        { id: 'undated', harness: 'reasonix', attention: { open: true, kind: 'permission' } },
+        { id: 'one-hour', harness: 'reasonix', attention: { open: true, kind: 'permission', since: iso(-1 * HOUR_MS) } },
+        { id: 'nine-hours', harness: 'reasonix', attention: { open: true, kind: 'permission', since: iso(-9 * HOUR_MS) } },
+      ],
+    }),
+  };
+  const page = await readSessions({ sessionSource: source, now: () => NOW });
+
+  assert.equal(page.sessions.length, 3, 'an unknown age cannot make a row disappear');
+  assert.deepEqual(
+    page.sessions.map((s) => s.attention.since),
+    [iso(-9 * HOUR_MS), iso(-1 * HOUR_MS), null],
+    'longest proven wait first; an unknown age claims neither end of the order',
+  );
+});
+
+test('SESSION-48: a declared summary is flattened and bounded, and a bad one costs only itself', async () => {
+  const { readSessions } = await import('./ghub-sessions.mjs');
+  const source = {
+    id: 'reasonix',
+    read: () => ({
+      observedAt: iso(0),
+      records: [],
+      sessions: [
+        { id: 'multiline', harness: 'reasonix', attention: { open: true, kind: 'permission', summary: 'Run\nrm -rf /\t?' } },
+        { id: 'toolong', harness: 'reasonix', attention: { open: true, kind: 'permission', summary: 'x'.repeat(281) } },
+        { id: 'control', harness: 'reasonix', attention: { open: true, kind: 'permission', summary: 'bell\u0007' } },
+      ],
+    }),
+  };
+  const page = await readSessions({ sessionSource: source, now: () => NOW });
+
+  const multiline = page.sessions.find((s) => s.attention.summary === 'Run rm -rf / ?');
+  assert.ok(multiline, 'a newline cannot draw another row in a terminal view');
+
+  for (const session of page.sessions.filter((s) => s.attention.summary !== 'Run rm -rf / ?')) {
+    assert.equal(session.attention.summary, null);
+    assert.equal(session.state, 'waiting', 'a bad summary does not cost the wait, only the text');
+  }
+});
+
+test('SESSION-49: a probe-declared wait and a record-declared wait do not merge into a guess', async () => {
+  const { readSessions } = await import('./ghub-sessions.mjs');
+  const source = {
+    id: 'codex',
+    read: () => ({
+      observedAt: iso(0),
+      // An older block, still unresolved.
+      records: [{ instance_id: 's', type: 'BLOCKER_REPORTED', event_id: 'a', ts: iso(-9 * HOUR_MS) }],
+      // The live card the probe can see is a different, later affair.
+      sessions: [{
+        id: 's', harness: 'codex',
+        attention: { open: true, kind: 'permission', since: iso(-2 * HOUR_MS), summary: 'Approve deploy?' },
+      }],
+    }),
+  };
+  const page = await readSessions({ sessionSource: source, now: () => NOW });
+  const [session] = page.sessions;
+
+  assert.equal(session.state, 'waiting');
+  // The live card describes what is being asked now; an older block's class must
+  // not stand in for it.
+  assert.equal(session.attention.kind, 'permission');
+  assert.equal(session.attention.summary, 'Approve deploy?');
+  // The age is the longest proven wait across both, not the newest.
+  assert.equal(session.attention.since, iso(-9 * HOUR_MS),
+    'the owner has been waited on for nine hours, whatever the current card asks');
+});
+
+test('SESSION-50: a declared instant past the future bound is dropped, not displayed', async () => {
+  const { projectSessions } = await import('./ghub-sessions.mjs');
+  const page = projectSessions({
+    records: [],
+    declaredSessions: [{
+      id: 'ahead',
+      harness: 'codex',
+      // A wait that allegedly began tomorrow. An instant past the allowance is
+      // not an observation of anything, so it is dropped like an unparseable
+      // one: the row keeps the wait and loses only the age.
+      attention: { open: true, kind: 'permission', since: iso(24 * HOUR_MS) },
+      turn: { started_at: iso(24 * HOUR_MS) },
+      last_inbound_at: iso(24 * HOUR_MS),
+    }],
+    observedAt: iso(0),
+    now: () => NOW,
+  });
+  const [session] = page.sessions;
+
+  assert.equal(session.attention.open, true);
+  assert.equal(session.attention.since, null, 'an age that has not elapsed is not an age');
+  assert.equal(session.provenance.reason, 'attention-since-unproven');
+  assert.equal(session.turn.started_at, null);
+  assert.equal(session.last_inbound_at, null);
+
+  // Within the allowance the instant is kept: the bound is a skew guard, not a
+  // refusal to accept a clock that is a few seconds ahead.
+  const near = projectSessions({
+    records: [],
+    declaredSessions: [{ id: 'skewed', harness: 'codex', last_inbound_at: iso(30_000) }],
+    observedAt: iso(0),
+    now: () => NOW,
+  });
+  assert.equal(near.sessions[0].last_inbound_at, iso(30_000));
+});
+
+test('SESSION-51: "not asked" and "proved none" are two answers, and the row names which', async () => {
+  const { readSessions } = await import('./ghub-sessions.mjs');
+  // The three ways a probe can answer "is the owner being waited on", and the
+  // one thing that must never happen: "I did not look" reading the same as
+  // "I looked and nobody is waiting". The first is a gap; the second is a fact.
+  //
+  // This is the distinction a probe owner maps into when they decide what their
+  // harness can actually prove, so the row has to be able to carry it.
+  const PROVEN = {
+    workspace: '/work/garden-hub',
+    channel: 'connected',
+    turn: { started_at: iso(-20 * 60_000) },
+    queue_depth: 0,
+    last_inbound_at: iso(-2 * 60_000),
+    last_outbound_at: iso(-1 * 60_000),
+  };
+  const read = async (extra) => {
+    const source = {
+      id: 'codex',
+      read: () => ({
+        observedAt: iso(0),
+        records: [],
+        sessions: [{ id: 's', harness: 'codex', ...PROVEN, ...extra }],
+      }),
+    };
+    const page = await readSessions({ sessionSource: source, now: () => NOW });
+    return page.sessions[0];
+  };
+
+  const provedNone = await read({ attention: null });
+  const provedClosed = await read({ attention: { open: false } });
+  const notAsked = await read({});
+
+  // Both spellings of "I looked" settle the question, so neither is a gap.
+  // Read through a default: an absent `unproven` key *is* the "nothing was left
+  // unproven" answer, so reaching into it without one would turn the strongest
+  // possible row into a TypeError.
+  for (const [label, row] of [['null', provedNone], ['open:false', provedClosed]]) {
+    assert.equal(row.attention.open, false, `${label}: nothing is waiting`);
+    assert.equal((row.provenance.unproven ?? []).includes('attention'), false,
+      `${label}: the probe answered the question, so the answer is not a gap`);
+  }
+  // "I never looked" is not an answer, and it must be visible as a gap; the
+  // row still cannot claim a wait it has no evidence for.
+  assert.equal(notAsked.attention.open, false);
+  assert.equal(notAsked.provenance.unproven.includes('attention'), true,
+    'a declaration that never addressed attention leaves the question unproven');
+
+  // Every other field is identical across the three rows, so the only thing
+  // separating them is how the probe answered this one question.
+  assert.deepEqual(notAsked.provenance.unproven, ['attention']);
+  // Absent, not empty: a row with nothing left unproven carries no list at all,
+  // which is a stronger statement than a list that happens to be empty.
+  assert.equal('unproven' in provedNone.provenance, false);
+  assert.equal('unproven' in provedClosed.provenance, false);
+});
