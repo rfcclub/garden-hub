@@ -138,6 +138,37 @@ test('PERMISSION-1b: a question that names no session falls back to the only ses
   await adapter.stop();
 });
 
+test('PERMISSION-1c: a question with no session provenance is never cancelled by a turn ending', async () => {
+  let sessionCount = 0;
+  const turn = deferred();
+  const peer = replayPeer({
+    responses: {
+      'session/new': () => ({ sessionId: `sess-${++sessionCount}` }),
+      'session/prompt': () => turn.promise,
+    },
+  });
+  const adapter = await startedAdapter(peer);
+  await adapter.request('session/new', {});
+
+  // Two sessions are open, so an unnamed question has no provenance and no
+  // turn can be attributed to it. sess-2's turn ending must therefore leave it
+  // pending: cancelling it would be cancelling a question that may belong to
+  // the other session's still-live turn.
+  const { sessionId: _omitted, ...unnamedParams } = PERMISSION_PARAMS;
+  const prompt = adapter.request('session/prompt', { sessionId: 'sess-2' });
+  const response = askPermission(peer, unnamedParams);
+  const [question] = adapter.pendingQuestions();
+  assert.equal(question.sessionId, null, 'the question names no session');
+
+  turn.resolve({ stopReason: 'end_turn' });
+  await prompt;
+
+  assert.equal(adapter.pendingQuestions().length, 1, 'an unattributed question outlives another session\'s turn end');
+  adapter.answerQuestion(question.id, 'allow-once');
+  assert.deepEqual(await response, { outcome: { outcome: 'selected', optionId: 'allow-once' } });
+  await adapter.stop();
+});
+
 test('PERMISSION-2: an invalid option does not consume the question; an unknown id is refused', async () => {
   const peer = replayPeer();
   const adapter = await startedAdapter(peer);

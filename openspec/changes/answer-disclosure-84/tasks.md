@@ -18,3 +18,37 @@ failed in degraded mode: 0/5 scenarios covered, no
 `tests/answer-disclosure-84` Orca harness. The node tests are not Orca-mapped.
 `npm test` passed 722 and failed 22: existing suites include long Unix socket
 paths that fail with the session TMPDIR and a Chrome cleanup failure.
+
+### Task 5: Orca evidence shape (issue #102)
+
+The change directory looked like a gate artefact but could never satisfy the
+gate: its traceability keys were short aliases (`unsupported`, `disabled`,
+`enabled`) while `readTestContract` derives mandatory ids as
+`slugify(requirementTitle + " " + scenarioTitle)` and discards every mapping
+whose key is not mandatory. Every mapping was dropped, so the gate fell back to
+`tests/answer-disclosure-84/<capability>/<id>.test.ts`, which does not exist.
+Fixing the keys alone was not enough: the gate executes vitest and the
+behaviour lives in `node:test`.
+
+- [x] `.traceability.yaml` keys are the exact slugified spec ids (5 of 5).
+- [x] `tests/answer-disclosure-84/specs/answer-disclosure.test.ts` gives each id
+  one vitest assertion that runs the named Node case and checks its TAP summary
+  through the shared `tests/support/node-case.mjs` bridge.
+- [x] The two combined Node cases were split so a mapping cites a case that is
+  about that scenario alone: the three host states are three cases, and the
+  unauthorized read is separate from the authenticated read.
+- [ ] `orca verify answer-disclosure-84` -> not measured to PASS here. This
+  worktree's sandbox refuses to `listen` on TCP loopback (`EPERM`), so the two
+  route cases fail before they assert anything and the gate sees no GREEN. It
+  refuses rather than mistaking that for RED, which is correct. With a local
+  `jsdom` stub (no network here, so the declared devDependency is absent) the
+  wrapper runs and the three host-state cases and the static-list case pass;
+  only `authenticated-disclosure-unauthorized-read` fails, and it fails on the
+  socket. The same route was driven end to end over a Unix socket instead --
+  `401` with no token, `401` with a wrong token, `403` with a foreign origin,
+  and `200` with the host's answer state -- so the behaviour the scenario names
+  is proven; only the gate's TCP run is blocked. Re-run
+  `orca verify answer-disclosure-84` where loopback listening is permitted
+  before treating this change as gate-proven.
+- [x] The three host-state cases and the static-list case run without a socket
+  and pass.
