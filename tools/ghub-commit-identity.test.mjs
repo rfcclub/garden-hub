@@ -340,15 +340,17 @@ test('IDENT-19: the hook refuses when its installed checker copy is missing or m
   assert.match(missingRun.stderr, /reinstall/i);
   assert.match(readFileSync(installed.path, 'utf8'), /cannot be verified/);
 
-  // Reinstall and verify a modified or 0-byte installed copy is also refused by content hash.
+  // Reinstall and verify modifying the installed copy to non-empty different
+  // content (so `! -s` passes and the SHA-256 comparison is exercised) refuses.
   installHook({ cwd: lane });
-  writeFileSync(installedCopy, '');
+  writeFileSync(installedCopy, `${readFileSync(installedCopy, 'utf8')}\n// tampered\n`);
   const tamperedRun = commit(lane, options);
-  assert.notEqual(tamperedRun.status, 0, 'a truncated installed checker must not open the guard');
+  assert.notEqual(tamperedRun.status, 0, 'a modified installed checker must not open the guard');
+  assert.match(tamperedRun.stderr, /cannot be verified/);
   assert.match(tamperedRun.stderr, /reinstall/i);
 });
 
-test('IDENT-23: reinstall from a modified checker is refused until uninstall', async () => {
+test('IDENT-36: reinstall from a modified checker is refused until uninstall', async () => {
   const { main, lane, options } = fixture();
   installHook({ cwd: lane });
   const shared = join(gitOk(main, ['rev-parse', '--absolute-git-dir'], options).trim(), 'hooks');
