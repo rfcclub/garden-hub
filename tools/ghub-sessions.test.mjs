@@ -1437,3 +1437,123 @@ test('SESSION-51: "not asked" and "proved none" are two answers, and the row nam
   assert.equal('unproven' in provedNone.provenance, false);
   assert.equal('unproven' in provedClosed.provenance, false);
 });
+
+test('SESSION-52: only an explicit `open:false` rules a wait out; any other unproven shape leaves the question open', async () => {
+  const { readSessions } = await import('./ghub-sessions.mjs');
+  // The declaration is a probe's answer to one question. Three answers exist:
+  // "a wait is open", "nobody is waiting", and nothing at all. An attention
+  // object that never states `open` is the third answer wearing the shape of
+  // the second, and the difference matters: reading it as "nobody is waiting"
+  // drops a declared permission wait on the floor, silently, with a row that
+  // certifies itself.
+  //
+  // So the only shape that settles the question in the negative is the one
+  // that says so. `{}`, `{kind:'permission'}`, `{open:1}`, `[]` all leave it
+  // unproven — the row still cannot claim a wait it has no evidence for, but
+  // it also cannot claim the wait was ruled out.
+  const read = async (attention) => {
+    const source = {
+      id: 'codex',
+      read: () => ({
+        observedAt: iso(0),
+        records: [],
+        sessions: [{ id: 's', harness: 'codex', attention }],
+      }),
+    };
+    const page = await readSessions({ sessionSource: source, now: () => NOW });
+    return page.sessions[0];
+  };
+
+  const unsettled = [
+    ['{}', {}],
+    ["{kind:'permission'}", { kind: 'permission' }],
+    ['{open:1}', { open: 1 }],
+    ["{open:'true'}", { open: 'true' }],
+    ['[]', []],
+  ];
+  for (const [label, attention] of unsettled) {
+    const row = await read(attention);
+    assert.equal(row.attention.open, false, `${label}: no wait is claimed without evidence`);
+    assert.equal(row.attention.since, null, `${label}: and no age is invented`);
+    assert.equal(row.provenance.unproven.includes('attention'), true,
+      `${label}: the shape did not answer, so the answer is not "nobody is waiting"`);
+    assert.equal(row.provenance.complete, false, `${label}: the row does not certify itself`);
+  }
+
+  // The two shapes that do answer stay settled and unflagged, so the fix does
+  // not cost the honest probe anything.
+  for (const [label, attention] of [['null', null], ['{open:false}', { open: false }]]) {
+    const row = await read(attention);
+    assert.equal(row.attention.open, false, `${label}: nothing is waiting`);
+    assert.equal(row.provenance.unproven.includes('attention'), false,
+      `${label}: an answered question is not a gap`);
+  }
+});
+
+test('SESSION-53: an age a record proved is not also reported as an unproven declaration age', async () => {
+  const { readSessions } = await import('./ghub-sessions.mjs');
+  // A declared wait and a record-declared wait are two sources of one fact.
+  // The row reports the earliest proven instant across both; that instant is
+  // the row's answer to "how long has the owner been waited on". Listing
+  // `attention-since` as unproven beside it makes the row contradict itself in
+  // one object: the same field both proved and not.
+  //
+  // The trap is that the *declaration* really did leave its own age unproven.
+  // The gap belongs to the row, not to the declaration, so it is computed
+  // after the merge — from what the row ended up able to say.
+  const source = (attention) => ({
+    id: 'codex',
+    read: () => ({
+      observedAt: iso(0),
+      records: [
+        { instance_id: 's', type: 'BLOCKER_REPORTED', event_id: 'a', ts: iso(-5 * 60_000) },
+      ],
+      sessions: [{ id: 's', harness: 'codex', attention }],
+    }),
+  });
+  const read = async (attention) => {
+    const page = await readSessions({ sessionSource: source(attention), now: () => NOW });
+    return page.sessions[0];
+  };
+
+  for (const [label, attention] of [
+    ["{open:true,kind:'permission'}", { open: true, kind: 'permission' }],
+    ['{open:true}', { open: true }],
+  ]) {
+    const row = await read(attention);
+    assert.equal(row.attention.since, iso(-5 * 60_000),
+      `${label}: the record proved when the wait began, and it is the row's age`);
+    assert.equal(row.state, 'waiting', `${label}: the wait is still open`);
+    assert.equal(row.provenance.unproven.includes('attention-since'), false,
+      `${label}: the row reports this age, so it cannot also call it unproven`);
+  }
+
+  // The kind is a different question and keeps its own gap: the live
+  // declaration describes the wait happening now, and an older record's class
+  // is not evidence for which affair the owner is being asked about.
+  const undatedKind = await read({ open: true });
+  assert.equal(undatedKind.attention.kind, null, 'a record does not stand in for the live wait class');
+  assert.equal(undatedKind.provenance.unproven.includes('attention-kind'), true,
+    'and that gap is real, so it survives the merge');
+
+  // When neither source proves an age, the gap stays — the fix must not become
+  // a general licence to stop reporting it.
+  const noAgeAnywhere = await read({ open: true, kind: 'question' });
+  assert.equal(noAgeAnywhere.attention.since, iso(-5 * 60_000),
+    'this record does prove an age, which is the whole point of the case above');
+  const declaredOnly = await readSessions({
+    sessionSource: {
+      id: 'codex',
+      read: () => ({
+        observedAt: iso(0),
+        records: [],
+        sessions: [{ id: 's', harness: 'codex', attention: { open: true, kind: 'question' } }],
+      }),
+    },
+    now: () => NOW,
+  }).then((page) => page.sessions[0]);
+  assert.equal(declaredOnly.attention.since, null, 'no record, no declared instant, no age');
+  assert.equal(declaredOnly.provenance.unproven.includes('attention-since'), true,
+    'an age nobody proved is still named as unproven');
+  assert.equal(declaredOnly.provenance.reason, 'attention-since-unproven');
+});

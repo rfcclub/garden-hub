@@ -322,13 +322,27 @@ function readDeclaredAttention(declaration, limitMs) {
       unproven: ['attention'],
     };
   }
-  if (declared.open !== true) {
+  if (declared.open === false) {
     // Present and explicitly not open: a second spelling of the same fact, and
     // equally a fact. Nothing waiting, nothing unproven.
     return {
       attention: { open: false, kind: null, since: null, summary: null },
       sinceMs: null,
       unproven: [],
+    };
+  }
+  if (declared.open !== true) {
+    // An attention object that never states `open` is not a denial — it is the
+    // question left unanswered in a shape that merely resembles an answer.
+    // `{}`, `{kind:'permission'}`, `{open:1}` and `[]` all land here, and
+    // reading any of them as "nobody is waiting" would drop a declared
+    // permission wait on the floor with a row that certifies itself. Only
+    // `open === false` settles the question in the negative; everything else
+    // leaves it unproven, so the row claims neither a wait nor its absence.
+    return {
+      attention: { open: false, kind: null, since: null, summary: null },
+      sinceMs: null,
+      unproven: ['attention'],
     };
   }
   const kind = ATTENTION_CLASSES.has(declared.kind) ? declared.kind : null;
@@ -696,16 +710,31 @@ export function projectSessions({
     // open wait: a probe that never answered the question left a gap, while one
     // that answered "nobody is waiting" did not.
     //
-    // One exception, and it is not a courtesy to the probe: the `attention` gap
-    // means "the row cannot say whether the owner is being waited on". When a
-    // record already proved a wait is open — with its own kind and instant —
-    // that question is answered, whatever the declaration failed to say. Naming
-    // it unproven there would put a gap beside a fact that closes it, which is
-    // the same species of lie as reporting silence for an observed wait.
-    const unproven = [
-      ...(probe?.unproven ?? []),
-      ...(declaredWait?.unproven ?? []).filter((name) => !(name === 'attention' && attentionOpen)),
-    ];
+    // Every attention gap is a statement about *the row*, not about the
+    // declaration, so each one is decided after the merge — from what the row
+    // ended up able to say. Three cases, one rule:
+    //
+    // - the `attention` gap means "the row cannot say whether the owner is
+    //   being waited on". When a record already proved a wait is open, that
+    //   question is answered, whatever the declaration failed to say;
+    // - the same for `attention-since`: a record that proved the instant the
+    //   wait began answers the age question, so repeating the declaration's own
+    //   unproven age beside a proved one makes the object contradict itself —
+    //   one field reported and disowned at once;
+    // - `attention-kind` is the case where the merge does *not* answer: the
+    //   live declaration describes the wait happening now, and an older
+    //   record's class is not evidence for which affair the owner is being
+    //   asked about. It keeps its gap unless the row has a class.
+    //
+    // Naming a gap beside the fact that closes it is the same species of lie as
+    // reporting silence for an observed wait, in the other direction.
+    const declaredGaps = (declaredWait?.unproven ?? []).filter((name) => {
+      if (name === 'attention') return !attentionOpen;
+      if (name === 'attention-since') return attentionSince === null;
+      if (name === 'attention-kind') return attentionKind === null;
+      return true;
+    });
+    const unproven = [...(probe?.unproven ?? []), ...declaredGaps];
     // One reason per row, in order of consequence: the class of a live wait is
     // what the owner needs to decide with, so an unproven class outranks an
     // unproven age. Both names still travel in `unproven`.
