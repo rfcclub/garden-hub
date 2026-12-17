@@ -463,10 +463,10 @@ test('IDENT-20: a merge commit is refused, so `git merge`/`git pull` cannot slip
   const { main, lane, options } = fixture();
   installHook({ cwd: lane });
   commitLane(lane, options);
-  advanceMain(main, options);
+  const mainHead = advanceMain(main, options);
 
   const before = commitCount(lane, options);
-  const run = git(lane, ['merge', '--no-ff', '--no-edit', 'main'], options);
+  const run = git(lane, ['merge', '--no-ff', '--no-edit', mainHead], options);
   assert.notEqual(run.status, 0, 'a merge commit must not bypass the guard');
   assert.match(run.stderr, /refus/i);
   assert.ok(run.stderr.includes(CODA.email), `the refusal must name the shared identity: ${run.stderr}`);
@@ -503,10 +503,10 @@ test('IDENT-23: a rebase pick is refused', () => {
   const { main, lane, options } = fixture();
   installHook({ cwd: lane });
   commitLane(lane, options);
-  advanceMain(main, options);
+  const mainHead = advanceMain(main, options);
 
   const before = commitCount(lane, options);
-  const run = git(lane, ['rebase', 'main'], options);
+  const run = git(lane, ['rebase', mainHead], options);
   assert.notEqual(run.status, 0, 'a rebase pick must not bypass the guard');
   assert.match(run.stderr, /refus/i);
   assert.equal(commitCount(lane, options), before, 'a refused rebase leaves the lane where it was');
