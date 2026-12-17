@@ -11,7 +11,9 @@
 # `print` changes nothing: no file is written and launchd is never contacted.
 # The agent runs this checkout's tools/ghub-dashboard.mjs with the absolute
 # node and repository paths resolved now, so a later PATH change cannot break
-# it. Missing paths are an error, never a guess.
+# it. An optional GHUB_WORK_DB and GHUB_DASHBOARD_TOKEN_FILE (a 0600 file; the
+# token itself is never written into the plist) are installed when set.
+# Missing paths are an error, never a guess.
 
 set -euo pipefail
 
@@ -199,6 +201,64 @@ log_dir() {
   printf '%s\n' "${HOME}/Library/Logs/anima"
 }
 
+# The work database and the access token are optional, but a value that is
+# given is used or refused: the installer never falls back to a default path
+# and never silently drops a configured one. Both are resolved here, before
+# anything is written, so `print` shows exactly what `install` would install.
+#
+# The token itself is never written into the plist, which launchd installs mode
+# 0644 and which `print` sends to stdout: the plist names a 0600 file that the
+# dashboard reads at start-up (GHUB_DASHBOARD_TOKEN_FILE). A raw
+# GHUB_DASHBOARD_TOKEN in the operator's environment is refused with a pointer
+# to that file, because accepting it would put the secret in the plist.
+resolve_work_db() {
+  local db="${GHUB_WORK_DB:-}"
+  [ -n "${db}" ] || return 0
+  case "${db}" in
+    /*) ;;
+    *) die "GHUB_WORK_DB is not an absolute path; refusing to install it" ;;
+  esac
+  [ -e "${db}" ] || die "GHUB_WORK_DB does not exist: ${db}"
+  [ -f "${db}" ] || die "GHUB_WORK_DB is not a regular file: ${db}"
+  [ -r "${db}" ] || die "GHUB_WORK_DB is not readable: ${db}"
+  printf '%s\n' "${db}"
+}
+
+# A token file is read by the dashboard, not by this script, so the checks here
+# only keep an operator from installing a path the dashboard would refuse at
+# start-up (a missing file, a link, a world-readable file, an empty file). The
+# same rules as `readTokenFile` in tools/ghub-dashboard.mjs, checked with the
+# node that will run the agent so the answer is never platform-specific.
+resolve_token_file() {
+  local node="$1" file="${GHUB_DASHBOARD_TOKEN_FILE:-}"
+  if [ -n "${GHUB_DASHBOARD_TOKEN:-}" ]; then
+    die "GHUB_DASHBOARD_TOKEN must not be installed into the plist; write it to a 0600 file and set GHUB_DASHBOARD_TOKEN_FILE instead"
+  fi
+  [ -n "${file}" ] || return 0
+  case "${file}" in
+    /*) ;;
+    *) die "GHUB_DASHBOARD_TOKEN_FILE is not an absolute path; refusing to install it" ;;
+  esac
+  local problem
+  problem="$(
+    "${node}" -e '
+      const fs = require("node:fs");
+      const file = process.argv[1];
+      let link;
+      try { link = fs.lstatSync(file); } catch { console.log("GHUB_DASHBOARD_TOKEN_FILE cannot be read"); process.exit(1); }
+      if (link.isSymbolicLink()) { console.log("GHUB_DASHBOARD_TOKEN_FILE must not be a symbolic link"); process.exit(1); }
+      if (!link.isFile()) { console.log("GHUB_DASHBOARD_TOKEN_FILE must be a regular file"); process.exit(1); }
+      if ((link.mode & 0o077) !== 0) { console.log("GHUB_DASHBOARD_TOKEN_FILE permissions must be 0600 or stricter"); process.exit(1); }
+      let text;
+      try { text = fs.readFileSync(file, "utf8"); } catch { console.log("GHUB_DASHBOARD_TOKEN_FILE cannot be read"); process.exit(1); }
+      const token = text.replace(/\r?\n$/, "");
+      if (token === "") { console.log("GHUB_DASHBOARD_TOKEN_FILE must not be empty"); process.exit(1); }
+      if (/\s/.test(token)) { console.log("GHUB_DASHBOARD_TOKEN_FILE must not contain whitespace"); process.exit(1); }
+    ' "${file}" 2>/dev/null
+  )" || die "${problem:-GHUB_DASHBOARD_TOKEN_FILE cannot be read}"
+  printf '%s\n' "${file}"
+}
+
 # Fill the template by literal replacement, not by sed or by parameter
 # expansion: a checkout path may contain `&`, `|`, `\`, `<`, `>` or `@`, all of
 # which sed or bash's `${x//a/b}` would reinterpret (bash 5.2 replaces `&` with
@@ -220,6 +280,23 @@ function xesc(text,   out, i, ch) {
   return out
 }
 {
+  # The optional entries are whole plist fragments, not escaped values: an
+  # unset one removes its line entirely so an unconfigured install keeps the
+  # plist it had before this change.
+  if ($0 == "@WORK_DB_ENTRY@") {
+    if (workdb != "") {
+      print "    <key>GHUB_WORK_DB</key>"
+      print "    <string>" xesc(workdb) "</string>"
+    }
+    next
+  }
+  if ($0 == "@TOKEN_FILE_ENTRY@") {
+    if (tokenfile != "") {
+      print "    <key>GHUB_DASHBOARD_TOKEN_FILE</key>"
+      print "    <string>" xesc(tokenfile) "</string>"
+    }
+    next
+  }
   rest = $0
   out = ""
   while (rest != "") {
@@ -252,16 +329,18 @@ render() {
   # under `plist="$(render)"` the non-zero status was dropped and `install`
   # went on to write a plist with an empty port. Propagate each failure
   # explicitly so the caller's `set -e` sees it.
-  local node port log
+  local node port log workdb tokenfile
   node="$(resolve_node)" || return 1
   port="$(resolve_port)" || return 1
   log="$(log_dir)/garden-hub-dashboard.log" || return 1
+  workdb="$(resolve_work_db)" || return 1
+  tokenfile="$(resolve_token_file "${node}")" || return 1
   [ -f "${TEMPLATE}" ] || die "plist template not found: ${TEMPLATE}"
 
   # Every placeholder must be present, or the agent would launch without that
   # value; refuse instead of writing a half-filled plist.
   local placeholder
-  for placeholder in @NODE@ @REPO@ @PORT@ @LOG@; do
+  for placeholder in @NODE@ @REPO@ @PORT@ @LOG@ @WORK_DB_ENTRY@ @TOKEN_FILE_ENTRY@; do
     grep -qF -- "${placeholder}" "${TEMPLATE}" ||
       die "plist template is missing ${placeholder}: ${TEMPLATE}"
   done
@@ -272,19 +351,23 @@ render() {
       GHUB_SVC_REPO="${REPO}" \
       GHUB_SVC_PORT="${port}" \
       GHUB_SVC_LOG="${log}" \
+      GHUB_SVC_WORK_DB="${workdb}" \
+      GHUB_SVC_TOKEN_FILE="${tokenfile}" \
       awk -v begin=1 '
         BEGIN {
           node = ENVIRON["GHUB_SVC_NODE"]
           repo = ENVIRON["GHUB_SVC_REPO"]
           port = ENVIRON["GHUB_SVC_PORT"]
           logpath = ENVIRON["GHUB_SVC_LOG"]
+          workdb = ENVIRON["GHUB_SVC_WORK_DB"]
+          tokenfile = ENVIRON["GHUB_SVC_TOKEN_FILE"]
         }
         '"${RENDER_AWK}"'
       ' "${TEMPLATE}"
   )" || die "cannot render plist template: ${TEMPLATE}"
 
   case "${plist}" in
-    *@NODE@*|*@REPO@*|*@PORT@*|*@LOG@*)
+    *@NODE@*|*@REPO@*|*@PORT@*|*@LOG@*|*@WORK_DB_ENTRY@*|*@TOKEN_FILE_ENTRY@*)
       die "plist template has an unsubstituted placeholder: ${TEMPLATE}" ;;
   esac
 

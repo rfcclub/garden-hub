@@ -1,0 +1,28 @@
+scenarios:
+  - scenario: installer-accepts-the-work-database-and-an-access-token-unset-configuration-renders-the-previous-plist
+    test: tests/dashboard-service-config-73/orca.test.ts
+    assertion: installer-accepts-the-work-database-and-an-access-token-unset-configuration-renders-the-previous-plist
+  - scenario: installer-accepts-the-work-database-and-an-access-token-configured-work-database
+    test: tests/dashboard-service-config-73/orca.test.ts
+    assertion: installer-accepts-the-work-database-and-an-access-token-configured-work-database
+  - scenario: installer-accepts-the-work-database-and-an-access-token-configured-token-file
+    test: tests/dashboard-service-config-73/orca.test.ts
+    assertion: installer-accepts-the-work-database-and-an-access-token-configured-token-file
+  - scenario: installer-accepts-the-work-database-and-an-access-token-path-values-are-xml-escaped
+    test: tests/dashboard-service-config-73/orca.test.ts
+    assertion: installer-accepts-the-work-database-and-an-access-token-path-values-are-xml-escaped
+  - scenario: the-token-itself-never-enters-the-plist-raw-token-in-the-environment
+    test: tests/dashboard-service-config-73/orca.test.ts
+    assertion: the-token-itself-never-enters-the-plist-raw-token-in-the-environment
+  - scenario: the-token-itself-never-enters-the-plist-installed-plist-has-no-secret
+    test: tests/dashboard-service-config-73/orca.test.ts
+    assertion: the-token-itself-never-enters-the-plist-installed-plist-has-no-secret
+  - scenario: a-configured-path-is-used-or-refused-never-defaulted-unusable-work-database
+    test: tests/dashboard-service-config-73/orca.test.ts
+    assertion: a-configured-path-is-used-or-refused-never-defaulted-unusable-work-database
+  - scenario: a-configured-path-is-used-or-refused-never-defaulted-unusable-token-file
+    test: tests/dashboard-service-config-73/orca.test.ts
+    assertion: a-configured-path-is-used-or-refused-never-defaulted-unusable-token-file
+  - scenario: a-configured-path-is-used-or-refused-never-defaulted-configured-install-proceeds
+    test: tests/dashboard-service-config-73/orca.test.ts
+    assertion: a-configured-path-is-used-or-refused-never-defaulted-configured-install-proceeds

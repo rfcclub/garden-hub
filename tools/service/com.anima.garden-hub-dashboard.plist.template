@@ -17,6 +17,8 @@
     <string>@REPO@/events</string>
     <key>GHUB_DASHBOARD_PORT</key>
     <string>@PORT@</string>
+@WORK_DB_ENTRY@
+@TOKEN_FILE_ENTRY@
   </dict>
   <key>RunAtLoad</key>
   <true/>
