@@ -325,6 +325,18 @@ function readDeclaredAttention(declaration, limitMs) {
   if (declared.open === false) {
     // Present and explicitly not open: a second spelling of the same fact, and
     // equally a fact. Nothing waiting, nothing unproven.
+    //
+    // A denial settles the question whatever else the object carries, so
+    // `{open:false, since:'…'}` and `{open:false, kind:'permission'}` are
+    // denials too, not contradictions. That is a decision, not an oversight:
+    // `kind`, `since` and `summary` describe a wait, and a closed item has no
+    // wait to describe, so those fields make no claim rather than a conflicting
+    // one. The alternative — calling the object unproven whenever it carries
+    // them — would make every probe that fills a fixed shape permanently
+    // incomplete for a question it answered, which is the cost the honest
+    // probe should not pay. What it must never do is *use* them: a closed wait
+    // reports no age and no class, so nothing here can leak a stale instant
+    // into a row that says nobody is waiting.
     return {
       attention: { open: false, kind: null, since: null, summary: null },
       sinceMs: null,

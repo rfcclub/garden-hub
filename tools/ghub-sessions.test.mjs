@@ -1451,13 +1451,29 @@ test('SESSION-52: only an explicit `open:false` rules a wait out; any other unpr
   // that says so. `{}`, `{kind:'permission'}`, `{open:1}`, `[]` all leave it
   // unproven — the row still cannot claim a wait it has no evidence for, but
   // it also cannot claim the wait was ruled out.
+  //
+  // The probe here proves everything else it can: a heartbeat, so the session is
+  // not `no-observation`, and all six probe fields. That is load-bearing rather
+  // than decoration. A sparse probe leaves six `unproven` fields and a
+  // `no-observation` reason behind, so `complete === false` would hold for a row
+  // that never reached the attention question — and that assertion would pass
+  // against the defect it exists to catch. Proving the rest is the only way the
+  // row's incompleteness can be this one answer's doing.
+  const PROVEN = {
+    workspace: '/work/garden-hub',
+    channel: 'connected',
+    turn: { started_at: iso(-20 * 60_000) },
+    queue_depth: 0,
+    last_inbound_at: iso(-2 * 60_000),
+    last_outbound_at: iso(-1 * 60_000),
+  };
   const read = async (attention) => {
     const source = {
       id: 'codex',
       read: () => ({
         observedAt: iso(0),
-        records: [],
-        sessions: [{ id: 's', harness: 'codex', attention }],
+        records: [{ instance_id: 's', type: 'HEARTBEAT', event_id: 'a', ts: iso(-1 * 60_000) }],
+        sessions: [{ id: 's', harness: 'codex', ...PROVEN, attention }],
       }),
     };
     const page = await readSessions({ sessionSource: source, now: () => NOW });
@@ -1475,18 +1491,71 @@ test('SESSION-52: only an explicit `open:false` rules a wait out; any other unpr
     const row = await read(attention);
     assert.equal(row.attention.open, false, `${label}: no wait is claimed without evidence`);
     assert.equal(row.attention.since, null, `${label}: and no age is invented`);
-    assert.equal(row.provenance.unproven.includes('attention'), true,
+    // `attention` is the only gap left, so both assertions below are caused by
+    // it: `complete` cannot be satisfied by something the probe failed to prove.
+    // `unproven` is the authoritative field here — `reason` is one coarse label
+    // for the row and calls an attention-only gap `probe-fields-unproven`, which
+    // is a naming wart on main rather than something this fix should pin.
+    assert.deepEqual(row.provenance.unproven, ['attention'],
       `${label}: the shape did not answer, so the answer is not "nobody is waiting"`);
     assert.equal(row.provenance.complete, false, `${label}: the row does not certify itself`);
   }
 
   // The two shapes that do answer stay settled and unflagged, so the fix does
-  // not cost the honest probe anything.
+  // not cost the honest probe anything. Same probe, same record: this row
+  // certifies itself, which is what makes the failures above this answer's doing
+  // rather than the probe's.
+  //
+  // `null` belongs in this list even though it is not `open:false`: it is the
+  // other spelling of "I looked and nobody is waiting", handled by its own
+  // branch ahead of the shape checks (`declaration.attention === null`), and
+  // SESSION-51 pins it as a fact rather than a gap. The distinction this test
+  // guards is answered-vs-not-answered, and `null` sits on the answered side.
   for (const [label, attention] of [['null', null], ['{open:false}', { open: false }]]) {
     const row = await read(attention);
     assert.equal(row.attention.open, false, `${label}: nothing is waiting`);
-    assert.equal(row.provenance.unproven.includes('attention'), false,
+    assert.equal('unproven' in row.provenance, false,
       `${label}: an answered question is not a gap`);
+    assert.equal(row.provenance.complete, true,
+      `${label}: a probe that proved everything it was asked certifies its row`);
+  }
+
+  // The second half of "only `open:false` settles", which is what settles it
+  // *on its own*. `kind`, `since` and `summary` describe a wait, and a closed
+  // item has none, so a probe that fills a fixed object shape must not be
+  // punished for the fields it did not use — the honest probe does not pay.
+  //
+  // The opposite direction is the risk worth pinning: those fields must not
+  // leak into the row either. An age printed beside `open:false` is a wait the
+  // row says is not happening, and an offer to allow something nobody asked is
+  // worse than a missing age.
+  //
+  // This is a boundary assertion, and worth being honest about what it can
+  // catch. The projection refuses to read a closed declaration three times
+  // over — `readDeclaredAttention` returns nulls, `mergeDeclarations` takes
+  // `sinceMs` from the open waits only, and the projector gates `declaredSince`
+  // on `declaredOpen`. Removing any one of those leaves these cases green;
+  // removing all three fails on the age assertion. So the case pins the row's
+  // contract (nothing from a denial reaches the owner) rather than any single
+  // guard, which is the right level for it: the guards are an implementation
+  // detail the next refactor is allowed to reshape, and what must not change is
+  // what the row says.
+  for (const [label, attention] of [
+    ['{open:false, since}', { open: false, since: iso(-9 * HOUR_MS) }],
+    ["{open:false, kind:'permission'}", { open: false, kind: 'permission' }],
+    ['{open:false, kind, since, summary}', {
+      open: false, kind: 'permission', since: iso(-9 * HOUR_MS), summary: 'allow rm -rf build/?',
+    }],
+  ]) {
+    const row = await read(attention);
+    assert.equal(row.attention.open, false, `${label}: the denial is the answer`);
+    assert.equal(row.attention.since, null,
+      `${label}: a wait that is not happening has no age, so none is printed`);
+    assert.equal(row.attention.kind, null, `${label}: and no class either`);
+    assert.equal(row.attention.summary, null, `${label}: nor an offer to decide about it`);
+    assert.equal('unproven' in row.provenance, false,
+      `${label}: the question was answered, so the extra fields are unused, not unproven`);
+    assert.equal(row.provenance.complete, true, `${label}: and the row certifies itself`);
   }
 });
 
@@ -1536,11 +1605,26 @@ test('SESSION-53: an age a record proved is not also reported as an unproven dec
   assert.equal(undatedKind.provenance.unproven.includes('attention-kind'), true,
     'and that gap is real, so it survives the merge');
 
-  // When neither source proves an age, the gap stays — the fix must not become
-  // a general licence to stop reporting it.
-  const noAgeAnywhere = await read({ open: true, kind: 'question' });
-  assert.equal(noAgeAnywhere.attention.since, iso(-5 * 60_000),
+  // The case the old trailing comment was actually describing sits below; this
+  // one is the assertion that comment had been parked above, kept with a name
+  // that matches what it proves. It is not new coverage — the loop above
+  // already asserts the same instant for two other class shapes — but it was on
+  // `main` before this branch, and dropping it while claiming only to move a
+  // comment is a scope change this fix does not need to make.
+  //
+  // `kind:'question'` is a third class on purpose: the class comes from the
+  // declaration, the instant from the record, and neither is evidence for the
+  // other, so every class proves the age the same way.
+  const recordProvedAge = await read({ open: true, kind: 'question' });
+  assert.equal(recordProvedAge.attention.since, iso(-5 * 60_000),
     'this record does prove an age, which is the whole point of the case above');
+  assert.equal(recordProvedAge.provenance.unproven.includes('attention-since'), false,
+    'and an age the row reports is not also named as unproven');
+
+  // When neither source proves an age, the gap stays — the fix must not become
+  // a general licence to stop reporting it. `declaredOnly` is the case the
+  // comment above the old `noAgeAnywhere` line was actually describing: no
+  // record, no declared instant.
   const declaredOnly = await readSessions({
     sessionSource: {
       id: 'codex',

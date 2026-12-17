@@ -16,13 +16,18 @@ source of one, so a host that cannot be asked what to answer must not report
 `available` either. Given all three, `answer` is `available-but-disabled`
 without the command enabled and `available` with it.
 
-The method keeps the two-field `{answer, permissionRequests}` shape that issue
-#97 settled: it answers "can this host act", so an unconfigured host reports
+The method keeps the `answer` and `permissionRequests` fields that issue #97
+settled: it answers "can this host act", so an unconfigured host reports
 `unsupported` here, while the read methods answer "was this read available" and
 say `source: 'unavailable'`. #100 records a `source` field on this route as out
 of scope, so it is not added. `GET /api/transport/capabilities` uses the
 existing receipt-read bearer and exact-origin checks; an unconfigured host
 returns 503 before disclosure. No token is added to the dashboard.
+
+Issue #86 added a `commands` map to the same payload, naming every command
+type's own state. The #100 gate lives in the one rule that map is built from
+(`commandCapability`), and `answer` is derived from `commands['session-answer']`
+rather than computed beside it, so the two fields cannot disagree.
 
 The new route only discloses configuration; it does not promise a pending
 question or change command authorization and execution.

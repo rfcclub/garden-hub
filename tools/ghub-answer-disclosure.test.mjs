@@ -73,11 +73,22 @@ test('permission-request disclosure follows the peer inbound-request handler, no
   assert.equal(withRequests.answer, 'available');
   assert.equal(withRequests.permissionRequests, 'available');
 
+  // No peer is *unreachable* (#86): every command type is unsupported, and the
+  // payload says so instead of leaving the operator to read a 503.
+  const allUnsupported = {
+    answer: 'unsupported',
+    permissionRequests: 'unsupported',
+    commands: {
+      'session-prompt': 'unsupported',
+      'session-cancel': 'unsupported',
+      'session-answer': 'unsupported',
+    },
+  };
   const unconfigured = createTransportHost({ ...base, stateRoot: undefined, enabledCommands: ['session-answer'] }).capabilities();
-  assert.deepEqual(unconfigured, { answer: 'unsupported', permissionRequests: 'unsupported' });
+  assert.deepEqual(unconfigured, allUnsupported);
 
   const noAdapter = createTransportHost({ ...base, adapter: null, enabledCommands: ['session-answer'] }).capabilities();
-  assert.deepEqual(noAdapter, { answer: 'unsupported', permissionRequests: 'unsupported' });
+  assert.deepEqual(noAdapter, allUnsupported);
 
   // The defect in issue #110: a peer without onRequest cannot create a
   // question, and the disclosure must say so even though answer is available.
@@ -149,6 +160,11 @@ test('an authenticated capabilities read reports host state and rejects a foreig
       assert.deepEqual(response.body, {
         answer: expected,
         permissionRequests: expected === 'unsupported' ? 'unsupported' : 'available',
+        commands: {
+          'session-prompt': expected === 'unsupported' ? 'unsupported' : 'available-but-disabled',
+          'session-cancel': expected === 'unsupported' ? 'unsupported' : 'available-but-disabled',
+          'session-answer': expected,
+        },
       });
     });
   }
@@ -188,7 +204,17 @@ test('DISCLOSURE-97-1: an unconfigured host is refused over HTTP before any func
   // HTTP for an unconfigured host: the read is refused with 503 first.
   const unconfigured = createTransportHost({ token: 'fixture-token', adapter, enabledCommands: ['session-answer'] });
   assert.equal(unconfigured.configured, false);
-  assert.deepEqual(unconfigured.capabilities(), { answer: 'unsupported', permissionRequests: 'unsupported' });
+  assert.deepEqual(unconfigured.capabilities(), {
+    answer: 'unsupported',
+    permissionRequests: 'unsupported',
+    // #86 names every command type's state beside `answer`, so the function
+    // level still reports one vocabulary: `unsupported`, because no peer exists.
+    commands: {
+      'session-prompt': 'unsupported',
+      'session-cancel': 'unsupported',
+      'session-answer': 'unsupported',
+    },
+  });
   assert.deepEqual(unconfigured.listReceipts(), { source: 'unavailable', receipts: [] });
   assert.deepEqual(createTransportHost({}).listQuestions(), {
     source: 'unavailable', questions: [], dropped: 0, incomplete_reasons: [],

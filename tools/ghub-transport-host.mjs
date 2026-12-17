@@ -328,7 +328,11 @@ export function createTransportHost({
   }
 
   async function runCommand(type, params, commandId) {
-    if (!adapter) fail(503, 'Transport adapter unavailable');
+    // No peer is not a transient fault: nothing in the hub starts a harness on
+    // demand, so a retry cannot help until the operator names one. The refusal
+    // says which component is missing, and the capability read reports the same
+    // fact before the command is attempted (issue #86).
+    if (!adapter) fail(503, 'No transport peer configured');
     if (type === 'session-prompt') {
       const turnKey = sessionKeyFor(params);
       hostTotalTurns += 1;
@@ -381,7 +385,11 @@ export function createTransportHost({
       return initial;
     }
     if (type === 'session-answer') {
-      if (typeof adapter.answerQuestion !== 'function') fail(503, 'Transport adapter unavailable');
+      if (typeof adapter.answerQuestion !== 'function') {
+        // The adapter is there but cannot answer: the same missing component as
+        // no adapter at all, from the caller's side (issue #86).
+        fail(503, 'Transport adapter cannot answer questions');
+      }
       const questionId = typeof params.questionId === 'string' ? params.questionId.trim() : '';
       const optionId = typeof params.optionId === 'string' ? params.optionId.trim() : '';
       if (questionId === '' || optionId === '') fail(400, 'Invalid question answer');
@@ -540,6 +548,38 @@ export function createTransportHost({
     return page(count);
   }
 
+  // Three states, one meaning each (#84's contract, applied to every command
+  // type for #86):
+  //
+  //   unsupported           there is no peer this host could ever run the
+  //                         command through, so retrying cannot help; the
+  //                         operator has to name a harness
+  //   available-but-disabled  the peer exists and the operator has not enabled
+  //                         this command type
+  //   available             the peer exists and the command type is enabled
+  //
+  // A 503 alone could not tell the first state from a transient fault, which is
+  // what issue #86 reports: an operator who enabled a command type saw a 503
+  // that read like "try again" instead of "nothing is behind this route".
+  function commandCapability(type) {
+    if (!configured || !adapter) return 'unsupported';
+    // Answering needs more than a peer: the adapter has to carry the answer
+    // surface, and it has to say so (issue #100). All three halves have to hold
+    // together — the adapter's own declaration, the method that answers, and
+    // the method that produces a question id to answer. A declaration that is
+    // absent or `false` is not a claim, so duck-typing a function beside a
+    // silent adapter cannot produce `available`. Without all three the command
+    // is as unreachable as it is with no peer, which is why
+    // `commands['session-answer']` and `answer` agree rather than the one
+    // payload contradicting itself.
+    if (type === 'session-answer') {
+      if (adapter?.capabilities?.methods?.['session-answer'] !== true) return 'unsupported';
+      if (typeof adapter.answerQuestion !== 'function') return 'unsupported';
+      if (typeof adapter.pendingQuestions !== 'function') return 'unsupported';
+    }
+    return enabled.has(type) ? 'available' : 'available-but-disabled';
+  }
+
   return {
     configured,
     // `capabilities()` answers "can this host act"; `listQuestions()` and
@@ -548,25 +588,25 @@ export function createTransportHost({
     // different questions, deliberately different words. Neither is what an
     // HTTP caller sees: the dashboard refuses an unconfigured host with 503
     // before any of this runs (README, "Two layers, two vocabularies").
-    capabilities: () => ({
-      // `available` must mean the owner can answer a question, so it needs all
-      // three halves to hold together (issue #100): the adapter's own
-      // declaration, the method that answers, and the method that produces a
-      // question id to answer. A declaration that is absent or `false` is not a
-      // claim, so duck-typing a function beside a silent adapter cannot produce
-      // `available`.
-      answer: !configured
-        || adapter?.capabilities?.methods?.['session-answer'] !== true
-        || typeof adapter?.answerQuestion !== 'function'
-        || typeof adapter?.pendingQuestions !== 'function'
-        ? 'unsupported' : enabled.has('session-answer') ? 'available' : 'available-but-disabled',
-      // Receiving permission requests is a separate fact from answering them:
-      // the adapter must declare that its transport carries agent-initiated
-      // requests. An adapter can be answer-capable without that declaration.
-      permissionRequests: !configured
-        || adapter?.capabilities?.methods?.['session-request-permission'] !== true
-        ? 'unsupported' : 'available',
-    }),
+    capabilities: () => {
+      const commands = {};
+      for (const type of COMMAND_TYPES) commands[type] = commandCapability(type);
+      return {
+        // Kept for #84's contract; derived from the same rule as
+        // `commands['session-answer']` so the two cannot disagree.
+        answer: commands['session-answer'],
+        // Receiving permission requests is a separate fact from answering them:
+        // the adapter must declare that its transport carries agent-initiated
+        // requests. An adapter can be answer-capable without that declaration.
+        permissionRequests: !configured
+          || adapter?.capabilities?.methods?.['session-request-permission'] !== true
+          ? 'unsupported' : 'available',
+        // Every command type's own state, so the read names *unreachable, no
+        // peer* next to *enabled but answerless* instead of leaving both to a
+        // 503 that they happen to share.
+        commands,
+      };
+    },
     enabledCommands: [...enabled].sort(),
     execute,
     getReceipt,

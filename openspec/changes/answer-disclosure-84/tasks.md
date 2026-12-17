@@ -42,7 +42,8 @@ paths that fail with the session TMPDIR and a Chrome cleanup failure.
   "can this host act" and keeps `unsupported` for an unconfigured host, while
   `listQuestions()`/`listReceipts()` state "was this read available" with
   `source: 'unavailable'`. Adding `source` here would re-open #97 and break
-  `DISCLOSURE-97-1`, which asserts the two-field shape.
+  `DISCLOSURE-97-1`, which asserts the two-vocabulary shape (and, after #86,
+  the `commands` map).
 
 ### Task 7: merge current main into the branch (2026-12-17)
 
@@ -57,9 +58,12 @@ removals were never part of #100.
   gate mapping with the split Node cases, and #127's fix for the
   `REMOTE-AUTH-8` Chrome test.
 - [x] `tools/ghub-transport-host.mjs` is main's file with only the #100 gate
-  applied: main's two-field `{answer, permissionRequests}` shape is kept, and
-  `permissionRequests` still follows the per-peer `session-request-permission`
-  declaration. The cancel ledger and turn tracking are main's and untouched.
+  applied: main's `{answer, permissionRequests, commands}` shape is kept,
+  `permissionRequests` still follows the per-peer
+  `session-request-permission` declaration, and `answer` still derives from
+  `commands['session-answer']`. The cancel ledger and turn tracking are main's
+  and untouched. The gate sits inside `commandCapability`, so every command
+  type and `answer` are judged by the one rule.
 - [x] `tools/ghub-answer-disclosure.test.mjs` is main's file with the #100
   cases added to the `unsupported` case; main's split cases stay split so each
   mapped scenario still cites a case about that scenario alone.
@@ -77,3 +81,29 @@ removals were never part of #100.
 - [x] Each of #100's fix directions was checked by removing it and watching the
   suite go red: dropping `'session-answer': true` from `ACP_METHODS` fails four
   cases, and dropping the `pendingQuestions` gate fails the `unsupported` case.
+
+### Task 8: rebase onto main 748085f (2026-12-17, second pass)
+
+Main moved two commits past `012fdc8` while #113 sat open: `9fa359d` (#86/#123,
+the transport harness and the `commands` map) and `748085f` (#135/#136,
+`SESSION-52`). #86 touched `capabilities()` in the same place #100 does, so the
+merge conflicted in one hunk.
+
+- [x] `tools/ghub-transport-host.mjs`: kept #86's `commands` map and its
+  `answer: commands['session-answer']` derivation, and moved the #100 gate into
+  `commandCapability('session-answer')` — the declaration and both methods are
+  now checked where the map is built, so `answer` and `commands` cannot diverge.
+  #86's `commandCapability` only checked `answerQuestion`; the merge adds the
+  declaration and `pendingQuestions` halves without dropping its peer test.
+- [x] README: #86 rewrote the same bullet twice (the "Transport commands"
+  section and the earlier dashboard paragraph); both now name all three
+  conditions, and "Two layers, two vocabularies" is still main's.
+- [x] `tools/ghub-answer-disclosure.test.mjs` auto-merged: #100's three extra
+  `unsupported` adapters stay in the one `unsupported` case, and #86's cases are
+  untouched, so every mapped scenario still cites a case about itself alone.
+- [x] `design.md`/`tasks.md` no longer call the payload "two-field": #86 added
+  `commands`, and the shape that matters to #97 is the vocabulary, not the
+  field count.
+- [x] Measured on this worktree after the merge: `npm test` passes 920/920 and
+  `orca verify answer-disclosure-84` reports `Coverage: 100% (5/5)`,
+  `Verdict: PASS`.
