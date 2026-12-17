@@ -1505,6 +1505,12 @@ test('SESSION-52: only an explicit `open:false` rules a wait out; any other unpr
   // not cost the honest probe anything. Same probe, same record: this row
   // certifies itself, which is what makes the failures above this answer's doing
   // rather than the probe's.
+  //
+  // `null` belongs in this list even though it is not `open:false`: it is the
+  // other spelling of "I looked and nobody is waiting", handled by its own
+  // branch ahead of the shape checks (`declaration.attention === null`), and
+  // SESSION-51 pins it as a fact rather than a gap. The distinction this test
+  // guards is answered-vs-not-answered, and `null` sits on the answered side.
   for (const [label, attention] of [['null', null], ['{open:false}', { open: false }]]) {
     const row = await read(attention);
     assert.equal(row.attention.open, false, `${label}: nothing is waiting`);
@@ -1599,11 +1605,26 @@ test('SESSION-53: an age a record proved is not also reported as an unproven dec
   assert.equal(undatedKind.provenance.unproven.includes('attention-kind'), true,
     'and that gap is real, so it survives the merge');
 
-  // A wait whose class is proven still has no age of its own: the record is the
-  // only source of one here, and the case above already pinned that. What
-  // follows is the opposite direction — with no record and no declared instant
-  // there is no age at all, and the fix must not become a general licence to
-  // stop naming the gap.
+  // The case the old trailing comment was actually describing sits below; this
+  // one is the assertion that comment had been parked above, kept with a name
+  // that matches what it proves. It is not new coverage — the loop above
+  // already asserts the same instant for two other class shapes — but it was on
+  // `main` before this branch, and dropping it while claiming only to move a
+  // comment is a scope change this fix does not need to make.
+  //
+  // `kind:'question'` is a third class on purpose: the class comes from the
+  // declaration, the instant from the record, and neither is evidence for the
+  // other, so every class proves the age the same way.
+  const recordProvedAge = await read({ open: true, kind: 'question' });
+  assert.equal(recordProvedAge.attention.since, iso(-5 * 60_000),
+    'this record does prove an age, which is the whole point of the case above');
+  assert.equal(recordProvedAge.provenance.unproven.includes('attention-since'), false,
+    'and an age the row reports is not also named as unproven');
+
+  // When neither source proves an age, the gap stays — the fix must not become
+  // a general licence to stop reporting it. `declaredOnly` is the case the
+  // comment above the old `noAgeAnywhere` line was actually describing: no
+  // record, no declared instant.
   const declaredOnly = await readSessions({
     sessionSource: {
       id: 'codex',
