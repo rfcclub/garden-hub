@@ -61,7 +61,7 @@ whoever last wrote that config, and the work is credited to the wrong agent on a
 public repository.
 
 `tools/ghub-commit-identity.mjs` closes that trap. Each worktree *declares* the
-identity it commits as, and a `pre-commit` hook refuses any commit that would
+identity it commits as, and the installed hooks refuse any commit that would
 carry a different one:
 
 ```sh
@@ -73,10 +73,20 @@ node tools/ghub-commit-identity.mjs install                           # owner ac
   ghub-commit-identity.json`, which is inside that worktree's own git directory
   (`.git/worktrees/<name>/`). It is per lane, untracked, and needs no
   `extensions.worktreeConfig`.
-- `install` writes `pre-commit` into the repository's *common* hooks directory,
-  so every worktree is guarded, including ones added later. It never replaces a
-  hook it did not write, and `core.hooksPath` pointing somewhere else is
-  reported instead of being silently bypassed.
+- `install` writes three hooks into the repository's *common* hooks directory:
+  `pre-commit`, `prepare-commit-msg` and `applypatch-msg`. One is not enough.
+  Git runs no `pre-commit` for a merge, a cherry-pick, a revert or a rebase
+  pick — exactly the operations that would carry the shared config's identity —
+  while `prepare-commit-msg` runs for all of them and `--no-verify` does not
+  skip it; the patch backends (`git rebase --apply`, `git am`) run only
+  `applypatch-msg`. Every worktree is covered, including ones added later.
+- `install` never replaces a hook it did not write, and it checks all three
+  paths before writing any of them, so a foreign hook on one name cannot leave a
+  half-installed guard behind. `core.hooksPath` pointing somewhere else is
+  reported instead of being silently bypassed, an empty `core.hooksPath` (which
+  makes git run no hook at all) is refused, and a relative `core.hooksPath` is
+  resolved against the worktree's toplevel, the way git resolves it, not against
+  whatever directory the command happened to run in.
 - The check reads `git var GIT_AUTHOR_IDENT`/`GIT_COMMITTER_IDENT`, so an
   identity passed with `-c` or reported through the environment is seen exactly
   as the commit would use it.
@@ -84,8 +94,15 @@ node tools/ghub-commit-identity.mjs install                           # owner ac
   check on the `+<slug>[bot]` suffix alone would accept a different app that
   happens to share the slug shape.
 - A missing, unreadable or malformed declaration refuses the commit. The
-  committer must equal the declaration; the author may be preserved by a rebase
-  or cherry-pick, but it may not name a different App's numeric uid.
+  committer must equal the declaration in name and email — that is the agent
+  acting now, and it is what a merge, cherry-pick or rebase would otherwise take
+  from the shared config. An author passed with `--author` may not name another
+  App's numeric uid.
+- An author preserved by a real cherry-pick or rebase is *not* policed: git
+  exposes it only through the sequencer state (`CHERRY_PICK_HEAD`,
+  `rebase-merge/author-script`), never to a hook, and preserving the original
+  author of a replayed change is correct — the work really was theirs. The
+  guard on those operations is the committer.
 - `check` reports what is declared and what the commit would carry; `show` and
   `uninstall` are available for inspection and rollback.
 
@@ -391,6 +408,7 @@ with an explicit reason.
 - `GET /auth`, `/auth.js`, `/auth.css` - strict-CSP sign-in page and assets for exchanging an access token for a session cookie.
 - `POST /api/session`, `GET /api/session`, `POST /api/session/logout` - same-origin session cookie exchange, status check, and revocation/logout.
 - `GET /api/sessions` - the read-only session list (slice 1). Accepts `Authorization: Bearer <token>` or a valid `ghub_session` cookie; see "Sessions" below.
+- `GET /api/mail/peers`, `GET /api/mail/threads`, `GET /api/mail/threads/:threadId`, `GET /api/mail/commands/:commandId`, `POST /api/mail/messages` - authenticated owner mail & chat endpoints backed by `ghub-mcp-store.mjs`; see "Owner mail & chat" below.
 - `GET /api/events?limit=60&cursor=...` - bounded pages of the event log, newest first. Only `ts`, `type`, `agent` and `project` cross the boundary; event payloads are never returned.
 - `GET /api/works?limit=60&cursor=...` - bounded pages of blocked work, newest first. The cursor tracks a position in the ordering, not a snapshot: rows inserted or moved ahead of the cursor can be missed in that walk, and previously returned rows moved behind it can be repeated.
 - `GET /api/queue` - a read-only owner queue. It matches blocked reasons against `ownerActionable` and repositories against the allowlist, ignoring repository case. Unknown or future update times sort first, then the oldest updates, with rowid as a tie-breaker. The first 100 matches are returned; `truncated` marks further matches. The page refreshes every 60 seconds by default.
@@ -408,6 +426,28 @@ A queue request times out after 10 seconds. Existing items remain visible with a
 Opening a WAL-mode database for reading can create SQLite sidecar files; their new modification times may make local freshness `unknown` even when the rows are old. The connection does not issue SQL writes.
 
 Safety properties: the server binds IPv4 loopback only; `Host` and `Origin` must be loopback; only `GET` is accepted; responses carry a restrictive `Content-Security-Policy`, `X-Content-Type-Options: nosniff` and `Referrer-Policy: no-referrer`; pagination is bounded; and unknown paths return a plain 404 without reading files outside `dashboard/`.
+
+### Owner mail & chat
+
+When configured with a session token and a mail store directory (`mailDir` / `GHUB_MAIL_DIR`, `mailActor` / `GHUB_MAIL_ACTOR`, `mailPeers` / `GHUB_MAIL_PEERS`), the dashboard exposes an authenticated **Mail** view and API over the same durable `ghub-mcp-store.mjs` store used by the MCP server:
+
+- `GET /api/mail/peers` — configured recipient peers for the owner actor.
+- `GET /api/mail/threads?limit=20&cursor=...` — paginated threads scoped to messages where `from` or `to` is the owner actor, newest first. Reports `complete`, `incomplete_reasons` (`paginated`, `corrupt-records`), `dropped`, and `unavailable_states`.
+- `GET /api/mail/threads/:threadId?limit=20&cursor=...` — paginated message history for a thread in chronological order, scoped to the owner actor.
+- `POST /api/mail/messages` — sends a new message or thread reply (`{ commandId, to, body, threadId?, replyTo? }`). Requires an authenticated session (`ghub_session` cookie or `Authorization: Bearer <token>`) and an exact matching `Origin` header. Bodies are capped at 20,000 characters (32 KB request cap) and rejected specifically on `empty-body`, `body-too-long`, `self-addressed`, `invalid-recipient`, `recipient-mismatch`, `thread-mismatch`, or `409 command-id-conflict`.
+- `GET /api/mail/commands/:commandId` — looks up the idempotent command receipt (`200` with `{ source: "available", receipt }`, or `404 receipt-not-found`). Receipts and the private receipt ledger (`owner-mail-receipts.json`, mode `0600`) never store message bodies or credentials.
+
+**Honest delivery states & provenance:** Every message reports a `delivery` object (`state`, `provenance`, `observed_at`) backed strictly by recorded evidence:
+
+| State | Provenance | Meaning |
+| --- | --- | --- |
+| `queued` | `mail-store` | Persisted in the mail store; unacknowledged and not read, delivered, or answered. |
+| `acknowledged` | `acknowledgement-file` | Recipient wrote an acknowledgement file; answered state is still unavailable. |
+| `prompt-accepted` | `transport-receipt` | A linked transport receipt reported prompt acceptance; not read, delivered, or answered. |
+| `failed` | `transport-receipt` | A linked transport receipt reported failure. |
+| `unknown` | `acknowledgement-file` | Acknowledgement file is corrupt or unreadable. |
+
+`delivered` and `answered` are never claimed and are explicitly returned in `unavailable_states: ["delivered", "answered"]`. On a dropped connection or timeout during `POST /api/mail/messages`, the dashboard UI does not blindly retry `POST`; it marks the send outcome uncertain, keeps the draft and `commandId`, and reconciles against `GET /api/mail/commands/:commandId`.
 
 ### Work database schema
 

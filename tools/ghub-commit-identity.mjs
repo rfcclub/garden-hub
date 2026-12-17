@@ -34,6 +34,18 @@
 //     in name and email. The author may be preserved from elsewhere (a rebase or
 //     a cherry-pick keeps the original author), so an author is refused only
 //     when it names a *different* bot uid - the misattribution this guards.
+//   - A `pre-commit` hook alone is not enough: git runs no `pre-commit` for a
+//     merge, a cherry-pick, a revert or a rebase pick, so the very operations
+//     that write a commit with the shared config's identity would slip past.
+//     `prepare-commit-msg` runs for all of them and `--no-verify` does not skip
+//     it; `applypatch-msg` covers the patch backends (`git rebase --apply`,
+//     `git am`), which run neither of the other two. All three are installed.
+//   - The hooks directory is whatever git itself answers for
+//     `--path-format=absolute --git-path hooks`, so a relative
+//     `core.hooksPath` is resolved against the toplevel (where git resolves
+//     it), not against the caller's directory, and an empty `core.hooksPath`
+//     - which makes git run no hook at all - is refused instead of treated as
+//     unset.
 //   - Every unreadable, missing or malformed declaration refuses the commit.
 //     A guard that opens when its own input is broken is the defect again.
 
@@ -83,12 +95,13 @@ function gitOk(cwd, args) {
 }
 
 // `--git-path` answers where git itself would look, so a linked worktree gets
-// its own file and the main worktree keeps its own. A relative answer is
-// relative to the cwd the command ran in.
+// its own file and the main worktree keeps its own. `--path-format=absolute`
+// makes the answer independent of the directory the caller happens to stand
+// in: a relative answer is anchored at the toplevel, not at the cwd.
 export function declarationPath({ cwd }) {
-  const answer = gitOk(cwd, ['rev-parse', '--git-path', DECLARATION_FILE]).trim();
+  const answer = gitOk(cwd, ['rev-parse', '--path-format=absolute', '--git-path', DECLARATION_FILE]).trim();
   if (!answer) throw new Error('git rev-parse --git-path returned nothing');
-  return answer.startsWith('/') ? answer : join(cwd, answer);
+  return answer;
 }
 
 // A path as the filesystem spells it, so `--git-common-dir`'s answer and a
@@ -104,25 +117,56 @@ function resolveDir(path) {
   }
 }
 
+// Where git itself would run a hook, in absolute form. `--git-path hooks`
+// honours `core.hooksPath`, and its answer is what the hook run uses: a
+// relative `core.hooksPath` is anchored at the toplevel, not at the directory
+// the caller stands in. An empty `core.hooksPath` makes this fail, because git
+// has no hook directory then - it runs no hook at all.
+function gitHooksPath({ cwd }) {
+  const run = git(cwd, ['rev-parse', '--path-format=absolute', '--git-path', 'hooks']);
+  if (run.status !== 0) {
+    const detail = run.stderr.trim() || `exit status ${run.status}`;
+    throw new Error(`cannot tell where git would run hooks (${detail})`);
+  }
+  const answer = run.stdout.trim();
+  if (!answer) throw new Error('git rev-parse --git-path hooks returned nothing');
+  return answer;
+}
+
 export function hooksDir({ cwd }) {
-  const common = gitOk(cwd, ['rev-parse', '--git-common-dir']).trim();
+  const common = gitOk(cwd, ['rev-parse', '--path-format=absolute', '--git-common-dir']).trim();
   if (!common) throw new Error('git rev-parse --git-common-dir returned nothing');
-  const commonPath = common.startsWith('/') ? common : join(cwd, common);
-  const shared = join(commonPath, 'hooks');
+  const shared = join(common, 'hooks');
   // A hook in a per-worktree hooks directory would only guard that worktree,
   // and the trap is that the *shared* config is what every worktree reads. A
   // `core.hooksPath` already pointing at the shared directory is the same
   // place under another name, so it is accepted; anything else is named and
   // refused rather than written where git will not look.
   const configured = git(cwd, ['config', '--get', 'core.hooksPath']);
-  const hooksPath = configured.status === 0 ? configured.stdout.trim() : '';
-  if (hooksPath !== '') {
-    const resolved = hooksPath.startsWith('/') ? hooksPath : join(cwd, hooksPath);
+  const isSet = configured.status === 0;
+  const setting = configured.stdout.trim();
+  if (isSet) {
+    if (setting === '') {
+      throw new Error(
+        `core.hooksPath is set but empty, so git runs no hook at all and a hook in ${shared} `
+        + 'would never fire. Unset core.hooksPath (git config --unset core.hooksPath) and '
+        + 'install this guard again.',
+      );
+    }
+    let resolved;
+    try {
+      resolved = gitHooksPath({ cwd });
+    } catch (error) {
+      throw new Error(
+        `core.hooksPath is set to "${setting}", which git cannot resolve (${error.message}). `
+        + `Point it back at the common hooks directory (${shared}) and install this guard again.`,
+      );
+    }
     if (resolveDir(resolved) !== resolveDir(shared)) {
       throw new Error(
-        `core.hooksPath is set to "${hooksPath}", so a hook in ${shared} would never run. `
-        + 'Point core.hooksPath back at the common hooks directory, or install this guard '
-        + 'there yourself.',
+        `core.hooksPath is set to "${setting}", so git runs hooks from ${resolved} and a hook `
+        + `in ${shared} would never run. Point core.hooksPath back at the common hooks directory, `
+        + 'or install this guard there yourself.',
       );
     }
   }
@@ -284,15 +328,32 @@ export function checkCommitIdentity({ cwd }) {
   return { ok: true, declared, author, committer };
 }
 
-// --- the hook --------------------------------------------------------------
+// --- the hooks -------------------------------------------------------------
 
-function hookScript() {
+// The hook names this guard installs. `pre-commit` covers an ordinary commit;
+// git runs no `pre-commit` for a merge, a cherry-pick, a revert or a rebase
+// pick, so on its own it would miss exactly the operations that write a commit
+// from the shared config. `prepare-commit-msg` runs for all of those and is not
+// skipped by `--no-verify`; the patch backends (`git rebase --apply`, `git am`)
+// run only `applypatch-msg`. Installing all three is what makes the refusal
+// hold for every way a commit is written.
+export const HOOK_NAMES = ['pre-commit', 'prepare-commit-msg', 'applypatch-msg'];
+
+// One script body for all three names: whichever hook runs, it asks the same
+// question about the identity the commit would carry, so the three cannot drift
+// apart. The hook arguments (a message file, a source) are not needed, because
+// the identity is read the same way `check` reads it.
+
+// What the hook was about to do, so the installed script says which operation
+// it guards.
+const HOOK_LABELS = {
+  'pre-commit': 'commit',
+  'prepare-commit-msg': 'commit',
+  'applypatch-msg': 'patch replay',
+};
+
+function hookBody() {
   return [
-    '#!/bin/sh',
-    HOOK_MARKER,
-    '# Installed by `node tools/ghub-commit-identity.mjs install`. Removed by `uninstall`.',
-    '# Refuses a commit whose identity is not the one this worktree declares, so a',
-    '# peer who commits without -c is not credited to whoever wrote the shared config.',
     'set -eu',
     'top=$(git rev-parse --show-toplevel)',
     'if ! command -v node >/dev/null 2>&1; then',
@@ -307,35 +368,66 @@ function hookScript() {
     '  exit 1',
     'fi',
     'exec node "$top/tools/ghub-commit-identity.mjs" check',
+  ];
+}
+
+export function hookScript(name = 'pre-commit') {
+  if (!HOOK_NAMES.includes(name)) {
+    throw new Error(`unknown hook ${name}; expected one of ${HOOK_NAMES.join(', ')}`);
+  }
+  return [
+    '#!/bin/sh',
+    HOOK_MARKER,
+    `# Guards the ${HOOK_LABELS[name]}: a commit or patch replay whose identity is not the`,
+    '# one this worktree declares is refused, so a peer who commits or merges without',
+    '# -c is not credited to whoever wrote the shared config.',
+    ...hookBody(),
     '',
   ].join('\n');
 }
 
-export function installHook({ cwd }) {
+// Every path the guard owns in the hooks directory, so install and uninstall
+// treat the set as one thing: a half-installed guard is a bypass.
+function hookPaths({ cwd }) {
   const dir = hooksDir({ cwd });
-  const path = join(dir, 'pre-commit');
-  if (existsSync(path)) {
-    const current = readFileSync(path, 'utf8');
-    if (!current.includes(HOOK_MARKER)) {
+  return HOOK_NAMES.map((name) => ({ name, path: join(dir, name) }));
+}
+
+export function installHook({ cwd }) {
+  const targets = hookPaths({ cwd });
+  // Check every target before writing any of them: a foreign hook on the third
+  // path must not leave the first two written.
+  for (const { path } of targets) {
+    if (!existsSync(path)) continue;
+    if (!readFileSync(path, 'utf8').includes(HOOK_MARKER)) {
       throw new Error(
         `${path} already exists and was not written by this guard; refusing to replace `
-        + 'another hook. Chain it from your own pre-commit instead.',
+        + 'another hook. Chain it from your own hook of that name instead.',
       );
     }
   }
-  writeFileSync(path, hookScript(), { encoding: 'utf8', mode: 0o755 });
-  chmodSync(path, 0o755);
-  return { path };
+  for (const { name, path } of targets) {
+    writeFileSync(path, hookScript(name), { encoding: 'utf8', mode: 0o755 });
+    chmodSync(path, 0o755);
+  }
+  return { paths: targets.map(({ path }) => path), path: targets[0].path };
 }
 
 export function uninstallHook({ cwd }) {
-  const path = join(hooksDir({ cwd }), 'pre-commit');
-  if (!existsSync(path)) return { path, removed: false };
-  if (!readFileSync(path, 'utf8').includes(HOOK_MARKER)) {
-    throw new Error(`${path} was not written by this guard; leaving it alone`);
+  const targets = hookPaths({ cwd });
+  for (const { path } of targets) {
+    if (!existsSync(path)) continue;
+    if (!readFileSync(path, 'utf8').includes(HOOK_MARKER)) {
+      throw new Error(`${path} was not written by this guard; leaving it alone`);
+    }
   }
-  unlinkSync(path);
-  return { path, removed: true };
+  const removed = [];
+  for (const { path } of targets) {
+    if (!existsSync(path)) continue;
+    unlinkSync(path);
+    removed.push(path);
+  }
+  return { path: targets[0].path, paths: targets.map(({ path }) => path), removed: removed.length > 0, removedPaths: removed };
 }
 
 // --- CLI -------------------------------------------------------------------

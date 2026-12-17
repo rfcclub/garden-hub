@@ -34,11 +34,31 @@ temporary repository with one linked worktree).
 - [x] IDENT-17: the declaration path is the per-worktree git path, distinct for
       main and linked worktrees.
 - [x] IDENT-18: a corrupt or empty declaration fails closed.
-- [x] IDENT-19: the hook refuses when the lane's checkout has no copy of the
-      checker to run, so an un-updated worktree cannot commit unguarded.
 - [x] IDENT-19: the installed hook refuses when the lane has no copy of the
       checker to run, so a worktree checked out before this tool fails closed
       instead of committing as the shared config's identity.
+- [x] IDENT-20: a `git merge --no-ff` that would carry another identity is
+      refused and writes no commit.
+- [x] IDENT-21: a `git cherry-pick` is refused the same way.
+- [x] IDENT-22: a `git revert` is refused the same way.
+- [x] IDENT-23: a `git rebase` pick is refused and leaves the lane where it was.
+- [x] IDENT-24: a patch replay (`git am`, `git rebase --apply`) is refused.
+- [x] IDENT-25: `--no-verify` does not open the guard.
+- [x] IDENT-26: an empty `core.hooksPath` is refused, because git then runs no
+      hook at all; the same test shows the unguarded commit it would allow.
+- [x] IDENT-27: a relative `core.hooksPath` that git resolves outside the common
+      hooks directory is reported, even when the caller stands in a
+      subdirectory.
+- [x] IDENT-28: a relative `core.hooksPath` that git resolves *to* the common
+      hooks directory is accepted from the toplevel and from a subdirectory.
+- [x] IDENT-29: install writes all three hooks and uninstall removes them.
+- [x] IDENT-30: a foreign hook of any guarded name stops the whole install, so
+      no half-installed guard is left behind.
+- [x] IDENT-31: a real cherry-pick guards the committer, and the author carried
+      from the picked commit is preserved rather than policed.
+- [x] Record the RED result for the review fixes: with the pre-review module (and
+      `HOOK_NAMES` stubbed to `['pre-commit']`), IDENT-20..IDENT-30 fail and
+      IDENT-1..IDENT-19 pass; after the fix, 31/31 pass.
 - [x] Record the RED result: with the check body replaced by an unconditional
       pass (exports kept), IDENT-1, IDENT-4, IDENT-11 and IDENT-12 fail and the
       other fifteen pass, because they assert the surfaces rather than the
@@ -58,8 +78,18 @@ File: `tools/ghub-commit-identity.mjs`.
 - [x] The committer must equal the declaration. The author may be preserved, but
       a different App uid or a uid-less noreply author is refused.
 - [x] A missing, unreadable or malformed declaration refuses the commit.
-- [x] `hooksDir` targets the common hooks directory and refuses a `core.hooksPath`
-      that points elsewhere instead of writing where git will not look.
+- [x] `hooksDir` asks git where it would run hooks
+      (`rev-parse --path-format=absolute --git-path hooks`) and refuses a
+      `core.hooksPath` that points elsewhere, one that is empty (git then runs no
+      hook), and a relative one that git resolves away from the common hooks
+      directory - which is anchored at the toplevel, not at the caller's cwd.
+- [x] Install the three hooks git can refuse a commit from: `pre-commit` for an
+      ordinary commit, `prepare-commit-msg` for a merge, cherry-pick, revert and
+      rebase pick (and not skipped by `--no-verify`), `applypatch-msg` for the
+      patch backends. One hook is not a guard.
+- [x] Install and uninstall treat the three as one set: every name is checked
+      before any is written, so a foreign hook cannot leave a half-installed
+      guard behind.
 - [x] `install` refuses to replace a hook it did not write; `uninstall` refuses
       to remove one.
 - [x] `declare` writes atomically into the calling worktree only, deriving the
@@ -68,15 +98,17 @@ File: `tools/ghub-commit-identity.mjs`.
 
 ## Task 3: GREEN and regression
 
-- [x] `node --test tools/ghub-commit-identity.test.mjs` → 19/19 pass.
+- [x] `node --test tools/ghub-commit-identity.test.mjs` → 31/31 pass.
 - [x] `node --test tools/ghub-commit-identity.test.mjs tools/release-kit.test.mjs
-      tools/ghub-mcp.test.mjs` → 67/67 pass, node v26.5.0.
+      tools/ghub-mcp.test.mjs` → 79/79 pass, node v26.5.0.
 - [x] Added the test file to the `npm test` list.
-- [x] `npm test` before and after: the same 70 unique failing test names, all
-      pre-existing and environmental (no `jsdom` installed, no permission to
-      bind a loopback socket). 553 tests run after against 535 before, 482 pass
-      after against 464 before: +18 is this file, and the 69 failing are the
-      same names on both sides.
+- [x] `npm test` (after the review fixes, on the merged tree): 567 tests, 495
+      pass, 70 fail, 2 skipped, node v26.5.0. The 67 unique failing names are
+      all environmental and none is in this change: 7 are file-level failures
+      that cannot import `jsdom` (not installed in this worktree) and 60 are
+      the loopback cases that fail to `listen` with `EPERM` in this sandbox.
+- [x] The guard's own file is green in that same run: no `commit-identity` or
+      `IDENT-` name appears among the failures.
 - [x] No shared git config was changed: no `core.hooksPath` was written, no hook
       was installed outside a temporary fixture, and
       `extensions.worktreeConfig` stays unset.
@@ -84,7 +116,9 @@ File: `tools/ghub-commit-identity.mjs`.
 ## Task 4: Documentation
 
 - [x] `README.md`: a "Commit identity" section — what the trap is, the two
-      commands, and the properties the guard pins.
+      commands, the three hooks and why one is not enough, the `core.hooksPath`
+      handling, and the properties the guard pins. The preserved author of a
+      real cherry-pick or rebase is documented as not policed, and why.
 - [x] `INSTALL.md`: the same for a shared checkout, with `$GHUB_DIR` paths.
 - [x] `openspec/changes/commit-identity-107/`: intent, proposal, spec delta,
       tasks.

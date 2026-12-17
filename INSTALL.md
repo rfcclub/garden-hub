@@ -317,10 +317,20 @@ node "$GHUB_DIR/tools/ghub-commit-identity.mjs" install
 ```
 
 `declare` runs once per worktree and writes only into that worktree's git
-directory; `install` is an owner action on shared config. Commits that would
-carry a different identity are refused with both identities named. The App
-noreply identity `github_identity` prints carries the numeric app id the guard
-compares, so declare with that address.
+directory; `install` is an owner action on shared config. `install` writes three
+hooks - `pre-commit`, `prepare-commit-msg` and `applypatch-msg` - because git
+runs no `pre-commit` for a merge, a cherry-pick, a revert or a rebase pick, and
+`prepare-commit-msg` is the one it does run for all of them (and `--no-verify`
+does not skip it); the patch backends (`git rebase --apply`, `git am`) run only
+`applypatch-msg`. Every worktree is covered, including ones added later.
+
+Commits and patch replays that would carry a different committer are refused
+with both identities named. `install` refuses to replace a hook it did not
+write, checks all three names before writing any of them, refuses an empty
+`core.hooksPath` (git runs no hook at all then), and resolves a relative
+`core.hooksPath` against the worktree toplevel the way git does. The App noreply
+identity `github_identity` prints carries the numeric app id the guard compares,
+so declare with that address.
 
 ## Troubleshooting and rollback
 

@@ -20,6 +20,22 @@ function readJson(path) {
   return JSON.parse(readFileSync(path, 'utf8'));
 }
 
+function readMessageFile(path) {
+  try {
+    const parsed = readJson(path);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+    if (typeof parsed.id !== 'string' || parsed.id.trim() === '') return null;
+    if (typeof parsed.threadId !== 'string' || parsed.threadId.trim() === '') return null;
+    if (typeof parsed.from !== 'string' || parsed.from.trim() === '') return null;
+    if (typeof parsed.to !== 'string' || parsed.to.trim() === '') return null;
+    if (typeof parsed.body !== 'string') return null;
+    if (typeof parsed.createdAt !== 'string' || parsed.createdAt.trim() === '') return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
 function writeJsonAtomically(path, value) {
   const temporary = `${path}.${randomUUID()}.tmp`;
   writeFileSync(temporary, `${JSON.stringify(value)}\n`, { encoding: 'utf8', flag: 'wx', mode: 0o600 });
@@ -67,6 +83,23 @@ export function createStore({ root, actor, peers, now = () => new Date() }) {
       .sort((left, right) => left.createdAt.localeCompare(right.createdAt) || left.id.localeCompare(right.id));
   }
 
+  function listMessages() {
+    if (!existsSync(messagesDir)) return { messages: [], dropped: 0 };
+    const messages = [];
+    let dropped = 0;
+    for (const name of readdirSync(messagesDir)) {
+      if (!name.endsWith('.json')) continue;
+      const message = readMessageFile(join(messagesDir, name));
+      if (message === null) {
+        dropped += 1;
+      } else {
+        messages.push(message);
+      }
+    }
+    messages.sort((left, right) => left.createdAt.localeCompare(right.createdAt) || left.id.localeCompare(right.id));
+    return { messages, dropped };
+  }
+
   function messageById(messageId) {
     assertString(messageId, 'messageId');
     const path = join(messagesDir, `${messageId}.json`);
@@ -76,6 +109,27 @@ export function createStore({ root, actor, peers, now = () => new Date() }) {
 
   function acknowledgementPath(messageId, acknowledgementActor) {
     return join(acknowledgementsDir, `${messageId}.${acknowledgementActor}.json`);
+  }
+
+  function readAcknowledgement(messageId, ackActor) {
+    assertString(messageId, 'messageId');
+    assertString(ackActor, 'ackActor');
+    const path = acknowledgementPath(messageId, ackActor);
+    if (!existsSync(path)) return null;
+    try {
+      const parsed = readJson(path);
+      if (
+        !parsed || typeof parsed !== 'object' || Array.isArray(parsed)
+        || typeof parsed.messageId !== 'string' || parsed.messageId.trim() === ''
+        || typeof parsed.actor !== 'string' || parsed.actor.trim() === ''
+        || typeof parsed.acknowledgedAt !== 'string' || parsed.acknowledgedAt.trim() === ''
+      ) {
+        return { corrupt: true };
+      }
+      return parsed;
+    } catch {
+      return { corrupt: true };
+    }
   }
 
   function sendMessage({ to, body, threadId = randomUUID(), replyTo } = {}) {
@@ -164,7 +218,9 @@ export function createStore({ root, actor, peers, now = () => new Date() }) {
     ackMessage,
     audit,
     inbox,
+    listMessages,
     loadWatch,
+    readAcknowledgement,
     replyMessage,
     saveWatch,
     sendMessage,

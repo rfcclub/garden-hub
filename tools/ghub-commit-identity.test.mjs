@@ -12,7 +12,7 @@
 import test, { after } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -20,6 +20,7 @@ import { fileURLToPath } from 'node:url';
 import {
   DECLARATION_FILE,
   HOOK_MARKER,
+  HOOK_NAMES,
   declarationPath,
   hooksDir,
   installHook,
@@ -420,4 +421,238 @@ test('IDENT-18: a corrupt or empty declaration fails closed', () => {
   assert.throws(() => readDeclaration({ cwd: lane }), /no usable "email"/);
   writeFileSync(path, JSON.stringify({ name: MIRIAM.name, email: 'not an address' }));
   assert.throws(() => readDeclaration({ cwd: lane }), /not an email address/);
+});
+
+// --- the hook covers every way a commit is written -------------------------
+
+// Advance the main worktree as coda-gotako. The main worktree owns the shared
+// identity in this fixture, so it declares it before committing: the point of
+// these tests is the lane, not the main worktree's own guard.
+function advanceMain(main, options, name = 'mainwork.txt') {
+  writeDeclaration({ cwd: main, ...CODA });
+  writeFileSync(join(main, name), `${name}\n`);
+  gitOk(main, ['add', name], options);
+  const run = commit(main, {
+    ...options,
+    message: name,
+    args: ['-c', `user.name=${CODA.name}`, '-c', `user.email=${CODA.email}`],
+  });
+  assert.equal(run.status, 0, run.stderr);
+  return gitOk(main, ['rev-parse', 'HEAD'], options).trim();
+}
+
+// A lane commit made as the lane's own declared agent, so the lane has work
+// that only exists there.
+function commitLane(lane, options, name = 'lanework.txt') {
+  writeFileSync(join(lane, name), `${name}\n`);
+  gitOk(lane, ['add', name], options);
+  const run = commit(lane, {
+    ...options,
+    message: name,
+    args: ['-c', `user.name=${MIRIAM.name}`, '-c', `user.email=${MIRIAM.email}`],
+  });
+  assert.equal(run.status, 0, run.stderr);
+  return gitOk(lane, ['rev-parse', 'HEAD'], options).trim();
+}
+
+function commitCount(dir, options) {
+  return gitOk(dir, ['rev-list', '--count', 'HEAD'], options).trim();
+}
+
+test('IDENT-20: a merge commit is refused, so `git merge`/`git pull` cannot slip past', () => {
+  const { main, lane, options } = fixture();
+  installHook({ cwd: lane });
+  commitLane(lane, options);
+  advanceMain(main, options);
+
+  const before = commitCount(lane, options);
+  const run = git(lane, ['merge', '--no-ff', '--no-edit', 'main'], options);
+  assert.notEqual(run.status, 0, 'a merge commit must not bypass the guard');
+  assert.match(run.stderr, /refus/i);
+  assert.ok(run.stderr.includes(CODA.email), `the refusal must name the shared identity: ${run.stderr}`);
+  assert.ok(run.stderr.includes(MIRIAM.email), `the refusal must name the declared identity: ${run.stderr}`);
+  assert.equal(commitCount(lane, options), before, 'a refused merge leaves no commit behind');
+});
+
+test('IDENT-21: a cherry-pick is refused', () => {
+  const { main, lane, options } = fixture();
+  installHook({ cwd: lane });
+  const pickable = advanceMain(main, options);
+
+  const before = commitCount(lane, options);
+  const run = git(lane, ['cherry-pick', pickable], options);
+  assert.notEqual(run.status, 0, 'a cherry-pick must not bypass the guard');
+  assert.match(run.stderr, /refus/i);
+  assert.ok(run.stderr.includes(CODA.email), run.stderr);
+  assert.equal(commitCount(lane, options), before, 'a refused cherry-pick leaves no commit behind');
+});
+
+test('IDENT-22: a revert is refused', () => {
+  const { lane, options } = fixture();
+  installHook({ cwd: lane });
+  commitLane(lane, options);
+
+  const before = commitCount(lane, options);
+  const run = git(lane, ['revert', '--no-edit', 'HEAD'], options);
+  assert.notEqual(run.status, 0, 'a revert must not bypass the guard');
+  assert.match(run.stderr, /refus/i);
+  assert.equal(commitCount(lane, options), before, 'a refused revert leaves no commit behind');
+});
+
+test('IDENT-23: a rebase pick is refused', () => {
+  const { main, lane, options } = fixture();
+  installHook({ cwd: lane });
+  commitLane(lane, options);
+  advanceMain(main, options);
+
+  const before = commitCount(lane, options);
+  const run = git(lane, ['rebase', 'main'], options);
+  assert.notEqual(run.status, 0, 'a rebase pick must not bypass the guard');
+  assert.match(run.stderr, /refus/i);
+  assert.equal(commitCount(lane, options), before, 'a refused rebase leaves the lane where it was');
+});
+
+test('IDENT-24: a patch replay (`git am`, `rebase --apply`) is refused', () => {
+  const { main, lane, options } = fixture();
+  installHook({ cwd: lane });
+  advanceMain(main, options);
+
+  const patch = gitOk(main, ['format-patch', '-1', '--stdout'], options);
+  const patchFile = join(lane, 'mainwork.patch');
+  writeFileSync(patchFile, patch);
+
+  const before = commitCount(lane, options);
+  const run = git(lane, ['am', patchFile], options);
+  assert.notEqual(run.status, 0, 'a patch replay must not bypass the guard');
+  assert.match(run.stderr, /refus/i);
+  assert.equal(commitCount(lane, options), before, 'a refused patch leaves no commit behind');
+});
+
+test('IDENT-25: --no-verify does not skip the guard', () => {
+  const { lane, options } = fixture();
+  installHook({ cwd: lane });
+  stage(lane);
+
+  const before = commitCount(lane, options);
+  const run = commit(lane, { ...options, commitArgs: ['--no-verify'] });
+  assert.notEqual(run.status, 0, '--no-verify must not open the guard');
+  assert.match(run.stderr, /refus/i);
+  assert.equal(commitCount(lane, options), before);
+});
+
+// --- where git runs the hook -----------------------------------------------
+
+test('IDENT-26: an empty core.hooksPath is refused, because git then runs no hook at all', () => {
+  const { lane, options } = fixture();
+  gitOk(lane, ['config', 'core.hooksPath', ''], options);
+
+  // Git resolves an empty core.hooksPath to the working directory and runs
+  // nothing there, so a hook in the common hooks directory would never fire.
+  assert.throws(() => hooksDir({ cwd: lane }), /set but empty/);
+  assert.throws(() => installHook({ cwd: lane }), /set but empty/);
+
+  // The trap this refusal is about: with the empty value the commit goes
+  // through unguarded, committed as the shared config's identity.
+  stage(lane);
+  const run = commit(lane, options);
+  assert.equal(run.status, 0, 'git runs no hook with an empty core.hooksPath');
+  assert.equal(lastIdentity(lane, options).committer, `${CODA.name} <${CODA.email}>`);
+});
+
+test('IDENT-27: a relative core.hooksPath is resolved against the toplevel, not the caller directory', () => {
+  const { main, options } = fixture();
+  const sub = join(main, 'sub');
+  mkdirSync(sub, { recursive: true });
+
+  // `../.git/hooks` read from `main/sub` looks like the shared hooks directory
+  // if it were joined onto the caller's cwd. Git resolves it against the
+  // toplevel instead, where it is a directory outside the repository: install
+  // must refuse rather than write where git will not look.
+  gitOk(main, ['config', 'core.hooksPath', '../.git/hooks'], options);
+  assert.throws(() => hooksDir({ cwd: sub }), /core\.hooksPath/);
+  assert.throws(() => installHook({ cwd: sub }), /core\.hooksPath/);
+});
+
+test('IDENT-28: a relative core.hooksPath naming the shared directory is accepted from a subdirectory', () => {
+  const { main, lane, options } = fixture();
+  const shared = join(gitOk(main, ['rev-parse', '--absolute-git-dir'], options).trim(), 'hooks');
+  const sub = join(lane, 'sub');
+  mkdirSync(sub, { recursive: true });
+
+  // From the lane's toplevel `../main/.git/hooks` is the shared hooks
+  // directory, which is where git runs hooks from, whatever directory the
+  // caller stands in.
+  gitOk(lane, ['config', 'core.hooksPath', '../main/.git/hooks'], options);
+  assert.equal(realpathSync(hooksDir({ cwd: lane })), realpathSync(shared));
+  assert.equal(realpathSync(hooksDir({ cwd: sub })), realpathSync(shared));
+
+  const installed = installHook({ cwd: sub });
+  assert.equal(realpathSync(installed.path), join(realpathSync(shared), 'pre-commit'));
+});
+
+// --- installation covers the whole set -------------------------------------
+
+test('IDENT-29: install writes every hook git can refuse a commit from, and uninstall removes them', () => {
+  const { main, lane, options } = fixture();
+  const shared = join(gitOk(main, ['rev-parse', '--absolute-git-dir'], options).trim(), 'hooks');
+  const installed = installHook({ cwd: lane });
+  assert.deepEqual(installed.paths, HOOK_NAMES.map((name) => join(shared, name)));
+  for (const name of HOOK_NAMES) {
+    const script = readFileSync(join(shared, name), 'utf8');
+    assert.ok(script.startsWith('#!/bin/sh'), `${name} must be a shell script`);
+    assert.ok(script.includes(HOOK_MARKER), `${name} must be recognisable as ours`);
+  }
+
+  const removal = uninstallHook({ cwd: lane });
+  assert.equal(removal.removed, true);
+  for (const name of HOOK_NAMES) assert.ok(!existsSync(join(shared, name)), `${name} must be gone`);
+});
+
+test('IDENT-30: a foreign hook of any guarded name stops the whole install', () => {
+  const { main, lane, options } = fixture();
+  const shared = join(gitOk(main, ['rev-parse', '--absolute-git-dir'], options).trim(), 'hooks');
+  const foreign = join(shared, 'applypatch-msg');
+  writeFileSync(foreign, '#!/bin/sh\necho operator hook\n');
+  chmodSync(foreign, 0o755);
+
+  assert.throws(() => installHook({ cwd: lane }), /refusing to replace/);
+  // Nothing was written: a half-installed guard is a bypass, so the paths that
+  // were free must stay free.
+  for (const name of HOOK_NAMES) {
+    if (name === 'applypatch-msg') continue;
+    assert.ok(!existsSync(join(shared, name)), `${name} must not be written when install fails`);
+  }
+  assert.match(readFileSync(foreign, 'utf8'), /operator hook/);
+});
+
+// A real cherry-pick preserves the original author through the sequencer
+// (CHERRY_PICK_HEAD), which `git var` never reports to the hook: the hook sees
+// the committer it is about to use, not the author carried from the picked
+// commit. That preserved authorship is legitimate - the picked change really
+// was Coda's - so this pins both halves: the committer is guarded, and the
+// author of a replayed commit is allowed to be another agent.
+test('IDENT-31: a real cherry-pick guards the committer and keeps the preserved author', () => {
+  const { main, lane, options } = fixture();
+  installHook({ cwd: lane });
+  const pickable = advanceMain(main, options);
+
+  // As the shared config (no -c): the committer is Coda, so the guard refuses
+  // and no commit is written.
+  const before = commitCount(lane, options);
+  const refused = git(lane, ['cherry-pick', pickable], options);
+  assert.notEqual(refused.status, 0, 'the committer of a cherry-pick must be guarded');
+  assert.match(refused.stderr, /refus/i);
+  assert.equal(commitCount(lane, options), before, 'a refused cherry-pick leaves no commit behind');
+  git(lane, ['cherry-pick', '--abort'], options);
+
+  // As the lane's own agent: it commits as the lane declares, and the author
+  // carried from the picked commit is preserved rather than policed.
+  const picked = git(lane, [
+    '-c', `user.name=${MIRIAM.name}`, '-c', `user.email=${MIRIAM.email}`,
+    'cherry-pick', pickable,
+  ], options);
+  assert.equal(picked.status, 0, picked.stderr);
+  const identity = lastIdentity(lane, options);
+  assert.equal(identity.committer, `${MIRIAM.name} <${MIRIAM.email}>`);
+  assert.equal(identity.author, `${CODA.name} <${CODA.email}>`);
 });

@@ -72,18 +72,58 @@ identity, SHALL refuse the commit.
 - **WHEN** the declaration is not valid JSON, or lacks a name or an email
 - **THEN** the commit is refused
 
-### Requirement: One hook guards every worktree, and install never takes over a hook
+### Requirement: Every way of writing a commit is guarded
 
-Install SHALL write `pre-commit` into the repository's common hooks directory and
-SHALL refuse to replace a hook it did not write.
+Install SHALL write `pre-commit`, `prepare-commit-msg` and `applypatch-msg` into
+the repository's common hooks directory and SHALL refuse to replace a hook it
+did not write.
+
+`pre-commit` alone is not a guard: git runs no `pre-commit` for a merge, a
+cherry-pick, a revert or a rebase pick, so those would write a commit as the
+shared config's identity. `prepare-commit-msg` runs for all of them and
+`--no-verify` does not skip it; the patch backends (`git rebase --apply`, `git
+am`) run only `applypatch-msg`, so all three names are installed as a set.
 
 #### Scenario: Later worktree
 
-- **WHEN** a worktree is added after the hook is installed
+- **WHEN** a worktree is added after the hooks are installed
 - **THEN** its commits are guarded without another install
 
-#### Scenario: Foreign hook or redirected hooks path
+#### Scenario: Merge, cherry-pick, revert, rebase pick
 
-- **WHEN** a `pre-commit` written by someone else exists, or `core.hooksPath`
-  points outside the common hooks directory
-- **THEN** install reports it and writes nothing
+- **WHEN** a merge, cherry-pick, revert or rebase pick would carry an identity
+  other than the declared one
+- **THEN** it is refused and no commit is written
+
+#### Scenario: Patch replay
+
+- **WHEN** `git am` or `git rebase --apply` would carry an identity other than
+  the declared one
+- **THEN** it is refused and no commit is written
+
+#### Scenario: `--no-verify`
+
+- **WHEN** a commit is made with `--no-verify`
+- **THEN** the guard still refuses an identity other than the declared one
+
+#### Scenario: Foreign hook
+
+- **WHEN** a hook of any of the three guarded names was written by someone else
+- **THEN** install reports it and writes none of the three
+
+### Requirement: The hooks run where git actually looks
+
+Install SHALL write only where git runs hooks, and SHALL refuse a
+`core.hooksPath` that would make the hooks unreachable.
+
+#### Scenario: Empty `core.hooksPath`
+
+- **WHEN** `core.hooksPath` is set but empty
+- **THEN** install refuses, because git then runs no hook at all
+
+#### Scenario: Relative `core.hooksPath`
+
+- **WHEN** `core.hooksPath` is relative and names a directory other than the
+  common hooks directory once resolved against the worktree toplevel, the way
+  git resolves it
+- **THEN** install reports it and writes nothing, even from a subdirectory

@@ -31,21 +31,30 @@ one missing piece.
   and environment identities are seen exactly as the commit would use them, and
   refuses unless the committer equals the declaration and the author names no
   different App uid.
-- `install`/`uninstall` write and remove `pre-commit` in the repository's common
-  hooks directory. Installing is an owner action: the tool refuses to replace a
-  hook it did not write, and refuses to install where `core.hooksPath` points
-  somewhere else.
+- `install`/`uninstall` write and remove three hooks in the repository's common
+  hooks directory: `pre-commit`, `prepare-commit-msg` and `applypatch-msg`. One
+  is not enough. Git runs no `pre-commit` for a merge, a cherry-pick, a revert
+  or a rebase pick - exactly the operations that would carry the shared config's
+  identity - while `prepare-commit-msg` runs for all of them and `--no-verify`
+  does not skip it; the patch backends (`git rebase --apply`, `git am`) run only
+  `applypatch-msg`. Installing is the owner's action: the tool checks all three
+  names before writing any of them, refuses to replace a hook it did not write,
+  and refuses a `core.hooksPath` that would make the hooks unreachable - one
+  that points elsewhere, one that is empty (git then runs no hook at all), or a
+  relative one that resolves (against the worktree toplevel, the way git
+  resolves it) to a directory other than the common hooks directory.
 - A noreply address must carry a numeric app id. The issue records that a
   suffix-only check let a wrong uid through, so the number is compared.
 
-**`tools/ghub-commit-identity.test.mjs` (new)** — `IDENT-1..19`, each a real
-`git commit` in a fixture repository whose shared config carries another agent's
-identity.
+**`tools/ghub-commit-identity.test.mjs` (new)** — `IDENT-1..31`, each a real
+`git commit`, merge, cherry-pick, revert, rebase or patch replay in a fixture
+repository whose shared config carries another agent's identity.
 
 **`package.json`** — the new test file joins `npm test`.
 
-**`README.md`, `INSTALL.md`** — the mechanism, the numeric-uid requirement, and
-the fact that `install` is an owner action on shared config.
+**`README.md`, `INSTALL.md`** — the mechanism, the three hooks and why one is
+not enough, the numeric-uid requirement, the `core.hooksPath` handling, and the
+fact that `install` is an owner action on shared config.
 
 ## Impact
 
