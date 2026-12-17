@@ -1381,6 +1381,34 @@ test('SESSION-50: a declared instant past the future bound is dropped, not displ
   assert.equal(near.sessions[0].last_inbound_at, iso(30_000));
 });
 
+test('SESSION-138: an observedAt past the future bound does not certify a declaration-only row', async () => {
+  const { projectSessions } = await import('./ghub-sessions.mjs');
+  const declaredSessions = [{ id: 'p', harness: 'codex', channel: 'connected', attention: { open: false } }];
+  const read = (observedAt, offset) => projectSessions({
+    records: [], declaredSessions, observedAt, now: () => NOW + offset,
+  });
+
+  // 24h ahead: dropped, so the row is unknown rather than current.
+  const ahead = read(iso(24 * HOUR_MS), 0);
+  assert.equal(ahead.observed_at, null);
+  assert.equal(ahead.source, 'unknown');
+  assert.ok(ahead.incomplete_reasons.includes('observation-time-unknown'));
+  assert.equal(ahead.sessions[0].observed_at, null);
+  assert.equal(ahead.sessions[0].stale, true);
+
+  // Honest clock: row is fresh, then goes stale as time passes.
+  assert.equal(read(iso(0), 0).sessions[0].stale, false);
+  assert.equal(read(iso(0), 20 * 60_000).sessions[0].stale, true);
+
+  // Within the allowance the instant is kept.
+  assert.equal(read(iso(30_000), 0).observed_at, iso(30_000));
+
+  // Omitted: no instant, no certification.
+  const omitted = read(undefined, 0);
+  assert.equal(omitted.observed_at, null);
+  assert.equal(omitted.sessions[0].stale, true);
+});
+
 test('SESSION-51: "not asked" and "proved none" are two answers, and the row names which', async () => {
   const { readSessions } = await import('./ghub-sessions.mjs');
   // The three ways a probe can answer "is the owner being waited on", and the

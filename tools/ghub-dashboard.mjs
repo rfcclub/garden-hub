@@ -1058,7 +1058,7 @@ export function createDashboardServer(options = {}) {
   const store = eventsDir ?? storeDir();
   const github = createGithubReader({ repositories: config.repositories, run: githubRunner });
   const clock = typeof now === 'function' ? now : () => new Date();
-  const sessionSource = injectedSource ?? createEventLogSessionSource({ dir: store });
+  const sessionSource = injectedSource ?? createEventLogSessionSource({ dir: store, now: clock });
   const sessionStale = injectedStale ?? config.sessionStaleAfterSeconds;
   const assignments = createAssignmentApi({
     stateRoot: assignmentsDir,
