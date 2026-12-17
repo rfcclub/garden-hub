@@ -337,3 +337,50 @@ test('CHANGES-16: staged edits and git mv renames keep numeric counts against HE
     rmSync(repo, { recursive: true, force: true });
   }
 });
+
+test('CHANGES-17: unborn HEAD treats an empty baseline as the reference instead of 503 git-failed (#151)', async () => {
+  const repo = tmpdirFor('unborn-head');
+  const run = (args) => execFileSync('git', args, { cwd: repo, encoding: 'utf8' });
+  const running = await startServer({
+    sessionToken: TOKEN,
+    changesWorkspace: repo,
+    now: () => NOW,
+  });
+  try {
+    run(['init']);
+    writeFileSync(join(repo, 'fresh.txt'), 'hello\n', 'utf8');
+    writeFileSync(join(repo, 'staged.txt'), 'line1\nline2\n', 'utf8');
+    run(['add', 'staged.txt']);
+
+    const response = await http(running.socketPath, '/api/sessions/changes', {
+      headers: { authorization: `Bearer ${TOKEN}` },
+    });
+    assert.equal(response.status, 200);
+    assert.equal(response.body.source, 'available');
+    assert.deepEqual(
+      response.body.files.find((file) => file.path === 'fresh.txt'),
+      { status: 'untracked', path: 'fresh.txt', added: null, removed: null },
+    );
+    assert.deepEqual(
+      response.body.files.find((file) => file.path === 'staged.txt'),
+      { status: 'added', path: 'staged.txt', added: 2, removed: 0 },
+    );
+  } finally {
+    await running.close();
+    rmSync(repo, { recursive: true, force: true });
+  }
+
+  // Honesty check: when HEAD exists and `git diff` still fails, the error stays git-failed.
+  const committedDiffFail = await readSessionChanges({
+    workspace: '/work/repo',
+    now: () => NOW,
+    runGit: async (args) => {
+      if (args[0] === 'status') return porcelain(' M a.txt');
+      if (args[0] === 'rev-parse') return 'abc123\n';
+      if (args[0] === 'diff') throw new SessionChangesError('git-failed', 'corrupt pack');
+      throw new Error(`unexpected git call: ${args.join(' ')}`);
+    },
+  });
+  assert.equal(committedDiffFail.source, 'unavailable');
+  assert.equal(committedDiffFail.reason, 'git-failed');
+});
