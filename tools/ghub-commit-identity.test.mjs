@@ -732,3 +732,119 @@ test('IDENT-33: checking out a commit without tools/ghub-commit-identity.mjs kee
   assert.equal(allowed.status, 0, allowed.stderr);
   assert.equal(lastIdentity(lane, options).committer, `${MIRIAM.name} <${MIRIAM.email}>`);
 });
+
+test('IDENT-34: a conflicted cherry-pick --continue accepts the preserved author when committer matches the lane (#130)', () => {
+  const { main, lane, options } = fixture();
+  installHook({ cwd: lane });
+
+  // Create conflicting edits to the same file on lane and main.
+  writeFileSync(join(lane, 'shared.txt'), 'lane version\n');
+  gitOk(lane, ['add', 'shared.txt'], options);
+  const laneCommit = commit(lane, {
+    ...options,
+    message: 'lane change',
+    args: ['-c', `user.name=${MIRIAM.name}`, '-c', `user.email=${MIRIAM.email}`],
+  });
+  assert.equal(laneCommit.status, 0, laneCommit.stderr);
+
+  writeDeclaration({ cwd: main, ...CODA });
+  writeFileSync(join(main, 'shared.txt'), 'main version\n');
+  gitOk(main, ['add', 'shared.txt'], options);
+  const mainCommit = commit(main, {
+    ...options,
+    message: 'main change',
+    args: ['-c', `user.name=${CODA.name}`, '-c', `user.email=${CODA.email}`],
+  });
+  assert.equal(mainCommit.status, 0, mainCommit.stderr);
+  const pickable = gitOk(main, ['rev-parse', 'HEAD'], options).trim();
+
+  // Conflicted cherry-pick into lane stops for resolution.
+  const conflict = git(lane, [
+    '-c', `user.name=${MIRIAM.name}`, '-c', `user.email=${MIRIAM.email}`,
+    'cherry-pick', pickable,
+  ], options);
+  assert.notEqual(conflict.status, 0, 'cherry-pick should stop on conflict');
+
+  // Resolve the conflict.
+  writeFileSync(join(lane, 'shared.txt'), 'merged version\n');
+  gitOk(lane, ['add', 'shared.txt'], options);
+
+  // AC-2: continuing without the lane identity still refuses on wrong committer.
+  const before = commitCount(lane, options);
+  const refused = git(lane, ['-c', 'core.editor=true', 'cherry-pick', '--continue'], { ...options, env: { GIT_EDITOR: 'true' } });
+  assert.notEqual(refused.status, 0, 'conflicted continue with shared committer must be refused');
+  assert.equal(commitCount(lane, options), before);
+
+  // Even during a conflicted replay, spoofing an unrelated third agent via `--author` is refused.
+  const spoofed = commit(lane, {
+    ...options,
+    args: ['-c', `user.name=${MIRIAM.name}`, '-c', `user.email=${MIRIAM.email}`],
+    commitArgs: ['--author', 'third-gotako[bot] <339000002+third-gotako[bot]@users.noreply.github.com>'],
+  });
+  assert.notEqual(spoofed.status, 0, 'spoofing another agent with --author during conflict must still be refused');
+
+  // AC-1: continuing with the lane committer accepts and preserves Coda as author.
+  const continued = git(lane, [
+    '-c', 'core.editor=true',
+    '-c', `user.name=${MIRIAM.name}`, '-c', `user.email=${MIRIAM.email}`,
+    'cherry-pick', '--continue',
+  ], { ...options, env: { GIT_EDITOR: 'true' } });
+  assert.equal(continued.status, 0, continued.stderr);
+  const identity = lastIdentity(lane, options);
+  assert.equal(identity.committer, `${MIRIAM.name} <${MIRIAM.email}>`);
+  assert.equal(identity.author, `${CODA.name} <${CODA.email}>`);
+});
+
+test('IDENT-35: a conflicted rebase --continue accepts the preserved author when committer matches the lane (#130)', () => {
+  const { main, lane, options } = fixture();
+  installHook({ cwd: lane });
+
+  // Advance main on shared.txt as Coda.
+  writeDeclaration({ cwd: main, ...CODA });
+  writeFileSync(join(main, 'shared.txt'), 'main version\n');
+  gitOk(main, ['add', 'shared.txt'], options);
+  const mainCommit = commit(main, {
+    ...options,
+    message: 'main change',
+    args: ['-c', `user.name=${CODA.name}`, '-c', `user.email=${CODA.email}`],
+  });
+  assert.equal(mainCommit.status, 0, mainCommit.stderr);
+
+  // Conflicting commit on lane, then rebase Coda's branch onto lane so the replayed commit stops with Coda as author.
+  writeFileSync(join(lane, 'shared.txt'), 'lane version\n');
+  gitOk(lane, ['add', 'shared.txt'], options);
+  const laneCommit = commit(lane, {
+    ...options,
+    message: 'lane change',
+    args: ['-c', `user.name=${MIRIAM.name}`, '-c', `user.email=${MIRIAM.email}`],
+  });
+  assert.equal(laneCommit.status, 0, laneCommit.stderr);
+
+  gitOk(main, ['branch', '-f', 'coda-work', 'main'], options);
+  gitOk(lane, ['checkout', '-q', 'coda-work'], options);
+  const conflict = git(lane, [
+    '-c', `user.name=${MIRIAM.name}`, '-c', `user.email=${MIRIAM.email}`,
+    'rebase', 'lane',
+  ], options);
+  assert.notEqual(conflict.status, 0, 'rebase should stop on conflict');
+
+  writeFileSync(join(lane, 'shared.txt'), 'resolved rebase version\n');
+  gitOk(lane, ['add', 'shared.txt'], options);
+
+  // AC-2: continuing without the lane identity still refuses on wrong committer.
+  const before = commitCount(lane, options);
+  const refused = git(lane, ['-c', 'core.editor=true', 'rebase', '--continue'], { ...options, env: { GIT_EDITOR: 'true' } });
+  assert.notEqual(refused.status, 0, 'conflicted rebase continue with shared committer must be refused');
+  assert.equal(commitCount(lane, options), before);
+
+  // AC-1: continuing with the lane committer accepts and preserves Coda as author.
+  const continued = git(lane, [
+    '-c', 'core.editor=true',
+    '-c', `user.name=${MIRIAM.name}`, '-c', `user.email=${MIRIAM.email}`,
+    'rebase', '--continue',
+  ], { ...options, env: { GIT_EDITOR: 'true' } });
+  assert.equal(continued.status, 0, continued.stderr);
+  const identity = lastIdentity(lane, options);
+  assert.equal(identity.committer, `${MIRIAM.name} <${MIRIAM.email}>`);
+  assert.equal(identity.author, `${CODA.name} <${CODA.email}>`);
+});
