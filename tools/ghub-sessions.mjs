@@ -191,7 +191,10 @@ export function sessionIdFor(source, sessionId) {
  * see plus the time it looked; a rejection means the source is disconnected.
  * The event log is one implementation of this interface, not the interface.
  */
-export function createEventLogSessionSource({ dir, read = null, windowBytes = 1024 * 1024 } = {}) {
+export function createEventLogSessionSource({ dir, read = null, windowBytes = 1024 * 1024, now = null } = {}) {
+  // The host clock the source stamps its read with; the dashboard passes its own
+  // so the stamp and the projection clock agree.
+  const stamp = () => (now === null ? new Date() : new Date(clockMillis(now))).toISOString();
   // Without an injected read the source reads a bounded window of the newest
   // records, so a request cannot cost the age of the log. An injected read is
   // used as given, which keeps a test's synthetic history whole.
@@ -212,10 +215,10 @@ export function createEventLogSessionSource({ dir, read = null, windowBytes = 10
       // plus how many lines could not be read, so corruption surfaces as an
       // incomplete list instead of silently certifying completeness.
       if (Array.isArray(answer)) {
-        return { observedAt: new Date().toISOString(), records: answer };
+        return { observedAt: stamp(), records: answer };
       }
       return {
-        observedAt: new Date().toISOString(),
+        observedAt: stamp(),
         records: Array.isArray(answer?.records) ? answer.records : [],
         unreadable: Number.isSafeInteger(answer?.unreadable) && answer.unreadable > 0 ? answer.unreadable : 0,
         // A window that left bytes unread is reported, never absorbed: the
@@ -649,7 +652,11 @@ export function projectSessions({
   declaredSessions = null,
 } = {}) {
   const clock = clockMillis(now);
-  const observedMs = typeof observedAt === 'string' ? Date.parse(observedAt) : NaN;
+  // The probe's own observation instant is bounded like every other instant:
+  // one past the future-skew allowance is dropped, so it cannot certify a
+  // declaration-only row as current and the row reports observation-time-unknown.
+  const boundedObservedAt = declaredInstant(observedAt, clock + FUTURE_SKEW_MS);
+  const observedMs = boundedObservedAt === null ? NaN : Date.parse(boundedObservedAt);
   const reasons = [];
 
   // One page can carry records from more than one source, and a session is
