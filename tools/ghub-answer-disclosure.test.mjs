@@ -18,18 +18,27 @@ delete peerWithoutRequests.onRequest;
 const answerOnlyAdapter = createAcpAdapter({ peer: peerWithoutRequests });
 const base = { stateRoot: '/fixture', token: 'fixture-token', adapter };
 
-test('answer disclosure follows configured host, adapter method and enabled command', () => {
+// The three host states are separate cases because each is its own scenario in
+// the change spec: one combined case could not be cited as evidence for any one
+// of them without the other two riding along.
+test('answer disclosure reports unsupported without a configured host, a token or an answer method', () => {
   const plainAdapter = { ...adapter, answerQuestion: undefined };
-  for (const [options, status] of [
-    [{ ...base, stateRoot: undefined, enabledCommands: ['session-answer'] }, 'unsupported'],
-    [{ ...base, token: undefined, enabledCommands: ['session-answer'] }, 'unsupported'],
-    [{ ...base, adapter: null, enabledCommands: ['session-answer'] }, 'unsupported'],
-    [{ ...base, adapter: plainAdapter, enabledCommands: ['session-answer'] }, 'unsupported'],
-    [base, 'available-but-disabled'],
-    [{ ...base, enabledCommands: ['session-answer'] }, 'available'],
+  for (const options of [
+    { ...base, stateRoot: undefined, enabledCommands: ['session-answer'] },
+    { ...base, token: undefined, enabledCommands: ['session-answer'] },
+    { ...base, adapter: null, enabledCommands: ['session-answer'] },
+    { ...base, adapter: plainAdapter, enabledCommands: ['session-answer'] },
   ]) {
-    assert.equal(createTransportHost(options).capabilities().answer, status);
+    assert.equal(createTransportHost(options).capabilities().answer, 'unsupported');
   }
+});
+
+test('answer disclosure reports available-but-disabled while the answer command is disabled', () => {
+  assert.equal(createTransportHost(base).capabilities().answer, 'available-but-disabled');
+});
+
+test('answer disclosure reports available when the answer command is enabled', () => {
+  assert.equal(createTransportHost({ ...base, enabledCommands: ['session-answer'] }).capabilities().answer, 'available');
 });
 
 test('permission-request disclosure follows the peer inbound-request handler, not answer availability', async () => {
@@ -70,26 +79,48 @@ test('static unsupported capabilities do not assert answer', () => {
   assert.deepEqual(unsupportedCapabilities().map(({ id }) => id).sort(), ['changes', 'interrupt', 'terminal']);
 });
 
-test('authenticated transport capability route reports host state and refuses unauthorized reads', async () => {
+// One server, one route: the cases below drive it separately so a mapped
+// scenario cites a case that is about that scenario alone.
+async function withCapabilityRoute(options, action) {
+  const dir = mkdtempSync(join(tmpdir(), 'answer-disclosure-'));
+  const server = createDashboardServer({ sessionToken: base.token, transportStateDir: dir, ...options });
+  try {
+    await new Promise((resolve, reject) => { server.once('error', reject); server.listen(0, '127.0.0.1', resolve); });
+    const port = server.address().port;
+    const get = (headers = {}) => new Promise((resolve, reject) => {
+      const req = request({ hostname: '127.0.0.1', port, path: '/api/transport/capabilities', headers }, (res) => {
+        let text = ''; res.on('data', (chunk) => { text += chunk; });
+        res.on('end', () => resolve({ status: res.statusCode, body: JSON.parse(text) }));
+      });
+      req.on('error', reject); req.end();
+    });
+    await action(get);
+  } finally {
+    if (server.listening) await new Promise((resolve) => server.close(resolve));
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+test('the capabilities route refuses a read without the correct bearer token', async () => {
+  for (const options of [
+    { transportAdapter: null, transportCommands: ['session-answer'] },
+    { transportAdapter: adapter },
+    { transportAdapter: adapter, transportCommands: ['session-answer'] },
+  ]) {
+    await withCapabilityRoute(options, async (get) => {
+      assert.equal((await get()).status, 401, 'a read with no token is unauthorized');
+      assert.equal((await get({ authorization: 'Bearer wrong' })).status, 401, 'a read with the wrong token is unauthorized');
+    });
+  }
+});
+
+test('an authenticated capabilities read reports host state and rejects a foreign origin', async () => {
   for (const [options, expected] of [
     [{ transportAdapter: null, transportCommands: ['session-answer'] }, 'unsupported'],
     [{ transportAdapter: adapter }, 'available-but-disabled'],
     [{ transportAdapter: adapter, transportCommands: ['session-answer'] }, 'available'],
   ]) {
-    const dir = mkdtempSync(join(tmpdir(), 'answer-disclosure-'));
-    const server = createDashboardServer({ sessionToken: base.token, transportStateDir: dir, ...options });
-    try {
-      await new Promise((resolve, reject) => { server.once('error', reject); server.listen(0, '127.0.0.1', resolve); });
-      const port = server.address().port;
-      const get = (headers = {}) => new Promise((resolve, reject) => {
-        const req = request({ hostname: '127.0.0.1', port, path: '/api/transport/capabilities', headers }, (res) => {
-          let text = ''; res.on('data', (chunk) => { text += chunk; });
-          res.on('end', () => resolve({ status: res.statusCode, body: JSON.parse(text) }));
-        });
-        req.on('error', reject); req.end();
-      });
-      assert.equal((await get()).status, 401);
-      assert.equal((await get({ authorization: 'Bearer wrong' })).status, 401);
+    await withCapabilityRoute(options, async (get) => {
       assert.equal((await get({ authorization: `Bearer ${base.token}`, origin: 'http://127.0.0.1:1' })).status, 403);
       const response = await get({ authorization: `Bearer ${base.token}` });
       assert.equal(response.status, 200);
@@ -97,10 +128,7 @@ test('authenticated transport capability route reports host state and refuses un
         answer: expected,
         permissionRequests: expected === 'unsupported' ? 'unsupported' : 'available',
       });
-    } finally {
-      if (server.listening) await new Promise((resolve) => server.close(resolve));
-      rmSync(dir, { recursive: true, force: true });
-    }
+    });
   }
 });
 

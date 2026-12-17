@@ -1,21 +1,16 @@
 scenarios:
-  - scenario: unsupported
-    test: tools/ghub-answer-disclosure.test.mjs
-    assertion: answer disclosure follows configured host, adapter method and enabled command
-    status: passing
-  - scenario: disabled
-    test: tools/ghub-answer-disclosure.test.mjs
-    assertion: answer disclosure follows configured host, adapter method and enabled command
-    status: passing
-  - scenario: enabled
-    test: tools/ghub-answer-disclosure.test.mjs
-    assertion: answer disclosure follows configured host, adapter method and enabled command
-    status: passing
-  - scenario: unauthorized-read
-    test: tools/ghub-answer-disclosure.test.mjs
-    assertion: authenticated transport capability route reports host state and refuses unauthorized reads
-    status: passing
-  - scenario: static-list
-    test: tools/ghub-answer-disclosure.test.mjs
-    assertion: static unsupported capabilities do not assert answer
-    status: passing
+  - scenario: host-derived-answer-capability-unsupported
+    test: tests/answer-disclosure-84/specs/answer-disclosure.test.ts
+    assertion: host-derived-answer-capability-unsupported
+  - scenario: host-derived-answer-capability-disabled
+    test: tests/answer-disclosure-84/specs/answer-disclosure.test.ts
+    assertion: host-derived-answer-capability-disabled
+  - scenario: host-derived-answer-capability-enabled
+    test: tests/answer-disclosure-84/specs/answer-disclosure.test.ts
+    assertion: host-derived-answer-capability-enabled
+  - scenario: authenticated-disclosure-unauthorized-read
+    test: tests/answer-disclosure-84/specs/answer-disclosure.test.ts
+    assertion: authenticated-disclosure-unauthorized-read
+  - scenario: session-and-dashboard-disclosure-static-list
+    test: tests/answer-disclosure-84/specs/answer-disclosure.test.ts
+    assertion: session-and-dashboard-disclosure-static-list
