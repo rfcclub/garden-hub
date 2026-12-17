@@ -348,6 +348,29 @@ test('IDENT-19: the hook refuses when its installed checker copy is missing or m
   assert.match(tamperedRun.stderr, /reinstall/i);
 });
 
+test('IDENT-23: reinstall from a modified checker is refused until uninstall', async () => {
+  const { main, lane, options } = fixture();
+  installHook({ cwd: lane });
+  const shared = join(gitOk(main, ['rev-parse', '--absolute-git-dir'], options).trim(), 'hooks');
+  const installedCopy = join(shared, '.ghub-commit-identity', 'ghub-commit-identity.mjs');
+  const before = readFileSync(installedCopy, 'utf8');
+
+  // A worktree whose checker was edited: import it and let it run the install.
+  const poisonedDir = join(lane, 'poisoned');
+  mkdirSync(poisonedDir, { recursive: true });
+  cpSync(join(here, 'ghub-mcp-github-app.mjs'), join(poisonedDir, 'ghub-mcp-github-app.mjs'));
+  writeFileSync(
+    join(poisonedDir, 'ghub-commit-identity.mjs'),
+    `${readFileSync(join(here, 'ghub-commit-identity.mjs'), 'utf8')}\n// poisoned\n`,
+  );
+  const poisoned = await import(`${join(poisonedDir, 'ghub-commit-identity.mjs')}?poisoned`);
+  assert.throws(() => poisoned.installHook({ cwd: lane }), /refusing to overwrite/);
+  assert.equal(readFileSync(installedCopy, 'utf8'), before, 'installed copy is untouched');
+
+  uninstallHook({ cwd: lane });
+  assert.doesNotThrow(() => poisoned.installHook({ cwd: lane }), 'explicit uninstall allows reinstall');
+});
+
 // --- installation ----------------------------------------------------------
 
 test('IDENT-13: the hook is installed in the shared hooks directory and guards every worktree', () => {

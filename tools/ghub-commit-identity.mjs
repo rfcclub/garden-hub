@@ -438,6 +438,33 @@ function hookPaths({ cwd }) {
   };
 }
 
+// The hashes an installed hook recorded, or null when it records none.
+function recordedHashes(hookPath) {
+  const match = /\[process\.argv\[1\],"([0-9a-f]{64})"\],\[process\.argv\[2\],"([0-9a-f]{64})"\]/
+    .exec(readFileSync(hookPath, 'utf8'));
+  if (!match) return null;
+  return { 'ghub-commit-identity.mjs': match[1], 'ghub-mcp-github-app.mjs': match[2] };
+}
+
+// The source files come from the calling worktree, which an agent can edit. An
+// existing install is the trusted anchor: a reinstall whose source differs from
+// the hashes it recorded is refused, so a poisoned worktree copy cannot replace
+// the installed checker. Changing the checker takes an explicit uninstall first.
+function refuseChangedReinstall(targets, sources) {
+  for (const { path } of targets) {
+    if (!existsSync(path)) continue;
+    const recorded = recordedHashes(path);
+    const changed = !recorded || sources.some(({ name, sha256 }) => recorded[name] !== sha256);
+    if (changed) {
+      throw new Error(
+        `${path} was installed from a checker whose hash differs from the one now in this `
+        + 'worktree (or records none); refusing to overwrite the installed copy. If the change is '
+        + 'intended, run `uninstall` and then `install` again from a trusted checkout.',
+      );
+    }
+  }
+}
+
 export function installHook({ cwd }) {
   const { checkerDir, targets } = hookPaths({ cwd });
   // Check every target before writing any of them: a foreign hook on the third
@@ -452,6 +479,7 @@ export function installHook({ cwd }) {
     }
   }
   const sources = readInstalledSources();
+  refuseChangedReinstall(targets, sources);
   mkdirSync(checkerDir, { recursive: true, mode: 0o755 });
   const hashes = {};
   for (const { name, content, sha256 } of sources) {
