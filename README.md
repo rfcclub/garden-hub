@@ -271,6 +271,8 @@ configured value or the file path, so the terminal output is safe to share:
 | `Garden Hub dashboard: the configuration file cannot be read` | `GHUB_DASHBOARD_CONFIG` names a path that is missing or unreadable. | Correct the path, or unset the variable to run with neutral labels. |
 | `Garden Hub dashboard: the configuration file is not valid JSON` | The file exists but does not parse. | Fix the JSON syntax. |
 | `Garden Hub dashboard: the configuration file is invalid: <field> ...` | A value has the wrong type or shape, an invalid regular expression, or a repository that is not `owner/name`. | Fix the named field in the configuration file. |
+| `Garden Hub dashboard: the transport harness command is invalid` | `GHUB_TRANSPORT_HARNESS_CMD` cannot be split into a program and arguments (an empty line or an unterminated quote). | Fix the command line, or unset the variable to run with no peer. |
+| `Garden Hub dashboard: the transport harness could not start` | The named harness did not complete the ACP handshake. | Check the harness command and its own stderr, or unset the variable to run with no peer. |
 
 A rejected configuration is reported before the port is bound, so a bad file
 never leaves a half-serving process behind. The dashboard installs no signal
@@ -587,7 +589,66 @@ paths) are never read, and an unconfigured harness name becomes
 `Other harness`. The unavailable surfaces (`interrupt`, `changes`, `terminal`)
 are returned in an `unsupported` array with `status: "unsupported"`. Answer
 capability is not reported by the dashboard; it is disclosed by the transport
-host, below.
+host, below. The authenticated
+`GET /api/transport/capabilities` reports `answer` as `unsupported` without a
+configured host or an adapter with `answerQuestion`, `available-but-disabled`
+when that method exists but `session-answer` is disabled, and `available` when
+the command is enabled. It also reports `permissionRequests` as `available`
+only when the adapter declares the `session-request-permission` transport
+method; otherwise that fact is `unsupported`. The transport read requires the
+bearer token and an exact origin when one is supplied; an unconfigured host
+returns 503.
+
+The same read reports every command type under `commands`, so the disclosure
+distinguishes the three states issue #86 names:
+
+| state | meaning |
+| --- | --- |
+| `unsupported` | no peer exists behind the command, so retrying cannot help; the operator has to name a harness |
+| `available-but-disabled` | the peer exists and the operator has not enabled the command type |
+| `available` | the peer exists and the command type is enabled |
+
+`answer` is the same value as `commands["session-answer"]`, so the two fields
+cannot disagree. Without a peer a command answers `503` with
+`{"error":"No transport peer configured"}`, which names the missing component
+instead of reading like a transient fault; an adapter that has no answer
+surface answers `{"error":"Transport adapter cannot answer questions"}`.
+
+### Transport harness
+
+The peer behind those commands has to be started by someone, and the hub does
+not choose a harness runtime: no environment has an evaluated ACP harness, and
+a dashboard that guessed one would be claiming a capability nobody measured.
+The operator names the harness out of band:
+
+```sh
+GHUB_TRANSPORT_HARNESS_CMD='my-agent --acp' GHUB_DASHBOARD_TOKEN=... \
+GHUB_TRANSPORT_STATE_DIR=/absolute/path/to/transport-state GHUB_TRANSPORT_COMMANDS=session-prompt,session-answer \
+  node tools/ghub-dashboard.mjs
+```
+
+`tools/ghub-transport-harness.mjs` starts that program once at start-up, speaks
+ACP's newline-delimited JSON-RPC over its stdin and stdout, and passes the
+resulting adapter to the server as `transportAdapter`. The command line is
+split like a shell command: whitespace separates arguments, single and double
+quotes group them, and a backslash escapes the next character. An unterminated
+quote is a start-up error, not a guess.
+
+- **Unset or blank `GHUB_TRANSPORT_HARNESS_CMD`** means no peer. That is a
+  supported state, and it is what the `unsupported` capability state reports.
+- **Set but unusable** is a start-up failure: one line on stderr
+  (`Garden Hub dashboard: the transport harness could not start`), no URL, exit
+  status 1. A harness that cannot start must not leave a dashboard that never
+  talks to it.
+- The harness's stderr is inherited, so its own diagnostics reach the log
+  instead of being swallowed.
+- An ordered server close stops the child; a hub killed outright leaves the
+  child to see its stdin close, which is the protocol's own EOF. A message
+  longer than 1 MiB on the wire is a broken transport, so the peer closes and
+  its outstanding requests are refused rather than left hanging.
+- The hub never restarts a harness on demand. A dropped harness reports
+  `permissionRequests`/status through the same `onClose` path #83 defines, and
+  recovering it means starting the dashboard again.
 
 A pending permission question is bound to the turn that asked it, not to the
 adapter's lifetime. It stops being answerable the moment that turn ends — the
