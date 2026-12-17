@@ -110,7 +110,7 @@ export function checkExactOrigin(headers, host) {
   if (normalized !== `http://${host.toLowerCase()}`) fail(403, 'Forbidden');
 }
 
-function assertCommandId(value, field = 'commandId') {
+export function assertCommandId(value, field = 'commandId') {
   if (typeof value !== 'string' || !COMMAND_ID_PATTERN.test(value)) {
     fail(400, `Invalid ${field}`);
   }
@@ -118,6 +118,20 @@ function assertCommandId(value, field = 'commandId') {
     fail(400, `Invalid ${field}`);
   }
   return value;
+}
+
+export function receiptFor(commandId, type, outcome, at) {
+  // The receipt id is derived from the command id so a retry can be matched
+  // to the first receipt without storing anything secret.
+  const digest = createHash('sha256').update(commandId).digest('hex').slice(0, 32);
+  return {
+    id: `rcpt-${digest}`,
+    command_id: commandId,
+    type,
+    outcome,
+    recorded_at: at,
+    duplicate: false,
+  };
 }
 
 function assertCommandType(value) {
@@ -185,28 +199,186 @@ export function createTransportHost({
     writeJsonAtomically(statePath(), state);
   }
 
-  function receiptFor(commandId, type, outcome, at) {
-    // The receipt id is derived from the command id so a retry can be matched
-    // to the first receipt without storing anything secret.
-    const digest = createHash('sha256').update(commandId).digest('hex').slice(0, 32);
-    return {
-      id: `rcpt-${digest}`,
-      command_id: commandId,
-      type,
-      outcome,
-      recorded_at: at,
-      duplicate: false,
-    };
+  // Commands run concurrently, so the idempotency check cannot be a plain
+  // check-then-act split across the command's await. Two things make the
+  // ledger safe: `inflight` collapses concurrent retries of one command id
+  // onto a single effect, and `withStateLock` serialises each
+  // read-modify-write of the receipt file so two distinct commands cannot
+  // overwrite each other's receipt.
+  const inflight = new Map();
+  let stateQueue = Promise.resolve();
+
+  function withStateLock(fn) {
+    const run = stateQueue.then(fn);
+    stateQueue = run.then(() => undefined, () => undefined);
+    return run;
   }
 
-  async function runCommand(type, params) {
+  // Cancel notifications have no wire response, so a cancel receipt cannot
+  // assert cancellation at send time. While a turn is in flight it records
+  // `requested: true, pending: true, cancelled: false`, and resolves once the
+  // turn settles (with `cancelled: true` only on harness-confirmed `stopped`).
+  const pendingCancels = new Map();
+  const settledCancels = new Map();
+  const hostTurnsInFlight = new Map();
+  const adapterActiveSessions = new Set();
+  let hostTotalTurns = 0;
+
+  function sessionKeyFor(params) {
+    const requested = typeof params?.sessionId === 'string' && params.sessionId.trim() !== ''
+      ? params.sessionId.trim()
+      : null;
+    if (requested) return requested;
+    const sessions = adapter?.diagnostics?.()?.sessions;
+    if (Array.isArray(sessions) && sessions.length === 1 && typeof sessions[0] === 'string') {
+      return sessions[0];
+    }
+    return null;
+  }
+
+  function isTurnActive(sessionKey) {
+    if (typeof adapter?.isTurnInFlight === 'function') {
+      return adapter.isTurnInFlight(sessionKey)
+        || (sessionKey === null && hostTotalTurns > 0);
+    }
+    if (sessionKey !== null) {
+      if ((hostTurnsInFlight.get(sessionKey) ?? 0) > 0) return true;
+      if (adapterActiveSessions.has(sessionKey)) return true;
+      if (hostTotalTurns === 0 && adapterActiveSessions.size === 0) {
+        const status = adapter?.diagnostics?.()?.status;
+        return status === 'working' || status === 'waiting';
+      }
+      return false;
+    }
+    if (hostTotalTurns > 0 || adapterActiveSessions.size > 0) return true;
+    const status = adapter?.diagnostics?.()?.status;
+    return status === 'working' || status === 'waiting';
+  }
+
+  function resolveCancels({ sessionId = null, cancelled = false, wildcard = false } = {}) {
+    if (pendingCancels.size === 0) return;
+    const matched = [];
+    for (const [id, entry] of pendingCancels) {
+      const matches = wildcard
+        || (entry.sessionId === null && sessionId === null)
+        || (sessionId !== null && entry.sessionId === sessionId);
+      if (!matches) continue;
+      matched.push(id);
+    }
+    if (matched.length === 0) return;
+    const nextOutcome = { requested: true, pending: false, cancelled: Boolean(cancelled) };
+    for (const id of matched) {
+      pendingCancels.delete(id);
+      settledCancels.set(id, nextOutcome);
+    }
+    if (!configured) return;
+    withStateLock(() => {
+      const state = loadState();
+      const writtenIds = [];
+      for (const id of matched) {
+        if (!settledCancels.has(id)) continue;
+        const existing = state.receipts[id];
+        if (!existing || existing.type !== 'session-cancel') continue;
+        state.receipts[id] = { ...existing, outcome: { ...nextOutcome } };
+        writtenIds.push(id);
+      }
+      if (writtenIds.length > 0) {
+        saveState(state);
+        for (const id of writtenIds) settledCancels.delete(id);
+      }
+    }).catch(() => {
+      // Keep the resolved outcome in settledCancels if disk state is temporarily unavailable.
+    });
+  }
+
+  if (adapter) {
+    adapter.onEvent((event) => {
+      if (!event || typeof event !== 'object') return;
+      const eventSessionId = typeof event.session_id === 'string' && event.session_id.trim() !== ''
+        ? event.session_id.trim()
+        : null;
+      if (event.type === 'session/prompt-complete') {
+        if (eventSessionId !== null) adapterActiveSessions.delete(eventSessionId);
+        resolveCancels({
+          sessionId: eventSessionId,
+          cancelled: event.status === 'stopped',
+        });
+      } else if (event.type === 'session/prompt-failed') {
+        if (eventSessionId !== null) adapterActiveSessions.delete(eventSessionId);
+        resolveCancels({
+          sessionId: eventSessionId,
+          cancelled: false,
+        });
+      } else if (eventSessionId !== null) {
+        if (event.status === 'working' || event.status === 'waiting') {
+          adapterActiveSessions.add(eventSessionId);
+        } else if (event.status === 'done' || event.status === 'stopped' || event.status === 'failed') {
+          adapterActiveSessions.delete(eventSessionId);
+        }
+      }
+    });
+    adapter.onStatus((nextStatus) => {
+      if (nextStatus === 'failed' || nextStatus === 'stopped') {
+        adapterActiveSessions.clear();
+        resolveCancels({ cancelled: false, wildcard: true });
+      } else if (nextStatus === 'ready') {
+        adapterActiveSessions.clear();
+      }
+    });
+  }
+
+  async function runCommand(type, params, commandId) {
     if (!adapter) fail(503, 'Transport adapter unavailable');
     if (type === 'session-prompt') {
-      return adapter.request('session/prompt', params);
+      const turnKey = sessionKeyFor(params);
+      hostTotalTurns += 1;
+      if (turnKey !== null) hostTurnsInFlight.set(turnKey, (hostTurnsInFlight.get(turnKey) ?? 0) + 1);
+      try {
+        const result = await adapter.request('session/prompt', params);
+        if (typeof adapter.isTurnInFlight !== 'function') {
+          const stopReason = typeof result?.stopReason === 'string' ? result.stopReason.trim() : '';
+          resolveCancels({ sessionId: turnKey, cancelled: stopReason === 'cancelled' });
+        }
+        return result;
+      } catch (error) {
+        if (typeof adapter.isTurnInFlight !== 'function') {
+          resolveCancels({ sessionId: turnKey, cancelled: false });
+        }
+        throw error;
+      } finally {
+        hostTotalTurns = Math.max(0, hostTotalTurns - 1);
+        if (turnKey !== null) {
+          const depth = hostTurnsInFlight.get(turnKey) ?? 0;
+          if (depth <= 1) {
+            hostTurnsInFlight.delete(turnKey);
+            if (typeof adapter.isTurnInFlight !== 'function') {
+              adapterActiveSessions.delete(turnKey);
+            }
+          } else {
+            hostTurnsInFlight.set(turnKey, depth - 1);
+          }
+        }
+      }
     }
     if (type === 'session-cancel') {
-      adapter.send('session/cancel', params);
-      return { cancelled: true };
+      const targetSession = sessionKeyFor(params);
+      const active = isTurnActive(targetSession);
+      if (!active) {
+        await adapter.send('session/cancel', params);
+        return { requested: true, pending: false, cancelled: false };
+      }
+      const initial = { requested: true, pending: true, cancelled: false };
+      pendingCancels.set(commandId, { commandId, sessionId: targetSession, outcome: initial });
+      try {
+        await adapter.send('session/cancel', params);
+      } catch (error) {
+        pendingCancels.delete(commandId);
+        settledCancels.delete(commandId);
+        throw error;
+      }
+      const settled = settledCancels.get(commandId);
+      if (settled) return { ...settled };
+      return initial;
     }
     if (type === 'session-answer') {
       if (typeof adapter.answerQuestion !== 'function') fail(503, 'Transport adapter unavailable');
@@ -223,21 +395,6 @@ export function createTransportHost({
       }
     }
     fail(400, 'Invalid command type');
-  }
-
-  // Commands run concurrently, so the idempotency check cannot be a plain
-  // check-then-act split across the command's await. Two things make the
-  // ledger safe: `inflight` collapses concurrent retries of one command id
-  // onto a single effect, and `withStateLock` serialises each
-  // read-modify-write of the receipt file so two distinct commands cannot
-  // overwrite each other's receipt.
-  const inflight = new Map();
-  let stateQueue = Promise.resolve();
-
-  function withStateLock(fn) {
-    const run = stateQueue.then(fn);
-    stateQueue = run.then(() => undefined, () => undefined);
-    return run;
   }
 
   /**
@@ -269,7 +426,7 @@ export function createTransportHost({
       const existing = await withStateLock(() => loadState().receipts[id] ?? null);
       if (existing) {
         if (existing.type !== commandType) fail(409, 'Command id already used for a different type');
-        return { ...existing, duplicate: true };
+        return { ...applySettledCancel(existing), duplicate: true };
       }
 
       if (!params || typeof params !== 'object' || Array.isArray(params)) {
@@ -277,7 +434,7 @@ export function createTransportHost({
       }
       let outcome;
       try {
-        outcome = await runCommand(commandType, params);
+        outcome = await runCommand(commandType, params, id);
       } catch (error) {
         if (error instanceof TransportHostError) throw error;
         fail(502, 'Transport command failed');
@@ -293,10 +450,15 @@ export function createTransportHost({
         const already = state.receipts[id];
         if (already) {
           if (already.type !== commandType) fail(409, 'Command id already used for a different type');
-          return { ...already, duplicate: true };
+          return { ...applySettledCancel(already), duplicate: true };
+        }
+        const resolved = settledCancels.get(id);
+        if (resolved) {
+          receipt.outcome = { ...resolved };
         }
         state.receipts[id] = { ...receipt };
         saveState(state);
+        if (resolved) settledCancels.delete(id);
         return receipt;
       });
     })();
@@ -307,16 +469,23 @@ export function createTransportHost({
     return task;
   }
 
+  function applySettledCancel(receipt) {
+    if (!receipt || receipt.type !== 'session-cancel') return receipt;
+    const settled = settledCancels.get(receipt.command_id);
+    return settled ? { ...receipt, outcome: { ...settled } } : receipt;
+  }
+
   function getReceipt(commandId) {
     if (!configured) fail(503, 'Transport commands unavailable');
     const id = assertCommandId(commandId);
     const receipt = loadState().receipts[id];
-    return receipt ?? null;
+    return receipt ? applySettledCancel(receipt) : null;
   }
 
   function listReceipts() {
     if (!configured) return { source: 'unavailable', receipts: [] };
     const receipts = Object.values(loadState().receipts)
+      .map(applySettledCancel)
       .sort((a, b) => String(a.recorded_at).localeCompare(String(b.recorded_at)));
     return { source: 'available', receipts };
   }
@@ -379,17 +548,27 @@ export function createTransportHost({
     // `unavailable`; a configured host is read successfully even when the
     // answer it reports is `unsupported`.
     capabilities: () => {
-      if (!configured || !adapter) return { source: 'unavailable', answer: 'unsupported' };
+      if (!configured || !adapter) {
+        return { source: 'unavailable', answer: 'unsupported', permissionRequests: 'unsupported' };
+      }
       // The adapter's own declaration is the contract: `session-answer` that
       // is absent or false means the adapter does not claim the method, and
       // duck-typing a function beside it must not turn that into `available`.
+      // Answering needs both halves — asking for the question and answering it.
       const declared = adapter.capabilities?.methods?.['session-answer'] === true;
       const canAnswer = typeof adapter.answerQuestion === 'function';
       const canAsk = typeof adapter.pendingQuestions === 'function';
-      if (!declared || !canAnswer || !canAsk) return { source: 'available', answer: 'unsupported' };
       return {
         source: 'available',
-        answer: enabled.has('session-answer') ? 'available' : 'available-but-disabled',
+        answer: !declared || !canAnswer || !canAsk
+          ? 'unsupported'
+          : enabled.has('session-answer') ? 'available' : 'available-but-disabled',
+        // Receiving permission requests is a separate fact from answering
+        // them: the adapter must declare that its transport carries
+        // agent-initiated requests. An adapter can be answer-capable without
+        // that declaration.
+        permissionRequests: adapter.capabilities?.methods?.['session-request-permission'] === true
+          ? 'available' : 'unsupported',
       };
     },
     enabledCommands: [...enabled].sort(),

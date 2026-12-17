@@ -11,6 +11,14 @@ import { createDashboardServer } from './ghub-dashboard.mjs';
 import { unsupportedCapabilities } from './ghub-sessions.mjs';
 
 const adapter = createAcpAdapter({ peer: createReplayPeer({}) });
+// A peer that cannot carry agent-initiated requests: `onRequest` is absent, so
+// the adapter must not claim `session-request-permission` (#110). It still
+// answers questions the harness already asked, so answer stays available.
+const peerWithoutRequests = createReplayPeer({
+  responses: { initialize: { protocolVersion: 1, agentCapabilities: {} } },
+});
+delete peerWithoutRequests.onRequest;
+const answerOnlyAdapter = createAcpAdapter({ peer: peerWithoutRequests });
 const base = { stateRoot: '/fixture', token: 'fixture-token', adapter };
 
 test('answer disclosure follows configured host, adapter method and enabled command', () => {
@@ -41,10 +49,50 @@ test('capability read reports its source like every other transport read', () =>
   // `unavailable`; a configured host is read even when the answer it reports
   // is `unsupported`.
   const unconfigured = createTransportHost({ ...base, stateRoot: undefined });
-  assert.deepEqual(unconfigured.capabilities(), { source: 'unavailable', answer: 'unsupported' });
+  assert.deepEqual(unconfigured.capabilities(), {
+    source: 'unavailable', answer: 'unsupported', permissionRequests: 'unsupported',
+  });
 
   const configured = createTransportHost(base);
-  assert.deepEqual(configured.capabilities(), { source: 'available', answer: 'available-but-disabled' });
+  assert.deepEqual(configured.capabilities(), {
+    source: 'available', answer: 'available-but-disabled', permissionRequests: 'available',
+  });
+});
+
+test('permission-request disclosure follows the peer inbound-request handler, not answer availability', async () => {
+  // #120's disclosure is a separate fact from #100's answer rule and must
+  // survive it.
+  const noRequestHost = createTransportHost({ ...base, adapter: answerOnlyAdapter, enabledCommands: ['session-answer'] });
+  const noRequest = noRequestHost.capabilities();
+  assert.equal(noRequest.answer, 'available');
+  assert.equal(noRequest.permissionRequests, 'unsupported');
+
+  const withRequests = createTransportHost({ ...base, enabledCommands: ['session-answer'] }).capabilities();
+  assert.equal(withRequests.answer, 'available');
+  assert.equal(withRequests.permissionRequests, 'available');
+
+  const unconfigured = createTransportHost({ ...base, stateRoot: undefined, enabledCommands: ['session-answer'] }).capabilities();
+  assert.deepEqual(unconfigured, { source: 'unavailable', answer: 'unsupported', permissionRequests: 'unsupported' });
+
+  const noAdapter = createTransportHost({ ...base, adapter: null, enabledCommands: ['session-answer'] }).capabilities();
+  assert.deepEqual(noAdapter, { source: 'unavailable', answer: 'unsupported', permissionRequests: 'unsupported' });
+
+  // The defect in issue #110: a peer without onRequest cannot create a
+  // question, and the disclosure must say so even though answer is available.
+  const peer = peerWithoutRequests;
+  const requestlessAdapter = answerOnlyAdapter;
+  await requestlessAdapter.start();
+  await assert.rejects(
+    () => peer.requestFromAgent('session/request_permission', {
+      sessionId: 'sess-1',
+      toolCall: { toolCallId: 'call-1', title: 'Run a command' },
+      options: [{ optionId: 'allow-once', name: 'Allow once', kind: 'allow_once' }],
+    }),
+    (error) => error.code === 'unsupported-request',
+  );
+  assert.deepEqual(requestlessAdapter.pendingQuestions(), []);
+  assert.equal(noRequestHost.capabilities().answer, 'available');
+  await requestlessAdapter.stop();
 });
 
 test('static unsupported capabilities do not assert answer', () => {
@@ -53,9 +101,9 @@ test('static unsupported capabilities do not assert answer', () => {
 
 test('authenticated transport capability route reports host state and refuses unauthorized reads', async () => {
   for (const [options, expected] of [
-    [{ transportAdapter: null, transportCommands: ['session-answer'] }, { source: 'unavailable', answer: 'unsupported' }],
-    [{ transportAdapter: adapter }, { source: 'available', answer: 'available-but-disabled' }],
-    [{ transportAdapter: adapter, transportCommands: ['session-answer'] }, { source: 'available', answer: 'available' }],
+    [{ transportAdapter: null, transportCommands: ['session-answer'] }, { source: 'unavailable', answer: 'unsupported', permissionRequests: 'unsupported' }],
+    [{ transportAdapter: adapter }, { source: 'available', answer: 'available-but-disabled', permissionRequests: 'available' }],
+    [{ transportAdapter: adapter, transportCommands: ['session-answer'] }, { source: 'available', answer: 'available', permissionRequests: 'available' }],
   ]) {
     const dir = mkdtempSync(join(tmpdir(), 'answer-disclosure-'));
     const server = createDashboardServer({ sessionToken: base.token, transportStateDir: dir, ...options });

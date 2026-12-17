@@ -38,3 +38,32 @@ paths that fail with the session TMPDIR and a Chrome cleanup failure.
   ignores. `pendingQuestions` is not in it: it is the optional half of
   answering, and the host reports a missing one as `unsupported` (issue #100)
   instead of refusing a seam-legal adapter. `TRANSPORT-3b` pins both halves.
+
+## Task 7: merge current main into the branch (2026-12-17)
+
+The branch was stale and conflicting: its earlier merge of `origin/main` had
+dropped `permissionRequests`, `resolveCancels`, `settledCancels` and the
+per-peer `session-request-permission` declaration that #120 added, and had also
+removed the `session/prompt-failed` events and `isTurnInFlight()`. Those
+removals were never part of #100.
+
+- [x] Merged `origin/main` (`7fa73ed`) into the branch as a merge commit; the
+  only conflict was `tools/ghub-transport-host.mjs`.
+- [x] Resolution keeps main's file and applies only the #100 change on top:
+  `capabilities()` now reports `source` and requires the adapter's
+  `capabilities.methods['session-answer'] === true` declaration plus both
+  `answerQuestion` and `pendingQuestions` before reporting `available`, and
+  still reports `permissionRequests` from the `session-request-permission`
+  declaration.
+- [x] `tools/ghub-transport-acp.mjs` adds only `'session-answer': true` to
+  `ACP_METHODS`; `session-request-permission` stays conditional on
+  `peer.onRequest` (#120).
+- [x] `tools/ghub-transport.mjs` keeps the one-list validator change from
+  #100's earlier head; the cancel ledger, `resolveCancels`, and the ACP failure
+  events are main's and are untouched.
+- [x] `node --test tools/ghub-answer-disclosure.test.mjs
+  tools/ghub-transport.test.mjs tools/ghub-transport-questions.test.mjs`
+  passes 64/64; `npm test` passes 818/818 (the jsdom suite now runs here).
+- [x] The #110 disclosure test (`permission-request disclosure follows the peer
+  inbound-request handler, not answer availability`) is restored alongside the
+  #100 source test; both cover the merged contract.

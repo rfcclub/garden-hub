@@ -16,6 +16,7 @@
       </button>
       <nav class="rail-nav">
         <button class="rail-link" type="button" data-go="floor"><span class="nav-icon" aria-hidden="true">⌂</span><span>Floor</span></button>
+        <button class="rail-link" type="button" data-go="mail"><span class="nav-icon" aria-hidden="true">✉</span><span>Mail</span></button>
         <button class="rail-link" type="button" data-go="project"><span class="nav-icon" aria-hidden="true">◇</span><span>Project</span></button>
         <button class="rail-link" type="button" data-go="crew"><span class="nav-icon" aria-hidden="true">◉</span><span>Crew</span></button>
         <button class="rail-link" type="button" data-go="meeting"><span class="nav-icon" aria-hidden="true">▤</span><span>Meeting</span></button>
@@ -29,8 +30,9 @@
       <header class="topbar">
         <button class="mobile-brand" type="button" data-go="floor" aria-label="Garden Hub floor">⬡</button>
         <div class="wordmark"><strong>Garden</strong><span>hub</span><em>Read-only</em></div>
-        <div class="top-status"><span class="status-dot" aria-hidden="true"></span> Local dashboard</div>
+        <div class="top-status"><span class="status-dot" aria-hidden="true"></span> Local dashboard<button type="button" id="session-logout" class="secondary-button top-logout" hidden>Sign out</button></div>
       </header>
+      <div id="auth-banner" class="auth-banner" role="alert" hidden><span id="auth-banner-text"></span> <a id="auth-banner-link" href="/auth">Sign in</a></div>
 
       <div class="surface-stack">
         <section class="surface" data-view="floor" aria-labelledby="floorTitle">
@@ -119,9 +121,69 @@
           <div class="status-strip"><article class="panel"><span>EVENTS</span><strong id="statusEventsCount">—</strong><small>loaded</small></article><article class="panel"><span>AGENTS SEEN</span><strong id="statusAgentsCount">—</strong><small>in loaded events</small></article><article class="panel"><span>BLOCKED WORK</span><strong id="statusWorksCount">—</strong><small>loaded</small></article></div>
           <section class="panel status-note"><p class="overline">ABOUT THIS VIEW</p><h2>Evidence, not presence</h2><p>A recent event is an observation, not proof that an agent or service is running now.</p><button type="button" class="text-button" data-go="floor">View recent activity →</button></section>
         </section>
+
+        <section class="surface" data-view="mail" aria-labelledby="mailTitle" hidden>
+          <header class="page-heading">
+            <div>
+              <p class="overline">OWNER MAIL · AUTHENTICATED</p>
+              <h1 id="mailTitle">Mail</h1>
+              <p class="subhead">Send durable messages to configured peers and inspect thread history.</p>
+            </div>
+            <button class="secondary-button" id="mail-refresh" type="button">Refresh</button>
+          </header>
+          <p id="mail-status" class="meta" role="status" aria-live="polite">Open Mail to load peers and threads.</p>
+          <p id="mail-unavailable-notice" class="mail-notice">Delivery states reflect recorded evidence only (queued, acknowledged, prompt-accepted, failed, or unknown). Delivered and answered states are unavailable; an unacknowledged or prompt-accepted message is not read or answered.</p>
+
+          <section class="panel mail-compose-panel" aria-labelledby="mail-compose-heading">
+            <div class="panel-heading"><div><p class="overline">NEW MESSAGE</p><h2 id="mail-compose-heading">Compose</h2></div><span class="quiet-badge">Durable store</span></div>
+            <form id="mail-compose-form" class="mail-form" novalidate>
+              <div class="mail-field">
+                <label for="mail-recipient">Recipient</label>
+                <select id="mail-recipient" name="to" disabled><option value="">Loading peers…</option></select>
+              </div>
+              <div class="mail-field">
+                <label for="mail-compose-body">Message</label>
+                <textarea id="mail-compose-body" name="body" rows="4" placeholder="Write a message to a peer…"></textarea>
+              </div>
+              <div class="mail-form-actions">
+                <span id="mail-compose-count" class="mail-char-count">0 / 20,000</span>
+                <button class="secondary-button mail-send-button" id="mail-compose-submit" type="submit">Send</button>
+              </div>
+              <p id="mail-compose-status" class="meta mail-action-status" role="status" aria-live="polite"></p>
+            </form>
+          </section>
+
+          <div class="mail-workspace">
+            <section class="panel mail-threads-panel" aria-labelledby="mail-threads-heading">
+              <div class="panel-heading"><div><p class="overline">THREADS</p><h2 id="mail-threads-heading">Inbox &amp; conversations</h2></div></div>
+              <p id="mail-threads-status" class="meta" role="status" aria-live="polite">No threads loaded.</p>
+              <div id="mail-threads-list" class="mail-threads-list"></div>
+              <p class="more"><button type="button" id="mail-threads-more" hidden>More threads <span aria-hidden="true">↓</span></button></p>
+            </section>
+
+            <section class="panel mail-history-panel" aria-labelledby="mail-thread-title">
+              <div class="panel-heading"><div><p class="overline">THREAD HISTORY</p><h2 id="mail-thread-title">Select a thread</h2></div></div>
+              <p id="mail-thread-status" class="meta" role="status" aria-live="polite">Choose a thread to inspect messages and reply.</p>
+              <div id="mail-thread-messages" class="mail-messages"></div>
+              <p class="more"><button type="button" id="mail-thread-more" hidden>More messages <span aria-hidden="true">↓</span></button></p>
+              <form id="mail-reply-form" class="mail-form mail-reply-form" hidden novalidate>
+                <div class="mail-field">
+                  <label for="mail-reply-body">Reply</label>
+                  <textarea id="mail-reply-body" name="body" rows="3" placeholder="Write a reply in this thread…"></textarea>
+                </div>
+                <div class="mail-form-actions">
+                  <span id="mail-reply-count" class="mail-char-count">0 / 20,000</span>
+                  <button class="secondary-button mail-send-button" id="mail-reply-submit" type="submit">Reply</button>
+                </div>
+                <p id="mail-reply-status" class="meta mail-action-status" role="status" aria-live="polite"></p>
+              </form>
+            </section>
+          </div>
+          <p class="panel-footnote">Messages are persisted in the local mail store with idempotent command receipts. Delivered and answered states are unavailable.</p>
+        </section>
       </div>
       <footer class="footer">Garden Hub · Read-only · Labels come from the local configuration.</footer>
-      <nav class="mobile-nav" aria-label="Mobile navigation"><button type="button" data-go="floor"><span>⌂</span>Floor</button><button type="button" data-go="project"><span>◇</span>Project</button><button type="button" data-go="crew"><span>◉</span>Crew</button><button type="button" data-go="meeting"><span>▤</span>Meeting</button><button type="button" data-go="shift"><span>◷</span>Shift</button><button type="button" data-go="status"><span>⌁</span>Status</button></nav>
+      <nav class="mobile-nav" aria-label="Mobile navigation"><button type="button" data-go="floor"><span>⌂</span>Floor</button><button type="button" data-go="mail"><span>✉</span>Mail</button><button type="button" data-go="project"><span>◇</span>Project</button><button type="button" data-go="crew"><span>◉</span>Crew</button><button type="button" data-go="meeting"><span>▤</span>Meeting</button><button type="button" data-go="shift"><span>◷</span>Shift</button><button type="button" data-go="status"><span>⌁</span>Status</button></nav>
     </main>
   </div>
 </body>

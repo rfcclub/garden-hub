@@ -245,8 +245,32 @@ The configuration file is JSON with optional lists. Every name in it is an allow
 | `ownerActionable` | Explicit regular expressions that select blocked work for the owner queue | No configured rule; queue is incomplete |
 | `queueStaleAfterSeconds` | Positive whole seconds used to flag old local source updates | `3600` |
 | `queueRefreshSeconds` | Whole seconds between refreshes, from 1 through 2,147,483 | `60` |
+| `allowedHosts` | Exact `Host` header allowlist for private-network access (no wildcards, schemes, paths, or whitespace) | Loopback only |
+| `allowedOrigins` | Exact `http://` or `https://` `Origin` allowlist (no wildcards, paths, or whitespace) | Loopback only |
+| `bindHost` | Interface/IP to bind (default `127.0.0.1`); non-loopback requires `allowedHosts` | `127.0.0.1` |
+| `tokenFile` | Path to a regular `0600`-or-stricter file containing the access token (no symlinks, empty files, or internal whitespace) | Unset |
+| `sessionTtlSeconds` | Positive whole seconds before an issued `ghub_session` cookie expires | `43200` |
+| `secureCookies` | Boolean; adds the `Secure` attribute to `ghub_session` cookies (also set automatically over TLS) | `false` |
 
 The file is validated when the server starts: wrong types, an invalid regular expression, or a repository that is not `owner/name` stops the server with a configuration error rather than silently widening what is shown.
+
+### Authenticated remote access (private network)
+
+By default the dashboard binds `127.0.0.1` and accepts only loopback `Host` and `Origin` headers. To expose it on a private network (for example over Tailscale or a LAN reverse proxy), configure an explicit host/origin allowlist and a token:
+
+```sh
+chmod 0600 /absolute/path/to/dashboard.token
+GHUB_DASHBOARD_BIND=100.64.0.1 \
+GHUB_DASHBOARD_ALLOWED_HOSTS=hub.tailnet.ts.net:47820 \
+GHUB_DASHBOARD_ALLOWED_ORIGINS=https://hub.tailnet.ts.net:47820 \
+GHUB_DASHBOARD_TOKEN_FILE=/absolute/path/to/dashboard.token \
+  node tools/ghub-dashboard.mjs
+```
+
+- **Fail-closed startup:** Non-loopback `bindHost` without `allowedHosts`, or any remote allowlist without a valid token (`options.sessionToken` > `tokenFile` > `GHUB_DASHBOARD_TOKEN`), exits with a configuration error before binding.
+- **Full-surface gate:** When a remote allowlist is configured, every route except `/auth`, `/auth.js`, `/auth.css`, `/api/session`, and `/api/session/logout` refuses unauthenticated requests before any handler runs.
+- **Session exchange:** Open `/auth` to exchange the token via same-origin `POST /api/session` for an HMAC-SHA256 signed `HttpOnly; SameSite=Strict; Path=/` cookie (`ghub_session`, with `Secure` over TLS or when `secureCookies: true`). Sign out via `POST /api/session/logout` to revoke the session id and clear the cookie.
+- **Distinct failure responses:** Missing session (`401 missing-session`), invalid credentials (`401 invalid-credentials`), expired session (`401 session-expired`), tampered cookie (`400 tampered-session`), replayed post-logout cookie (`410 replayed-session`), and wrong `Host`/`Origin` (`403 invalid-origin`).
 
 ### Operational overview
 
@@ -327,7 +351,10 @@ with an explicit reason.
 
 ### Endpoints
 
-- `GET /api/sessions` - the read-only session list (slice 1). Requires `Authorization: Bearer <token>`; see "Sessions" below.
+- `GET /auth`, `/auth.js`, `/auth.css` - strict-CSP sign-in page and assets for exchanging an access token for a session cookie.
+- `POST /api/session`, `GET /api/session`, `POST /api/session/logout` - same-origin session cookie exchange, status check, and revocation/logout.
+- `GET /api/sessions` - the read-only session list (slice 1). Accepts `Authorization: Bearer <token>` or a valid `ghub_session` cookie; see "Sessions" below.
+- `GET /api/mail/peers`, `GET /api/mail/threads`, `GET /api/mail/threads/:threadId`, `GET /api/mail/commands/:commandId`, `POST /api/mail/messages` - authenticated owner mail & chat endpoints backed by `ghub-mcp-store.mjs`; see "Owner mail & chat" below.
 - `GET /api/events?limit=60&cursor=...` - bounded pages of the event log, newest first. Only `ts`, `type`, `agent` and `project` cross the boundary; event payloads are never returned.
 - `GET /api/works?limit=60&cursor=...` - bounded pages of blocked work, newest first. The cursor tracks a position in the ordering, not a snapshot: rows inserted or moved ahead of the cursor can be missed in that walk, and previously returned rows moved behind it can be repeated.
 - `GET /api/queue` - a read-only owner queue. It matches blocked reasons against `ownerActionable` and repositories against the allowlist, ignoring repository case. Unknown or future update times sort first, then the oldest updates, with rowid as a tie-breaker. The first 100 matches are returned; `truncated` marks further matches. The page refreshes every 60 seconds by default.
@@ -345,6 +372,28 @@ A queue request times out after 10 seconds. Existing items remain visible with a
 Opening a WAL-mode database for reading can create SQLite sidecar files; their new modification times may make local freshness `unknown` even when the rows are old. The connection does not issue SQL writes.
 
 Safety properties: the server binds IPv4 loopback only; `Host` and `Origin` must be loopback; only `GET` is accepted; responses carry a restrictive `Content-Security-Policy`, `X-Content-Type-Options: nosniff` and `Referrer-Policy: no-referrer`; pagination is bounded; and unknown paths return a plain 404 without reading files outside `dashboard/`.
+
+### Owner mail & chat
+
+When configured with a session token and a mail store directory (`mailDir` / `GHUB_MAIL_DIR`, `mailActor` / `GHUB_MAIL_ACTOR`, `mailPeers` / `GHUB_MAIL_PEERS`), the dashboard exposes an authenticated **Mail** view and API over the same durable `ghub-mcp-store.mjs` store used by the MCP server:
+
+- `GET /api/mail/peers` — configured recipient peers for the owner actor.
+- `GET /api/mail/threads?limit=20&cursor=...` — paginated threads scoped to messages where `from` or `to` is the owner actor, newest first. Reports `complete`, `incomplete_reasons` (`paginated`, `corrupt-records`), `dropped`, and `unavailable_states`.
+- `GET /api/mail/threads/:threadId?limit=20&cursor=...` — paginated message history for a thread in chronological order, scoped to the owner actor.
+- `POST /api/mail/messages` — sends a new message or thread reply (`{ commandId, to, body, threadId?, replyTo? }`). Requires an authenticated session (`ghub_session` cookie or `Authorization: Bearer <token>`) and an exact matching `Origin` header. Bodies are capped at 20,000 characters (32 KB request cap) and rejected specifically on `empty-body`, `body-too-long`, `self-addressed`, `invalid-recipient`, `recipient-mismatch`, `thread-mismatch`, or `409 command-id-conflict`.
+- `GET /api/mail/commands/:commandId` — looks up the idempotent command receipt (`200` with `{ source: "available", receipt }`, or `404 receipt-not-found`). Receipts and the private receipt ledger (`owner-mail-receipts.json`, mode `0600`) never store message bodies or credentials.
+
+**Honest delivery states & provenance:** Every message reports a `delivery` object (`state`, `provenance`, `observed_at`) backed strictly by recorded evidence:
+
+| State | Provenance | Meaning |
+| --- | --- | --- |
+| `queued` | `mail-store` | Persisted in the mail store; unacknowledged and not read, delivered, or answered. |
+| `acknowledged` | `acknowledgement-file` | Recipient wrote an acknowledgement file; answered state is still unavailable. |
+| `prompt-accepted` | `transport-receipt` | A linked transport receipt reported prompt acceptance; not read, delivered, or answered. |
+| `failed` | `transport-receipt` | A linked transport receipt reported failure. |
+| `unknown` | `acknowledgement-file` | Acknowledgement file is corrupt or unreadable. |
+
+`delivered` and `answered` are never claimed and are explicitly returned in `unavailable_states: ["delivered", "answered"]`. On a dropped connection or timeout during `POST /api/mail/messages`, the dashboard UI does not blindly retry `POST`; it marks the send outcome uncertain, keeps the draft and `commandId`, and reconciles against `GET /api/mail/commands/:commandId`.
 
 ### Work database schema
 
@@ -476,17 +525,20 @@ paths) are never read, and an unconfigured harness name becomes
 `Other harness`. The unavailable surfaces (`interrupt`, `changes`, `terminal`)
 are returned in an `unsupported` array with `status: "unsupported"`. Answer
 capability is not reported by the dashboard. The authenticated
-`GET /api/transport/capabilities` reports `source` and `answer`. `source`
-answers "was this read available", like every other transport read: it is
-`unavailable` for an unconfigured host and `available` otherwise, even when the
-answer it reports is `unsupported`. `answer` answers "can this host act": it is
-`unsupported` unless the adapter declares `capabilities.methods['session-answer']
-= true` *and* exposes both `answerQuestion` and `pendingQuestions` — a missing
-or `false` declaration is not a claim, and duck-typing a function beside a
-silent adapter does not make one. Given all three, `answer` is
-`available-but-disabled` while `session-answer` is disabled and `available` when
-it is enabled. The transport read requires the bearer token and an exact origin
-when one is supplied; an unconfigured host returns 503.
+`GET /api/transport/capabilities` reports `source`, `answer` and
+`permissionRequests`. `source` answers "was this read available", like every
+other transport read: it is `unavailable` for an unconfigured host or a host
+with no adapter, and `available` otherwise, even when the answer it reports is
+`unsupported`. `answer` answers "can this host act": it is `unsupported` unless
+the adapter declares `capabilities.methods['session-answer'] = true` *and*
+exposes both `answerQuestion` and `pendingQuestions` — a missing or `false`
+declaration is not a claim, and duck-typing a function beside a silent adapter
+does not make one. Given all three, `answer` is `available-but-disabled` while
+`session-answer` is disabled and `available` when it is enabled.
+`permissionRequests` is a separate fact: it is `available` only when the adapter
+declares the `session-request-permission` transport method, and `unsupported`
+otherwise. The transport read requires the bearer token and an exact origin when
+one is supplied; an unconfigured host returns 503.
 
 The route requires authentication: a bearer token in `Authorization`, compared in
 constant time against `GHUB_DASHBOARD_TOKEN` (or a test-injected token). A

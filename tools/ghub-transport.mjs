@@ -9,7 +9,6 @@
 //   onEvent(handler)        - subscribe to protocol events (session updates)
 //   onStatus(handler)       - subscribe to adapter status changes
 //   diagnostics()           - bounded, content-free adapter diagnostics
-//   pendingQuestions()      - optional: the questions a turn is waiting on
 //
 // The hub talks only to this seam. State the hub shows comes from the
 // harness's own protocol events, each labelled with its provenance; the hub
