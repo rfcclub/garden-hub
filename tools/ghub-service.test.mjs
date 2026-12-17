@@ -253,9 +253,19 @@ for (const [name, printStatus, printError] of [
   });
 }
 
+// A caller's own deployment settings must not decide what a test renders: the
+// renderer now installs or refuses GHUB_WORK_DB, a token file and a raw token.
+function cleanEnvironment() {
+  const env = { ...process.env };
+  delete env.GHUB_DASHBOARD_PORT;
+  delete env.GHUB_WORK_DB;
+  delete env.GHUB_DASHBOARD_TOKEN_FILE;
+  delete env.GHUB_DASHBOARD_TOKEN;
+  return env;
+}
+
 function runPrint({ env = {}, command = 'print' } = {}) {
-  const childEnv = { ...process.env };
-  delete childEnv.GHUB_DASHBOARD_PORT;
+  const childEnv = cleanEnvironment();
   return spawnSync('/bin/bash', [SCRIPT, command], {
     env: { ...childEnv, ...env },
     encoding: 'utf8',
@@ -393,7 +403,7 @@ test('SVC-008: print keeps sed metacharacters in the checkout path literal', () 
     const script = join(repo, 'tools', 'service', 'ghub-service.sh');
 
     const result = spawnSync('/bin/bash', [script, 'print'], {
-      env: { ...process.env },
+      env: cleanEnvironment(),
       encoding: 'utf8',
     });
 
@@ -463,6 +473,156 @@ test('SVC-010: status probes the port recorded in the installed plist', () => {
   }
 });
 
+// Slice 1 of the owner console (#73): a deployed service is configured with the
+// work database and an access token instead of leaving both unset. The token is
+// never written to the plist, which launchd installs mode 0644: the plist names
+// a 0600 token file and the dashboard reads the secret at start-up.
+function makeConfigFixture({ workDb = true, token } = {}) {
+  const root = mkdtempSync(join(tmpdir(), 'ghub-service-config-'));
+  const env = {};
+  if (workDb) {
+    const db = join(root, 'works.db');
+    writeFileSync(db, '');
+    env.GHUB_WORK_DB = db;
+  }
+  if (token !== undefined) {
+    const tokenFile = join(root, 'dashboard.token');
+    writeFileSync(tokenFile, token);
+    chmodSync(tokenFile, 0o600);
+    env.GHUB_DASHBOARD_TOKEN_FILE = tokenFile;
+  }
+  return { root, env, cleanup: () => rmSync(root, { recursive: true, force: true }) };
+}
+
+function plistEntry(plist, key) {
+  const match = plist.match(new RegExp(`<key>${key}</key>\\s*<string>([^<]*)</string>`));
+  return match ? match[1] : null;
+}
+
+test('SVC-CONFIG-1: an unconfigured print still omits the work database and token file', () => {
+  const plist = printPlist();
+  assert.equal(plistEntry(plist, 'GHUB_WORK_DB'), null, 'GHUB_WORK_DB must stay unset');
+  assert.equal(plistEntry(plist, 'GHUB_DASHBOARD_TOKEN_FILE'), null, 'the token file must stay unset');
+  assert.ok(!plist.includes('@WORK_DB_ENTRY@') && !plist.includes('@TOKEN_FILE_ENTRY@'),
+    'every placeholder must be filled in');
+});
+
+test('SVC-CONFIG-2: print carries the work database path the operator configured', () => {
+  const f = makeConfigFixture();
+  try {
+    const plist = printPlist(f.env);
+    assert.equal(plistEntry(plist, 'GHUB_WORK_DB'), f.env.GHUB_WORK_DB);
+    assert.equal(plistEntry(plist, 'GHUB_EVENTS_DIR'), join(REPO, 'events'), 'the event log stays configured');
+    assert.equal(plistEntry(plist, 'GHUB_DASHBOARD_TOKEN_FILE'), null, 'no token file was configured');
+  } finally { f.cleanup(); }
+});
+
+test('SVC-CONFIG-3: print names the token file and never carries the token itself', () => {
+  const secret = 'tok-config-3-abcdefghijklmnop';
+  const f = makeConfigFixture({ token: `${secret}\n` });
+  try {
+    const plist = printPlist(f.env);
+    assert.equal(plistEntry(plist, 'GHUB_DASHBOARD_TOKEN_FILE'), f.env.GHUB_DASHBOARD_TOKEN_FILE);
+    assert.ok(!plist.includes(secret), 'the token must never be written into the plist');
+    assert.ok(!plist.includes('GHUB_DASHBOARD_TOKEN\n') && !plist.includes('<key>GHUB_DASHBOARD_TOKEN</key>'),
+      'the raw token variable must not be installed');
+  } finally { f.cleanup(); }
+});
+
+test('SVC-CONFIG-4: print escapes a configured path like every other plist value', () => {
+  const f = makeConfigFixture();
+  try {
+    const db = join(f.root, 'work & <db>.sqlite');
+    writeFileSync(db, '');
+    const plist = printPlist({ ...f.env, GHUB_WORK_DB: db });
+    const xml = (value) => value.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    assert.equal(plistEntry(plist, 'GHUB_WORK_DB'), xml(db));
+  } finally { f.cleanup(); }
+});
+
+for (const [name, mutate] of [
+  ['a relative work database', (f) => ({ ...f.env, GHUB_WORK_DB: 'relative/works.db' })],
+  ['a missing work database', (f) => ({ ...f.env, GHUB_WORK_DB: join(f.root, 'absent.db') })],
+  ['a work database that is a directory', (f) => ({ ...f.env, GHUB_WORK_DB: f.root })],
+  ['a relative token file', (f) => ({ ...f.env, GHUB_DASHBOARD_TOKEN_FILE: 'dashboard.token' })],
+  ['a missing token file', (f) => ({ ...f.env, GHUB_DASHBOARD_TOKEN_FILE: join(f.root, 'absent.token') })],
+  ['a token file that is a directory', (f) => ({ ...f.env, GHUB_DASHBOARD_TOKEN_FILE: f.root })],
+  ['a readable token file', (f) => {
+    const file = join(f.root, 'world-readable.token');
+    writeFileSync(file, 'secret\n');
+    chmodSync(file, 0o644);
+    return { ...f.env, GHUB_DASHBOARD_TOKEN_FILE: file };
+  }],
+  ['an empty token file', (f) => {
+    const file = join(f.root, 'empty.token');
+    writeFileSync(file, '');
+    chmodSync(file, 0o600);
+    return { ...f.env, GHUB_DASHBOARD_TOKEN_FILE: file };
+  }],
+  ['a token file with internal whitespace', (f) => {
+    const file = join(f.root, 'spaced.token');
+    writeFileSync(file, 'two words\n');
+    chmodSync(file, 0o600);
+    return { ...f.env, GHUB_DASHBOARD_TOKEN_FILE: file };
+  }],
+  // MAX_TOKEN_FILE_BYTES in the dashboard (4096): a file one byte larger is
+  // accepted by the installer and then refused at start-up, so `print` must
+  // refuse it too and never install an agent that cannot start.
+  ['a token file larger than the dashboard accepts', (f) => {
+    const file = join(f.root, 'oversized.token');
+    writeFileSync(file, `${'a'.repeat(4097)}\n`);
+    chmodSync(file, 0o600);
+    return { ...f.env, GHUB_DASHBOARD_TOKEN_FILE: file };
+  }],
+  ['the raw token in the environment', (f) => ({ ...f.env, GHUB_DASHBOARD_TOKEN: 'tok-in-env-abcdefghijklmnop' })],
+]) {
+  test(`SVC-CONFIG-5: print refuses ${name}`, () => {
+    const f = makeConfigFixture();
+    try {
+      const result = runPrint({ env: mutate(f) });
+      assert.notEqual(result.status, 0, `${name} must not produce a plist`);
+      assert.equal(result.stdout, '', 'nothing may be printed when the configuration is refused');
+      assert.match(result.stderr, /ghub-service:/);
+      assert.ok(!result.stderr.includes('tok-in-env-abcdefghijklmnop') &&
+        !result.stderr.includes('two words'), 'a refusal must not echo a secret');
+    } finally { f.cleanup(); }
+  });
+}
+
+test('SVC-CONFIG-6: print refuses a token file that is a symbolic link', () => {
+  const f = makeConfigFixture();
+  try {
+    const target = join(f.root, 'real.token');
+    writeFileSync(target, 'secret\n');
+    chmodSync(target, 0o600);
+    const link = join(f.root, 'linked.token');
+    symlinkSync(target, link);
+    const result = runPrint({ env: { ...f.env, GHUB_DASHBOARD_TOKEN_FILE: link } });
+    assert.notEqual(result.status, 0, 'a token file reached through a link is refused');
+    assert.equal(result.stdout, '');
+    assert.match(result.stderr, /symbolic link/i);
+  } finally { f.cleanup(); }
+});
+
+test('SVC-CONFIG-7: install writes the configured work database and token file', () => {
+  const secret = 'tok-config-7-abcdefghijklmnop';
+  const config = makeConfigFixture({ token: `${secret}\n` });
+  const f = makeInstallFixture({ extraEnv: config.env });
+  try {
+    const result = f.install();
+    assert.equal(result.status, 0, result.stderr);
+    const plist = readFileSync(f.agent, 'utf8');
+    assert.equal(plistEntry(plist, 'GHUB_WORK_DB'), config.env.GHUB_WORK_DB);
+    assert.equal(plistEntry(plist, 'GHUB_DASHBOARD_TOKEN_FILE'), config.env.GHUB_DASHBOARD_TOKEN_FILE);
+    assert.ok(!plist.includes(secret), 'the installed plist must not hold the token');
+    const calls = readFileSync(f.log, 'utf8').trim().split('\n');
+    assert.equal(calls.filter((line) => line.startsWith('bootstrap ')).length, 1, 'exactly one bootstrap');
+  } finally {
+    f.cleanup();
+    config.cleanup();
+  }
+});
+
 // These tests use a copied script, a fake HOME and a fake launchctl. The
 // dashboard stub only satisfies the entry-point check; it is never executed.
 function makeInstallFixture({ race = false, raceLink = 'symbolic', bootstrapStatus = 0, bootstrapSwap = '', extraEnv = {} } = {}) {
@@ -521,11 +681,22 @@ function makeInstallFixture({ race = false, raceLink = 'symbolic', bootstrapStat
     ].join('\n'));
     chmodSync(node, 0o755);
   }
+  // A caller's service configuration must not leak into a fixture install:
+  // the installer now installs or refuses GHUB_WORK_DB, a token file and a raw
+  // token, so each test names exactly what it exercises through extraEnv.
+  const base = { ...process.env };
+  delete base.GHUB_WORK_DB;
+  delete base.GHUB_DASHBOARD_TOKEN_FILE;
+  delete base.GHUB_DASHBOARD_TOKEN;
   const env = {
-    ...process.env,
+    ...base,
     HOME: home,
     PATH: `${bin}${delimiter}${process.env.PATH || ''}`,
     GHUB_DASHBOARD_PORT: DEFAULT_PORT,
+    // A caller's deployment settings must not leak into an isolated fixture.
+    GHUB_WORK_DB: '',
+    GHUB_DASHBOARD_TOKEN_FILE: '',
+    GHUB_DASHBOARD_TOKEN: '',
     GHUB_TEST_LAUNCHCTL_LOG: log,
     GHUB_TEST_AGENT: agent,
     GHUB_TEST_VICTIM: victim,

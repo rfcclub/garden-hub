@@ -116,9 +116,16 @@ node tools/ghub-commit-identity.mjs install                           # owner ac
 
 ```sh
 GHUB_DASHBOARD_CONFIG=/absolute/path/to/dashboard.json \
+GHUB_DASHBOARD_TOKEN_FILE=/absolute/path/to/dashboard.token \
 GHUB_WORK_DB=/absolute/path/to/works.db \
 node tools/ghub-dashboard.mjs
 ```
+
+`GHUB_DASHBOARD_TOKEN_FILE` names a `0600` file holding the access token; the
+token itself is never passed on the command line or written to a log. It is
+only required once an `allowedHosts`/`allowedOrigins` allowlist or a
+non-loopback `bindHost` exposes the dashboard beyond loopback (see
+[Authenticated remote access](#authenticated-remote-access-private-network)).
 
 Then open `http://127.0.0.1:47820/`. `GHUB_DASHBOARD_PORT` and `GHUB_DASHBOARD_CONFIG` are optional; the configuration file is optional too. There is **no default database path**: without `GHUB_WORK_DB`, `/api/works` reports `source: "unavailable"` and no error text, exactly as it does for a database it cannot read.
 
@@ -685,11 +692,44 @@ tools/service/ghub-service.sh print       # show the plist; changes nothing
 rendered one unless `--force` is given. The agent runs this checkout's
 `tools/ghub-dashboard.mjs` with the absolute node and repository paths resolved
 at install time, sets `GHUB_EVENTS_DIR` to this checkout's `events/` directory,
-leaves `GHUB_WORK_DB` unset (so `/api/works` reports `source: "unavailable"`
-unless the database is configured elsewhere), listens only on `127.0.0.1` at
+and installs `GHUB_WORK_DB` and `GHUB_DASHBOARD_TOKEN_FILE` only when the
+operator sets them in the environment of the `install`/`print` call; unset, the
+plist is the same as before this option existed, and `/api/works` reports
+`source: "unavailable"`. It listens only on `127.0.0.1` at
 `GHUB_DASHBOARD_PORT` (default `47820`) and logs to
-`~/Library/Logs/anima/garden-hub-dashboard.log`. It holds no secret. A missing
-node or repository path is an error; nothing is guessed.
+`~/Library/Logs/anima/garden-hub-dashboard.log`.
+
+Configure the deployed service the same way the foreground process is
+configured, from a clean checkout:
+
+```sh
+GHUB_TOKEN_FILE="$HOME/Library/Application Support/garden-hub/dashboard.token"
+install -d -m 700 "${GHUB_TOKEN_FILE%/*}"
+( umask 077; : > "${GHUB_TOKEN_FILE}" )   # 0600, empty for now
+${EDITOR:-vi} "${GHUB_TOKEN_FILE}"        # write the token, one line, no spaces
+GHUB_WORK_DB=/absolute/path/to/works.db \
+GHUB_DASHBOARD_TOKEN_FILE="${GHUB_TOKEN_FILE}" \
+  tools/service/ghub-service.sh install
+```
+
+`print` with the same two variables shows the plist that `install` would write,
+and changes nothing.
+
+The token itself is never written into the plist, which launchd installs mode
+0644 and which `print` writes to stdout: the plist names the `0600` token file
+and the dashboard reads the secret at start-up. A raw `GHUB_DASHBOARD_TOKEN` in
+the environment is refused with a pointer to the file, because accepting it
+would put the secret in the plist. A configured value is used or refused, never
+replaced by a default: `print` and `install` exit non-zero for a relative path,
+a missing file, a directory, a work database that is not readable, or a token
+file that is a symlink, is readable by group or others, is empty, or contains
+whitespace. A refusal prints nothing to stdout and never echoes the secret. A
+missing node or repository path is an error; nothing is guessed.
+
+To roll back, remove those variables and re-run `install --force`, which writes
+the unconfigured plist back, then `status` to confirm the dashboard answers; or
+run `uninstall` to stop the service entirely. Because the plist is the whole
+service definition, no other state needs restoring.
 
 `install` never opens the installed plist for writing. It writes the whole
 rendered plist to a temporary file in the same directory, flushes it, and

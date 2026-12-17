@@ -70,11 +70,21 @@ function makeRaceFixture({ holdMs = 300 } = {}) {
   ].join('\n'));
   chmodSync(launchctl, 0o755);
   const lock = join(agentDir, '.ghub-service.lock');
+  // The installer now installs or refuses GHUB_WORK_DB and a token file, so a
+  // caller's deployment settings must not decide what this fixture renders: an
+  // exported GHUB_WORK_DB made every racer fail before it could take the lock.
+  const base = { ...process.env };
+  delete base.GHUB_WORK_DB;
+  delete base.GHUB_DASHBOARD_TOKEN_FILE;
+  delete base.GHUB_DASHBOARD_TOKEN;
   const env = {
-    ...process.env,
+    ...base,
     HOME: home,
     PATH: `${bin}${delimiter}${process.env.PATH || ''}`,
     GHUB_DASHBOARD_PORT: '47821',
+    GHUB_WORK_DB: '',
+    GHUB_DASHBOARD_TOKEN_FILE: '',
+    GHUB_DASHBOARD_TOKEN: '',
     GHUB_TEST_LAUNCHCTL_LOG: log,
   };
   return {

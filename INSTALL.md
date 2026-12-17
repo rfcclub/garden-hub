@@ -30,8 +30,10 @@ dashboard as a foreground process.
 
 Its GitHub views do **not** use the `gh` credential store used by the MCP's
 read-only PR tools. For non-public repositories, the dashboard process needs an
-operator-managed, read-only token provided through its environment; the service
-installer does not add one.
+operator-managed read-only token provided through its environment. The service
+installer adds none of its own; it installs the work database and the dashboard
+access token only when you name them, as described under
+[Dashboard service](README.md#dashboard-service).
 
 > Version 0.1.0 is the first installable release. Its release record — supported
 > platforms, what was tested, upgrade, rollback, and known limitations — is in
