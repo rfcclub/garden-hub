@@ -1557,3 +1557,195 @@ test('SESSION-53: an age a record proved is not also reported as an unproven dec
     'an age nobody proved is still named as unproven');
   assert.equal(declaredOnly.provenance.reason, 'attention-since-unproven');
 });
+
+test('SESSION-54: two declarations for one session cannot lose the wait, and are never silently dropped', async () => {
+  const { readSessions } = await import('./ghub-sessions.mjs');
+  // A probe is one source answering about the sessions it has attached. When it
+  // answers twice about the same session, the projection has to treat that the
+  // way it treats any other malformed declaration: count it, name it, and do
+  // not certify the page complete while discarding input.
+  //
+  // The dangerous half is not the duplication, it is what the duplicate can
+  // carry. A second declaration is a second answer to "is the owner being
+  // waited on", and keeping the first one silently means the answer depends on
+  // array order inside the probe's own response — measured on `506ae8e`: the
+  // same two declarations, swapped, went from `waiting` to `working` with
+  // `complete: true`.
+  const read = async (sessions, records = []) => {
+    const source = {
+      id: 'reasonix',
+      read: () => ({ observedAt: iso(0), records, sessions }),
+    };
+    return readSessions({ sessionSource: source, now: () => NOW });
+  };
+  const heartbeat = {
+    instance_id: 'r-1', type: 'HEARTBEAT', event_id: 'a', ts: iso(-1 * 60_000),
+  };
+
+  // 1. A wait declared second is still a wait.
+  const waitSecond = await read([
+    { id: 'r-1', attention: { open: false } },
+    { id: 'r-1', attention: { open: true, kind: 'permission', summary: 'allow rm -rf build/?' } },
+  ], [heartbeat]);
+  assert.equal(waitSecond.sessions.length, 1, 'one session is one row, however many times it was declared');
+  assert.equal(waitSecond.sessions[0].state, 'waiting',
+    'a card the probe observed is not dropped because another declaration came first');
+  assert.equal(waitSecond.sessions[0].attention.open, true);
+  assert.equal(waitSecond.sessions[0].attention.kind, 'permission');
+  assert.equal(waitSecond.sessions[0].attention.summary, 'allow rm -rf build/?');
+  assert.equal(waitSecond.complete, false, 'a page that discarded a declaration cannot certify itself complete');
+  assert.ok(waitSecond.incomplete_reasons.includes('duplicate-session-declaration'),
+    'the discarded answer is named at page level, not swallowed');
+
+  // 2. Swapping the two declares the same row: order is not a fact.
+  const waitFirst = await read([
+    { id: 'r-1', attention: { open: true, kind: 'permission', summary: 'allow rm -rf build/?' } },
+    { id: 'r-1', attention: { open: false } },
+  ], [heartbeat]);
+  assert.deepEqual(waitFirst.sessions[0].attention, waitSecond.sessions[0].attention,
+    'the row reads the same whichever order the probe listed the declarations in');
+  assert.equal(waitFirst.sessions[0].state, 'waiting');
+
+  // 3. Two open waits of different classes do not pick a winner: that is a
+  //    guess about which affair the owner is being asked about, which is the
+  //    thing the contract forbids. The row keeps the wait and names the class
+  //    unproven.
+  const disagreeing = await read([
+    { id: 'r-1', attention: { open: true, kind: 'permission' } },
+    { id: 'r-1', attention: { open: true, kind: 'question' } },
+  ]);
+  assert.equal(disagreeing.sessions[0].state, 'waiting', 'the wait itself is not in dispute');
+  assert.equal(disagreeing.sessions[0].attention.kind, null, 'two different classes prove neither');
+  assert.equal(disagreeing.sessions[0].provenance.unproven.includes('attention-kind'), true);
+  assert.equal(disagreeing.sessions[0].provenance.reason, 'attention-kind-unproven');
+
+  // 4. The six probe fields follow the same rule: agreement crosses, a
+  //    conflict becomes unproven rather than one declaration winning.
+  const agreed = await read([
+    { id: 'r-1', workspace: '/w', channel: 'connected', queue_depth: 2, attention: { open: false } },
+    { id: 'r-1', workspace: '/w', channel: 'connected', queue_depth: 2, attention: { open: false } },
+  ]);
+  assert.equal(agreed.sessions[0].workspace, '/w');
+  assert.equal(agreed.sessions[0].queue_depth, 2);
+  assert.equal(agreed.sessions[0].provenance.unproven.includes('workspace'), false,
+    'a field both declarations proved is not also reported unproven');
+
+  const conflicted = await read([
+    { id: 'r-1', workspace: '/w', queue_depth: 2, attention: { open: false } },
+    { id: 'r-1', workspace: '/x', queue_depth: 3, attention: { open: false } },
+  ]);
+  assert.equal(conflicted.sessions[0].workspace, null, 'two workspaces prove neither');
+  assert.equal(conflicted.sessions[0].queue_depth, null, 'and an unproven depth is null, never a healthy default');
+  assert.equal(conflicted.sessions[0].provenance.unproven.includes('workspace'), true);
+
+  // 5. `since` is the earliest proven instant across the declarations, the same
+  //    rule already used when a record and a declaration both prove one.
+  const earlier = iso(-9 * HOUR_MS);
+  const latest = iso(-10 * 60_000);
+  for (const [label, sessions] of [
+    ['earlier first', [
+      { id: 'r-1', attention: { open: true, kind: 'permission', since: earlier } },
+      { id: 'r-1', attention: { open: true, kind: 'permission', since: latest } },
+    ]],
+    ['earlier second', [
+      { id: 'r-1', attention: { open: true, kind: 'permission', since: latest } },
+      { id: 'r-1', attention: { open: true, kind: 'permission', since: earlier } },
+    ]],
+  ]) {
+    const page = await read(sessions);
+    assert.equal(page.sessions[0].attention.since, earlier,
+      `${label}: the age of the wait is when it began, not the newest declaration of it`);
+  }
+
+  // 6. Two declarations that agree are still two declarations: the page names
+  //    the duplication either way, because the projection cannot tell an
+  //    accidental repeat from a second answer it happened to agree with.
+  const identical = await read([
+    { id: 'r-1', attention: { open: true, kind: 'permission' } },
+    { id: 'r-1', attention: { open: true, kind: 'permission' } },
+  ]);
+  assert.equal(identical.sessions[0].state, 'waiting');
+  assert.equal(identical.complete, false);
+  assert.ok(identical.incomplete_reasons.includes('duplicate-session-declaration'));
+
+  // 7. A single declaration is untouched: no new reason, same row, and it can
+  //    still certify itself when everything it says was proved.
+  const single = await read([
+    { id: 'r-1', workspace: '/w', attention: { open: false } },
+  ]);
+  assert.equal(single.sessions.length, 1);
+  assert.equal(single.incomplete_reasons.includes('duplicate-session-declaration'), false,
+    'one declaration is not a duplicate of itself');
+
+  // 8. Two different sessions are not a duplicate of each other, however much
+  //    they agree: the reason names the *same session* declared twice, and a
+  //    page with two ordinary rows must not be permanently incomplete.
+  const twoRows = await read([{ id: 'r-1' }, { id: 'r-2' }]);
+  assert.equal(twoRows.sessions.length, 2);
+  assert.equal(twoRows.incomplete_reasons.includes('duplicate-session-declaration'), false);
+
+  // 9. Three declarations do not make a majority. Two say one workspace and one
+  //    says another, and a 2-1 split is still two answers to one question: the
+  //    row takes the null rather than the value with more votes. Counting
+  //    declarations would make the row depend on how many times the probe
+  //    repeated itself, which is not evidence about the session.
+  const three = await read([
+    { id: 'r-1', workspace: '/a', attention: { open: true, kind: 'permission' } },
+    { id: 'r-1', workspace: '/a', attention: { open: true, kind: 'permission' } },
+    { id: 'r-1', workspace: '/b', attention: { open: true, kind: 'blocker' } },
+  ]);
+  assert.equal(three.sessions[0].workspace, null, 'a majority is not agreement');
+  assert.equal(three.sessions[0].attention.kind, null);
+  assert.equal(three.sessions[0].state, 'waiting', 'the wait is still not in dispute');
+
+  // 10. One unanswered declaration beside one declared wait does not make the
+  //     wait a mystery, and does not make the page complete either: the answer
+  //     the row needs is present, and the input is still malformed.
+  const mixed = await read([
+    { id: 'r-1', attention: {} },
+    { id: 'r-1', attention: { open: true, kind: 'question' } },
+  ]);
+  assert.equal(mixed.sessions[0].state, 'waiting');
+  assert.equal(mixed.sessions[0].attention.kind, 'question');
+  assert.equal(mixed.sessions[0].provenance.unproven.includes('attention'), false,
+    'the question was answered by the other declaration, so it is not a gap on this row');
+  assert.equal(mixed.complete, false);
+
+  // 11. An explicit "nobody is waiting" does not outvote a declared wait, in
+  //     either order — the same rule that makes the wait survive a `false`
+  //     first declaration.
+  for (const sessions of [
+    [{ id: 'r-1', attention: null }, { id: 'r-1', attention: { open: true, kind: 'permission' } }],
+    [{ id: 'r-1', attention: { open: true, kind: 'permission' } }, { id: 'r-1', attention: null }],
+  ]) {
+    const page = await read(sessions);
+    assert.equal(page.sessions[0].state, 'waiting');
+    assert.equal(page.sessions[0].attention.kind, 'permission');
+  }
+
+  // 12. `summary` is the text the owner decides on, so two different summaries
+  //     are not a summary. The class is still agreed, so the row keeps it and
+  //     drops only the text — one field losing its proof does not disown the
+  //     rest of the wait.
+  const summaries = await read([
+    { id: 'r-1', attention: { open: true, kind: 'permission', summary: 'allow A?' } },
+    { id: 'r-1', attention: { open: true, kind: 'permission', summary: 'allow B?' } },
+  ]);
+  assert.equal(summaries.sessions[0].attention.summary, null);
+  assert.equal(summaries.sessions[0].attention.kind, 'permission');
+  assert.equal(summaries.sessions[0].state, 'waiting');
+
+  // 13. The harness label follows the same rule against a configured allowlist:
+  //     agreement is displayed, disagreement is neutral, and a declaration that
+  //     simply omits the label is not a second opinion.
+  const harnessOf = async (sessions) => readSessions({
+    harnesses: new Map([['reasonix', 'Reasonix'], ['codex', 'Codex']]),
+    sessionSource: { id: 'reasonix', read: () => ({ observedAt: iso(0), records: [], sessions }) },
+    now: () => NOW,
+  }).then((page) => page.sessions[0].harness);
+  assert.equal(await harnessOf([{ id: 'r-1', harness: 'reasonix' }, { id: 'r-1', harness: 'reasonix' }]), 'Reasonix');
+  assert.equal(await harnessOf([{ id: 'r-1', harness: 'reasonix' }, { id: 'r-1', harness: 'codex' }]), 'Other harness',
+    'two harnesses prove neither, so neither label is displayed');
+  assert.equal(await harnessOf([{ id: 'r-1', harness: 'reasonix' }, { id: 'r-1' }]), 'Reasonix',
+    'one declaration making no claim cannot erase the label the other proved');
+});
