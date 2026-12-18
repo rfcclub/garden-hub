@@ -506,6 +506,14 @@ and `null` both mean the question was not answered, and the row reports
 `attention` as unproven rather than as "nobody is waiting" — `null` carries no
 evidence of looking, so it cannot rule a wait out (#137).
 
+That gap is a statement about **the row**, not about the declaration, so it is
+decided after the merge: when a record for the same session already proves a
+wait is open — or the probe's own second declaration for it does — the row
+reports that wait and the `attention` gap is gone, while the class and the age
+keep their own gaps unless the row itself proved them. So `attention: null`
+beside a fresh `BLOCKER_REPORTED` reads `waiting`; an unanswered declaration
+never rules a wait out, but neither can it hide one the row can prove.
+
 `state` is `waiting` whenever an attention item is open, whatever the process is
 doing — a session that keeps heartbeating while it waits on its owner is both
 working and waiting, and a heartbeat is not an answer. Otherwise `state` is its

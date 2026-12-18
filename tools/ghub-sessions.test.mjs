@@ -1907,3 +1907,21 @@ test('SESSION-55: an unidentified record beside a stale session keeps the list r
   assert.equal(sourcePage.sessions.length, 2);
   assert.equal(sourcePage.sessions[1].id, null);
 });
+
+test('SESSION-56: the README states the gap rule whole — the row decides it, after the merge (#163)', async () => {
+  const { readFileSync } = await import('node:fs');
+  // #137's rule has two halves, and an adapter author learns the contract from
+  // this paragraph alone. The first half ("null is not a denial") is not the
+  // whole rule: the gap is decided on the row, after the merge, so a record
+  // that already proves an open wait removes it. Stating only the first half
+  // describes a projection lower in this file that does not exist.
+  const readme = readFileSync(new URL('../README.md', import.meta.url), 'utf8');
+  assert.match(readme, /a denial is `\{ open: false \}`/,
+    'the one denial spelling stays named as the contract');
+  assert.match(readme, /`null` carries no\s+evidence of looking, so it cannot rule a wait out/,
+    'and an unanswered declaration is still not a denial');
+  assert.match(readme, /a statement about \*\*the row\*\*, not about the declaration/,
+    'the README says whose gap it is, which is what decides it after the merge');
+  assert.match(readme, /the row\s+reports that wait and the `attention` gap is gone/,
+    'and that a proved wait lifts it, so the paragraph describes the projection it documents');
+});
