@@ -200,19 +200,24 @@ async function startServer(options) {
   return { socketPath, close: () => new Promise((resolve) => server.close(resolve)) };
 }
 
-function http(socketPath, path, { headers = {} } = {}) {
+function http(socketPath, path, { method = 'GET', headers = {}, body } = {}) {
   return new Promise((resolve, reject) => {
     const req = request(
-      { socketPath, path, method: 'GET', headers: { host: HOST, ...headers } },
+      { socketPath, path, method, headers: { host: HOST, ...headers } },
       (res) => {
         let text = '';
         res.setEncoding('utf8');
         res.on('data', (chunk) => { text += chunk; });
-        res.on('end', () => resolve({ status: res.statusCode, body: text ? JSON.parse(text) : null }));
+        res.on('end', () => resolve({
+          status: res.statusCode,
+          headers: res.headers,
+          body: text ? JSON.parse(text) : null,
+        }));
       },
     );
     req.on('error', reject);
-    req.setTimeout(3000, () => req.destroy(new Error(`no response to GET ${path}`)));
+    req.setTimeout(3000, () => req.destroy(new Error(`no response to ${method} ${path}`)));
+    if (body !== undefined) req.write(body);
     req.end();
   });
 }
@@ -383,4 +388,70 @@ test('CHANGES-17: unborn HEAD treats an empty baseline as the reference instead 
   });
   assert.equal(committedDiffFail.source, 'unavailable');
   assert.equal(committedDiffFail.reason, 'git-failed');
+});
+
+test('CHANGES-18: the changes route honours https allowedOrigins and session cookies (#155)', async () => {
+  const runGit = runner({ status: porcelain(' M a.txt'), numstat: '1\t0\ta.txt\u0000' });
+
+  // 1. Remote allowlist (`https://hub.lan:47820`): Bearer + https Origin AND cookie auth both succeed.
+  const remote = await startServer({
+    sessionToken: TOKEN,
+    allowedOrigins: ['https://hub.lan:47820'],
+    changesWorkspace: '/work/repo',
+    changesRunGit: runGit,
+    now: () => NOW,
+  });
+  try {
+    const login = await http(remote.socketPath, '/api/session', {
+      method: 'POST',
+      headers: { host: 'hub.lan:47820', origin: 'https://hub.lan:47820', 'content-type': 'application/json' },
+      body: JSON.stringify({ token: TOKEN }),
+    });
+    assert.equal(login.status, 200);
+    const cookie = login.headers['set-cookie'][0].split(';')[0];
+
+    const viaBearer = await http(remote.socketPath, '/api/sessions/changes', {
+      headers: { host: 'hub.lan:47820', origin: 'https://hub.lan:47820', authorization: `Bearer ${TOKEN}` },
+    });
+    assert.equal(viaBearer.status, 200, 'https allowedOrigin should not be rejected with 403');
+    assert.deepEqual(viaBearer.body.files, [{ status: 'modified', path: 'a.txt', added: 1, removed: 0 }]);
+
+    const viaCookie = await http(remote.socketPath, '/api/sessions/changes', {
+      headers: { host: 'hub.lan:47820', origin: 'https://hub.lan:47820', cookie },
+    });
+    assert.equal(viaCookie.status, 200, 'session cookie should authenticate /api/sessions/changes');
+    assert.deepEqual(viaCookie.body.files, [{ status: 'modified', path: 'a.txt', added: 1, removed: 0 }]);
+
+    const wrongOrigin = await http(remote.socketPath, '/api/sessions/changes', {
+      headers: { host: 'hub.lan:47820', origin: 'https://evil.invalid:47820', cookie },
+    });
+    assert.equal(wrongOrigin.status, 403);
+  } finally {
+    await remote.close();
+  }
+
+  // 2. Local loopback cookie auth (no allowedOrigins configured) also authenticates /api/sessions/changes.
+  const local = await startServer({
+    sessionToken: TOKEN,
+    changesWorkspace: '/work/repo',
+    changesRunGit: runGit,
+    now: () => NOW,
+  });
+  try {
+    const login = await http(local.socketPath, '/api/session', {
+      method: 'POST',
+      headers: { origin: `http://${HOST}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ token: TOKEN }),
+    });
+    assert.equal(login.status, 200);
+    const cookie = login.headers['set-cookie'][0].split(';')[0];
+
+    const viaCookie = await http(local.socketPath, '/api/sessions/changes', {
+      headers: { origin: `http://${HOST}`, cookie },
+    });
+    assert.equal(viaCookie.status, 200);
+    assert.deepEqual(viaCookie.body.files, [{ status: 'modified', path: 'a.txt', added: 1, removed: 0 }]);
+  } finally {
+    await local.close();
+  }
 });
