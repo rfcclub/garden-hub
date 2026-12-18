@@ -7,9 +7,9 @@ named and no issue delivered. The issue body is the intent of record.
 
 - [x] **Start work** — `session-start` is a `COMMAND_TYPES` entry that delegates
   to the adapter's `session/new` (`tools/ghub-transport-host.mjs`). The receipt
-  records the adapter's answer. With no adapter wired the host returns a
-  receipt whose outcome is `{ status: "refused", reason: "no-peer" }` instead of
-  a 503 that reads like a transient fault.
+  records the adapter's answer. With no adapter wired the host fails closed
+  with `503` (`No transport peer configured`), naming the missing peer without
+  writing a receipt (matching #86 and `HOST-4`).
 - [x] **Interrupt** — `session-cancel` stays a notification, and the receipt now
   records `{ requested: true }`. The confirmation is the prompt turn's own
   `stopReason: "cancelled"`, which the host cannot see at send time; asserting
