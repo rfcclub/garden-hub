@@ -53,10 +53,10 @@ export class SessionChangesError extends Error {
   }
 }
 
-function git(args, { runner, cwd }) {
-  if (typeof runner === 'function') return runner(args, { cwd });
+function git(args, { runner, cwd, input }) {
+  if (typeof runner === 'function') return runner(args, { cwd, input });
   return new Promise((resolve, reject) => {
-    execFile('git', ['-C', cwd, ...args], {
+    const child = execFile('git', ['-C', cwd, ...args], {
       timeout: GIT_TIMEOUT_MS,
       maxBuffer: 4 * 1024 * 1024,
       windowsHide: true,
@@ -70,6 +70,7 @@ function git(args, { runner, cwd }) {
       }
       resolve(stdout);
     });
+    if (input !== undefined && child.stdin) child.stdin.end(input);
   });
 }
 
@@ -233,7 +234,7 @@ export async function readSessionChanges({
         if (!(revError instanceof SessionChangesError) || revError.code !== 'git-failed') throw diffError;
       }
       if (headExists) throw diffError;
-      const emptyTree = (await git(['hash-object', '-t', 'tree', '/dev/null'], { runner: runGit, cwd })).trim();
+      const emptyTree = (await git(['hash-object', '-t', 'tree', '--stdin'], { runner: runGit, cwd, input: '' })).trim();
       numstatText = await git(['diff', '--numstat', '-z', emptyTree], { runner: runGit, cwd });
     }
   } catch (error) {
