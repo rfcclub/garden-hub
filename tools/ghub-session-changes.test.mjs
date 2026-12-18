@@ -200,19 +200,24 @@ async function startServer(options) {
   return { socketPath, close: () => new Promise((resolve) => server.close(resolve)) };
 }
 
-function http(socketPath, path, { headers = {} } = {}) {
+function http(socketPath, path, { method = 'GET', headers = {}, body } = {}) {
   return new Promise((resolve, reject) => {
     const req = request(
-      { socketPath, path, method: 'GET', headers: { host: HOST, ...headers } },
+      { socketPath, path, method, headers: { host: HOST, ...headers } },
       (res) => {
         let text = '';
         res.setEncoding('utf8');
         res.on('data', (chunk) => { text += chunk; });
-        res.on('end', () => resolve({ status: res.statusCode, body: text ? JSON.parse(text) : null }));
+        res.on('end', () => resolve({
+          status: res.statusCode,
+          headers: res.headers,
+          body: text ? JSON.parse(text) : null,
+        }));
       },
     );
     req.on('error', reject);
-    req.setTimeout(3000, () => req.destroy(new Error(`no response to GET ${path}`)));
+    req.setTimeout(3000, () => req.destroy(new Error(`no response to ${method} ${path}`)));
+    if (body !== undefined) req.write(body);
     req.end();
   });
 }
@@ -336,4 +341,151 @@ test('CHANGES-16: staged edits and git mv renames keep numeric counts against HE
   } finally {
     rmSync(repo, { recursive: true, force: true });
   }
+});
+
+test('CHANGES-17: unborn HEAD treats an empty baseline as the reference instead of 503 git-failed (#151)', async () => {
+  const repo = tmpdirFor('unborn-head');
+  const run = (args) => execFileSync('git', args, { cwd: repo, encoding: 'utf8' });
+  const running = await startServer({
+    sessionToken: TOKEN,
+    changesWorkspace: repo,
+    now: () => NOW,
+  });
+  try {
+    run(['init']);
+    writeFileSync(join(repo, 'fresh.txt'), 'hello\n', 'utf8');
+    writeFileSync(join(repo, 'staged.txt'), 'line1\nline2\n', 'utf8');
+    run(['add', 'staged.txt']);
+
+    const response = await http(running.socketPath, '/api/sessions/changes', {
+      headers: { authorization: `Bearer ${TOKEN}` },
+    });
+    assert.equal(response.status, 200);
+    assert.equal(response.body.source, 'available');
+    assert.deepEqual(
+      response.body.files.find((file) => file.path === 'fresh.txt'),
+      { status: 'untracked', path: 'fresh.txt', added: null, removed: null },
+    );
+    assert.deepEqual(
+      response.body.files.find((file) => file.path === 'staged.txt'),
+      { status: 'added', path: 'staged.txt', added: 2, removed: 0 },
+    );
+  } finally {
+    await running.close();
+    rmSync(repo, { recursive: true, force: true });
+  }
+
+  // Honesty check: when HEAD exists and `git diff` still fails, the error stays git-failed.
+  const committedDiffFail = await readSessionChanges({
+    workspace: '/work/repo',
+    now: () => NOW,
+    runGit: async (args) => {
+      if (args[0] === 'status') return porcelain(' M a.txt');
+      if (args[0] === 'rev-parse') return 'abc123\n';
+      if (args[0] === 'diff') throw new SessionChangesError('git-failed', 'corrupt pack');
+      throw new Error(`unexpected git call: ${args.join(' ')}`);
+    },
+  });
+  assert.equal(committedDiffFail.source, 'unavailable');
+  assert.equal(committedDiffFail.reason, 'git-failed');
+});
+
+test('CHANGES-18: the changes route honours https allowedOrigins and session cookies (#155)', async () => {
+  const runGit = runner({ status: porcelain(' M a.txt'), numstat: '1\t0\ta.txt\u0000' });
+
+  // 1. Remote allowlist (`https://hub.lan:47820`): Bearer + https Origin AND cookie auth both succeed.
+  const remote = await startServer({
+    sessionToken: TOKEN,
+    allowedOrigins: ['https://hub.lan:47820'],
+    changesWorkspace: '/work/repo',
+    changesRunGit: runGit,
+    now: () => NOW,
+  });
+  try {
+    const login = await http(remote.socketPath, '/api/session', {
+      method: 'POST',
+      headers: { host: 'hub.lan:47820', origin: 'https://hub.lan:47820', 'content-type': 'application/json' },
+      body: JSON.stringify({ token: TOKEN }),
+    });
+    assert.equal(login.status, 200);
+    const cookie = login.headers['set-cookie'][0].split(';')[0];
+
+    const viaBearer = await http(remote.socketPath, '/api/sessions/changes', {
+      headers: { host: 'hub.lan:47820', origin: 'https://hub.lan:47820', authorization: `Bearer ${TOKEN}` },
+    });
+    assert.equal(viaBearer.status, 200, 'https allowedOrigin should not be rejected with 403');
+    assert.deepEqual(viaBearer.body.files, [{ status: 'modified', path: 'a.txt', added: 1, removed: 0 }]);
+
+    const viaCookie = await http(remote.socketPath, '/api/sessions/changes', {
+      headers: { host: 'hub.lan:47820', origin: 'https://hub.lan:47820', cookie },
+    });
+    assert.equal(viaCookie.status, 200, 'session cookie should authenticate /api/sessions/changes');
+    assert.deepEqual(viaCookie.body.files, [{ status: 'modified', path: 'a.txt', added: 1, removed: 0 }]);
+
+    const wrongOrigin = await http(remote.socketPath, '/api/sessions/changes', {
+      headers: { host: 'hub.lan:47820', origin: 'https://evil.invalid:47820', cookie },
+    });
+    assert.equal(wrongOrigin.status, 403);
+  } finally {
+    await remote.close();
+  }
+
+  // 2. Local loopback cookie auth (no allowedOrigins configured) also authenticates /api/sessions/changes.
+  const local = await startServer({
+    sessionToken: TOKEN,
+    changesWorkspace: '/work/repo',
+    changesRunGit: runGit,
+    now: () => NOW,
+  });
+  try {
+    const login = await http(local.socketPath, '/api/session', {
+      method: 'POST',
+      headers: { origin: `http://${HOST}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ token: TOKEN }),
+    });
+    assert.equal(login.status, 200);
+    const cookie = login.headers['set-cookie'][0].split(';')[0];
+
+    const viaCookie = await http(local.socketPath, '/api/sessions/changes', {
+      headers: { origin: `http://${HOST}`, cookie },
+    });
+    assert.equal(viaCookie.status, 200);
+    assert.deepEqual(viaCookie.body.files, [{ status: 'modified', path: 'a.txt', added: 1, removed: 0 }]);
+  } finally {
+    await local.close();
+  }
+});
+
+test('CHANGES-19: empty-tree baseline avoids POSIX /dev/null and uses --stdin (#157)', async () => {
+  const { readFileSync } = await import('node:fs');
+  const source = readFileSync(new URL('./ghub-session-changes.mjs', import.meta.url), 'utf8');
+  assert.equal(source.includes('/dev/null'), false, 'must not depend on POSIX /dev/null');
+
+  const seenArgs = [];
+  const view = await readSessionChanges({
+    workspace: '/work/fresh-win',
+    now: () => NOW,
+    runGit: async (args) => {
+      seenArgs.push(args);
+      if (args[0] === 'status') return '?? fresh.txt\u0000';
+      if (args[0] === 'diff' && args.includes('HEAD')) {
+        throw new SessionChangesError('git-failed', 'ambiguous argument HEAD');
+      }
+      if (args[0] === 'rev-parse') {
+        throw new SessionChangesError('git-failed', 'Needed a single revision');
+      }
+      if (args[0] === 'hash-object') {
+        assert.equal(args.includes('/dev/null'), false);
+        assert.ok(args.includes('--stdin'));
+        return '4b825dc642cb6eb9a060e54bf8d69288fbee4904\n';
+      }
+      if (args[0] === 'diff' && args.includes('4b825dc642cb6eb9a060e54bf8d69288fbee4904')) {
+        return '';
+      }
+      throw new Error(`unexpected git call: ${args.join(' ')}`);
+    },
+  });
+  assert.equal(view.source, 'available');
+  assert.deepEqual(view.files, [{ status: 'untracked', path: 'fresh.txt', added: null, removed: null }]);
+  assert.ok(seenArgs.some((args) => args[0] === 'hash-object' && args.includes('--stdin')));
 });
