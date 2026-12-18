@@ -500,6 +500,12 @@ is `null` rather than a guess.
 | `liveness` | is the process working, and when was that last observed | the newest record that stated an outcome (`working`, `done`, `stopped`) |
 | `attention` | is the owner being waited on, and since when | `since` is the **first** unresolved block, never rewritten by later activity |
 
+A probe declares its wait answer on `sessions[].attention`, and the spelling is
+part of the contract: a denial is `{ open: false }`. An absent `attention` key
+and `null` both mean the question was not answered, and the row reports
+`attention` as unproven rather than as "nobody is waiting" — `null` carries no
+evidence of looking, so it cannot rule a wait out (#137).
+
 `state` is `waiting` whenever an attention item is open, whatever the process is
 doing — a session that keeps heartbeating while it waits on its owner is both
 working and waiting, and a heartbeat is not an answer. Otherwise `state` is its

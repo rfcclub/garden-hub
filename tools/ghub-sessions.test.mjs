@@ -1028,10 +1028,11 @@ test('SESSION-39: the six probe fields cross the boundary, and proven ones are n
         last_inbound_at: iso(-4 * 60_000),
         last_outbound_at: iso(-5 * 60_000),
         // The row is only certifiable if the probe also answered the wait
-        // question. `null` is the explicit "I looked and nobody is waiting",
-        // which is an answer; omitting it would leave that question unproven
-        // and the row incomplete however many of the six it proved.
-        attention: null,
+        // question. `{open:false}` is the explicit "I looked and nobody is
+        // waiting", which is an answer; omitting it — or sending `null`, which
+        // carries no evidence of looking (#137) — would leave that question
+        // unproven and the row incomplete however many of the six it proved.
+        attention: { open: false },
       }],
     }),
   };
@@ -1222,8 +1223,9 @@ test('SESSION-45: a declared wait crosses without records, and its class is only
         // A wait the probe saw but cannot classify. The class is null, and the
         // row still reports the wait: silence is the failure this exists to stop.
         { id: 'unclassified', harness: 'reasonix', attention: { open: true, kind: 'plan_approval', since: iso(-2 * HOUR_MS) } },
-        // Explicitly nothing waiting. Not the same as never asked.
-        { id: 'idle', harness: 'reasonix', attention: null },
+        // Explicitly nothing waiting. Not the same as never asked, and only
+        // `{open:false}` is explicit enough to say it (#137).
+        { id: 'idle', harness: 'reasonix', attention: { open: false } },
       ],
     }),
   };
@@ -1444,32 +1446,33 @@ test('SESSION-51: "not asked" and "proved none" are two answers, and the row nam
     return page.sessions[0];
   };
 
-  const provedNone = await read({ attention: null });
-  const provedClosed = await read({ attention: { open: false } });
+  const provedNone = await read({ attention: { open: false } });
   const notAsked = await read({});
+  const sentNull = await read({ attention: null });
 
-  // Both spellings of "I looked" settle the question, so neither is a gap.
-  // Read through a default: an absent `unproven` key *is* the "nothing was left
+  // One spelling of "I looked" settles the question, so it is not a gap. Read
+  // through a default: an absent `unproven` key *is* the "nothing was left
   // unproven" answer, so reaching into it without one would turn the strongest
   // possible row into a TypeError.
-  for (const [label, row] of [['null', provedNone], ['open:false', provedClosed]]) {
-    assert.equal(row.attention.open, false, `${label}: nothing is waiting`);
-    assert.equal((row.provenance.unproven ?? []).includes('attention'), false,
-      `${label}: the probe answered the question, so the answer is not a gap`);
-  }
-  // "I never looked" is not an answer, and it must be visible as a gap; the
-  // row still cannot claim a wait it has no evidence for.
-  assert.equal(notAsked.attention.open, false);
-  assert.equal(notAsked.provenance.unproven.includes('attention'), true,
-    'a declaration that never addressed attention leaves the question unproven');
+  assert.equal(provedNone.attention.open, false, 'nothing is waiting');
+  assert.equal((provedNone.provenance.unproven ?? []).includes('attention'), false,
+    'the probe answered the question, so the answer is not a gap');
+  assert.equal('unproven' in provedNone.provenance, false,
+    'and a row with nothing left unproven carries no list at all');
 
-  // Every other field is identical across the three rows, so the only thing
-  // separating them is how the probe answered this one question.
-  assert.deepEqual(notAsked.provenance.unproven, ['attention']);
-  // Absent, not empty: a row with nothing left unproven carries no list at all,
-  // which is a stronger statement than a list that happens to be empty.
-  assert.equal('unproven' in provedNone.provenance, false);
-  assert.equal('unproven' in provedClosed.provenance, false);
+  // "I never looked" is not an answer, and it must be visible as a gap; the
+  // row still cannot claim a wait it has no evidence for. `null` is this case
+  // and not the one above (#137): it is what an optional field and a
+  // `value ?? null` produce when the probe had nothing to say, so it carries no
+  // evidence of looking and cannot rule a wait out.
+  for (const [label, row] of [['absent', notAsked], ['null', sentNull]]) {
+    assert.equal(row.attention.open, false, `${label}: no wait is claimed without evidence`);
+    assert.equal(row.provenance.unproven.includes('attention'), true,
+      `${label}: a declaration that never answered attention leaves the question unproven`);
+    // Every other field is identical across all three rows, so the only thing
+    // separating them is how the probe answered this one question.
+    assert.deepEqual(row.provenance.unproven, ['attention']);
+  }
 });
 
 test('SESSION-52: only an explicit `open:false` rules a wait out; any other unproven shape leaves the question open', async () => {
@@ -1515,6 +1518,7 @@ test('SESSION-52: only an explicit `open:false` rules a wait out; any other unpr
   };
 
   const unsettled = [
+    ['null', null],
     ['{}', {}],
     ["{kind:'permission'}", { kind: 'permission' }],
     ['{open:1}', { open: 1 }],
@@ -1535,17 +1539,20 @@ test('SESSION-52: only an explicit `open:false` rules a wait out; any other unpr
     assert.equal(row.provenance.complete, false, `${label}: the row does not certify itself`);
   }
 
-  // The two shapes that do answer stay settled and unflagged, so the fix does
+  // The one shape that does answer stays settled and unflagged, so the fix does
   // not cost the honest probe anything. Same probe, same record: this row
   // certifies itself, which is what makes the failures above this answer's doing
   // rather than the probe's.
   //
-  // `null` belongs in this list even though it is not `open:false`: it is the
-  // other spelling of "I looked and nobody is waiting", handled by its own
-  // branch ahead of the shape checks (`declaration.attention === null`), and
-  // SESSION-51 pins it as a fact rather than a gap. The distinction this test
-  // guards is answered-vs-not-answered, and `null` sits on the answered side.
-  for (const [label, attention] of [['null', null], ['{open:false}', { open: false }]]) {
+  // `null` used to sit in this list as the other spelling of "I looked and
+  // nobody is waiting", pinned by a branch ahead of the shape checks
+  // (`declaration.attention === null`). That branch is gone (#137): `null` is
+  // what an optional field and a `value ?? null` produce when the probe had
+  // nothing to say, so it is the *accidental* spelling and cannot be the
+  // stronger statement. `{open:false}` is the whole object nothing coerces
+  // into, so it is the only denial, and the contract moved — not the test's
+  // name, which still holds: only an explicit `open:false` rules a wait out.
+  for (const [label, attention] of [['{open:false}', { open: false }]]) {
     const row = await read(attention);
     assert.equal(row.attention.open, false, `${label}: nothing is waiting`);
     assert.equal('unproven' in row.provenance, false,
@@ -1831,10 +1838,11 @@ test('SESSION-54: two declarations for one session cannot lose the wait, and are
 
   // 11. An explicit "nobody is waiting" does not outvote a declared wait, in
   //     either order — the same rule that makes the wait survive a `false`
-  //     first declaration.
+  //     first declaration. The denial is spelled `{open:false}` here; `null` is
+  //     not a denial (#137) and is covered by case 10's unanswered declaration.
   for (const sessions of [
-    [{ id: 'r-1', attention: null }, { id: 'r-1', attention: { open: true, kind: 'permission' } }],
-    [{ id: 'r-1', attention: { open: true, kind: 'permission' } }, { id: 'r-1', attention: null }],
+    [{ id: 'r-1', attention: { open: false } }, { id: 'r-1', attention: { open: true, kind: 'permission' } }],
+    [{ id: 'r-1', attention: { open: true, kind: 'permission' } }, { id: 'r-1', attention: { open: false } }],
   ]) {
     const page = await read(sessions);
     assert.equal(page.sessions[0].state, 'waiting');
