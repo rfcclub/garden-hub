@@ -341,13 +341,18 @@ export function createTransportHost({
   }
 
   async function runCommand(type, params, commandId) {
+    // The deterministic policy layer is this host's own (`capabilities().policy`),
+    // so destructive instructions must still fail with 422 before checking whether
+    // a peer is wired (#150).
+    if (type === 'session-prompt' || type === 'session-start' || type === 'session-resume') {
+      applyPolicy(params);
+    }
     // No peer is not a transient fault: nothing in the hub starts a harness on
     // demand, so a retry cannot help until the operator names one. The refusal
     // says which component is missing, and the capability read reports the same
     // fact before the command is attempted (issue #86).
     if (!adapter) fail(503, 'No transport peer configured');
     if (type === 'session-prompt') {
-      applyPolicy(params);
       const turnKey = sessionKeyFor(params);
       hostTotalTurns += 1;
       if (turnKey !== null) hostTurnsInFlight.set(turnKey, (hostTurnsInFlight.get(turnKey) ?? 0) + 1);
@@ -379,14 +384,9 @@ export function createTransportHost({
       }
     }
     if (type === 'session-start') {
-      // A start carries a label; that is one of the two fields the policy
-      // layer reads, so a destructive label is refused before the harness
-      // is asked to create anything.
-      applyPolicy(params);
       return adapter.request('session/new', params);
     }
     if (type === 'session-resume') {
-      applyPolicy(params);
       const sessionId = typeof params?.sessionId === 'string' ? params.sessionId.trim() : '';
       if (sessionId === '') fail(400, 'Invalid session id');
       try {
