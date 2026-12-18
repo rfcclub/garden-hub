@@ -455,3 +455,37 @@ test('CHANGES-18: the changes route honours https allowedOrigins and session coo
     await local.close();
   }
 });
+
+test('CHANGES-19: empty-tree baseline avoids POSIX /dev/null and uses --stdin (#157)', async () => {
+  const { readFileSync } = await import('node:fs');
+  const source = readFileSync(new URL('./ghub-session-changes.mjs', import.meta.url), 'utf8');
+  assert.equal(source.includes('/dev/null'), false, 'must not depend on POSIX /dev/null');
+
+  const seenArgs = [];
+  const view = await readSessionChanges({
+    workspace: '/work/fresh-win',
+    now: () => NOW,
+    runGit: async (args) => {
+      seenArgs.push(args);
+      if (args[0] === 'status') return '?? fresh.txt\u0000';
+      if (args[0] === 'diff' && args.includes('HEAD')) {
+        throw new SessionChangesError('git-failed', 'ambiguous argument HEAD');
+      }
+      if (args[0] === 'rev-parse') {
+        throw new SessionChangesError('git-failed', 'Needed a single revision');
+      }
+      if (args[0] === 'hash-object') {
+        assert.equal(args.includes('/dev/null'), false);
+        assert.ok(args.includes('--stdin'));
+        return '4b825dc642cb6eb9a060e54bf8d69288fbee4904\n';
+      }
+      if (args[0] === 'diff' && args.includes('4b825dc642cb6eb9a060e54bf8d69288fbee4904')) {
+        return '';
+      }
+      throw new Error(`unexpected git call: ${args.join(' ')}`);
+    },
+  });
+  assert.equal(view.source, 'available');
+  assert.deepEqual(view.files, [{ status: 'untracked', path: 'fresh.txt', added: null, removed: null }]);
+  assert.ok(seenArgs.some((args) => args[0] === 'hash-object' && args.includes('--stdin')));
+});
