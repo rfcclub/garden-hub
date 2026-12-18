@@ -200,19 +200,24 @@ async function startServer(options) {
   return { socketPath, close: () => new Promise((resolve) => server.close(resolve)) };
 }
 
-function http(socketPath, path, { headers = {} } = {}) {
+function http(socketPath, path, { method = 'GET', headers = {}, body } = {}) {
   return new Promise((resolve, reject) => {
     const req = request(
-      { socketPath, path, method: 'GET', headers: { host: HOST, ...headers } },
+      { socketPath, path, method, headers: { host: HOST, ...headers } },
       (res) => {
         let text = '';
         res.setEncoding('utf8');
         res.on('data', (chunk) => { text += chunk; });
-        res.on('end', () => resolve({ status: res.statusCode, body: text ? JSON.parse(text) : null }));
+        res.on('end', () => resolve({
+          status: res.statusCode,
+          headers: res.headers,
+          body: text ? JSON.parse(text) : null,
+        }));
       },
     );
     req.on('error', reject);
-    req.setTimeout(3000, () => req.destroy(new Error(`no response to GET ${path}`)));
+    req.setTimeout(3000, () => req.destroy(new Error(`no response to ${method} ${path}`)));
+    if (body !== undefined) req.write(body);
     req.end();
   });
 }
@@ -385,60 +390,102 @@ test('CHANGES-17: unborn HEAD treats an empty baseline as the reference instead 
   assert.equal(committedDiffFail.reason, 'git-failed');
 });
 
-function remoteRequest(socketPath, path, { method = 'GET', headers = {}, body } = {}) {
-  return new Promise((resolve, reject) => {
-    const req = request(
-      { socketPath, path, method, headers: { host: 'hub.lan:47820', ...headers } },
-      (res) => {
-        let text = '';
-        res.setEncoding('utf8');
-        res.on('data', (chunk) => { text += chunk; });
-        res.on('end', () => resolve({ status: res.statusCode, headers: res.headers }));
-      },
-    );
-    req.on('error', reject);
-    req.setTimeout(3000, () => req.destroy(new Error(`no response to ${path}`)));
-    if (body !== undefined) req.write(body);
-    req.end();
-  });
-}
+test('CHANGES-18: the changes route honours https allowedOrigins and session cookies (#155)', async () => {
+  const runGit = runner({ status: porcelain(' M a.txt'), numstat: '1\t0\ta.txt\u0000' });
 
-test('CHANGES-18: the route uses allowedOrigins and accepts the session cookie (#155)', async () => {
-  const dir = tmpdirFor('remote');
-  const secret = 'changes-route-secret-155';
-  const tokenFile = join(dir, 'changes.tok');
-  writeFileSync(tokenFile, `${secret}\n`, { mode: 0o600 });
-  const origin = 'https://hub.lan:47820';
-  const running = await startServer({
-    allowedHosts: ['hub.lan:47820'],
-    allowedOrigins: [origin],
-    tokenFile,
-    secureCookies: true,
+  // 1. Remote allowlist (`https://hub.lan:47820`): Bearer + https Origin AND cookie auth both succeed.
+  const remote = await startServer({
+    sessionToken: TOKEN,
+    allowedOrigins: ['https://hub.lan:47820'],
     changesWorkspace: '/work/repo',
-    changesRunGit: runner({ status: '', numstat: '' }),
+    changesRunGit: runGit,
     now: () => NOW,
   });
   try {
-    const login = await remoteRequest(running.socketPath, '/api/session', {
-      method: 'POST', headers: { origin }, body: JSON.stringify({ token: secret }),
+    const login = await http(remote.socketPath, '/api/session', {
+      method: 'POST',
+      headers: { host: 'hub.lan:47820', origin: 'https://hub.lan:47820', 'content-type': 'application/json' },
+      body: JSON.stringify({ token: TOKEN }),
     });
     assert.equal(login.status, 200);
     const cookie = login.headers['set-cookie'][0].split(';')[0];
 
-    const sessions = await remoteRequest(running.socketPath, '/api/sessions', { headers: { cookie, origin } });
-    assert.equal(sessions.status, 200);
-    const viaCookie = await remoteRequest(running.socketPath, '/api/sessions/changes', { headers: { cookie, origin } });
-    assert.equal(viaCookie.status, 200, 'cookie and https allowed origin');
-    const viaToken = await remoteRequest(running.socketPath, '/api/sessions/changes', {
-      headers: { authorization: `Bearer ${secret}`, origin },
+    const viaBearer = await http(remote.socketPath, '/api/sessions/changes', {
+      headers: { host: 'hub.lan:47820', origin: 'https://hub.lan:47820', authorization: `Bearer ${TOKEN}` },
     });
-    assert.equal(viaToken.status, 200);
-    const bad = await remoteRequest(running.socketPath, '/api/sessions/changes', {
-      headers: { cookie, origin: 'https://evil.example:47820' },
+    assert.equal(viaBearer.status, 200, 'https allowedOrigin should not be rejected with 403');
+    assert.deepEqual(viaBearer.body.files, [{ status: 'modified', path: 'a.txt', added: 1, removed: 0 }]);
+
+    const viaCookie = await http(remote.socketPath, '/api/sessions/changes', {
+      headers: { host: 'hub.lan:47820', origin: 'https://hub.lan:47820', cookie },
     });
-    assert.equal(bad.status, 403);
+    assert.equal(viaCookie.status, 200, 'session cookie should authenticate /api/sessions/changes');
+    assert.deepEqual(viaCookie.body.files, [{ status: 'modified', path: 'a.txt', added: 1, removed: 0 }]);
+
+    const wrongOrigin = await http(remote.socketPath, '/api/sessions/changes', {
+      headers: { host: 'hub.lan:47820', origin: 'https://evil.invalid:47820', cookie },
+    });
+    assert.equal(wrongOrigin.status, 403);
   } finally {
-    await running.close();
-    rmSync(dir, { recursive: true, force: true });
+    await remote.close();
   }
+
+  // 2. Local loopback cookie auth (no allowedOrigins configured) also authenticates /api/sessions/changes.
+  const local = await startServer({
+    sessionToken: TOKEN,
+    changesWorkspace: '/work/repo',
+    changesRunGit: runGit,
+    now: () => NOW,
+  });
+  try {
+    const login = await http(local.socketPath, '/api/session', {
+      method: 'POST',
+      headers: { origin: `http://${HOST}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ token: TOKEN }),
+    });
+    assert.equal(login.status, 200);
+    const cookie = login.headers['set-cookie'][0].split(';')[0];
+
+    const viaCookie = await http(local.socketPath, '/api/sessions/changes', {
+      headers: { origin: `http://${HOST}`, cookie },
+    });
+    assert.equal(viaCookie.status, 200);
+    assert.deepEqual(viaCookie.body.files, [{ status: 'modified', path: 'a.txt', added: 1, removed: 0 }]);
+  } finally {
+    await local.close();
+  }
+});
+
+test('CHANGES-19: empty-tree baseline avoids POSIX /dev/null and uses --stdin (#157)', async () => {
+  const { readFileSync } = await import('node:fs');
+  const source = readFileSync(new URL('./ghub-session-changes.mjs', import.meta.url), 'utf8');
+  assert.equal(source.includes('/dev/null'), false, 'must not depend on POSIX /dev/null');
+
+  const seenArgs = [];
+  const view = await readSessionChanges({
+    workspace: '/work/fresh-win',
+    now: () => NOW,
+    runGit: async (args) => {
+      seenArgs.push(args);
+      if (args[0] === 'status') return '?? fresh.txt\u0000';
+      if (args[0] === 'diff' && args.includes('HEAD')) {
+        throw new SessionChangesError('git-failed', 'ambiguous argument HEAD');
+      }
+      if (args[0] === 'rev-parse') {
+        throw new SessionChangesError('git-failed', 'Needed a single revision');
+      }
+      if (args[0] === 'hash-object') {
+        assert.equal(args.includes('/dev/null'), false);
+        assert.ok(args.includes('--stdin'));
+        return '4b825dc642cb6eb9a060e54bf8d69288fbee4904\n';
+      }
+      if (args[0] === 'diff' && args.includes('4b825dc642cb6eb9a060e54bf8d69288fbee4904')) {
+        return '';
+      }
+      throw new Error(`unexpected git call: ${args.join(' ')}`);
+    },
+  });
+  assert.equal(view.source, 'available');
+  assert.deepEqual(view.files, [{ status: 'untracked', path: 'fresh.txt', added: null, removed: null }]);
+  assert.ok(seenArgs.some((args) => args[0] === 'hash-object' && args.includes('--stdin')));
 });

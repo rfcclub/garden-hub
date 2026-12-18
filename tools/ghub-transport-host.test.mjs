@@ -230,6 +230,31 @@ test('HOST-10b: destructive start label is refused with 422', async () => {
   );
 });
 
+test('HOST-10c: policy refuses destructive commands with 422 even when no peer is configured (#150)', async () => {
+  const host = createTransportHost({
+    token: TOKEN,
+    stateRoot: configuredStateRoot('policy-no-peer'),
+    enabledCommands: ['session-start', 'session-prompt', 'session-resume'],
+    adapter: null,
+    now: () => NOW,
+  });
+  assert.equal(host.capabilities().policy, 'available');
+  for (const [commandId, type, params, rule] of [
+    ['cmd-np-start', 'session-start', { label: 'rm -rf /tmp' }, 'recursive-delete'],
+    ['cmd-np-prompt', 'session-prompt', { command: 'git push --force origin main' }, 'force-push'],
+    ['cmd-np-resume', 'session-resume', { sessionId: 's-1', label: 'rmdir build' }, 'delete-directory'],
+  ]) {
+    await assert.rejects(
+      () => host.execute({ headers: { origin: ORIGIN, authorization: `Bearer ${TOKEN}` }, host: HOST, commandId, type, params }),
+      (error) => error instanceof TransportHostError && error.status === 422 && error.message.includes(`Refused by policy ${rule}`),
+    );
+  }
+  await assert.rejects(
+    () => host.execute({ headers: { origin: ORIGIN, authorization: `Bearer ${TOKEN}` }, host: HOST, commandId: 'cmd-np-safe', type: 'session-start', params: { label: 'safe task' } }),
+    (error) => error instanceof TransportHostError && error.status === 503 && error.message === 'No transport peer configured',
+  );
+});
+
 // --- capabilities report includes the new surfaces -------------------------
 
 test('HOST-11: capabilities report names start and resume availability', () => {

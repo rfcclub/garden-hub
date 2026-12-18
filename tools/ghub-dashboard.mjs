@@ -1682,7 +1682,8 @@ export function createDashboardServer(options = {}) {
       // The changes view reads one session workspace. The workspace comes from
       // the operator's configuration (an injected resolver or a configured
       // path), never from the query string: a request cannot name a directory
-      // for the server to read. Authentication matches the session page.
+      // for the server to read. Authentication and origin allowlist match the
+      // session page (#155).
       if (typeof sessionToken !== 'string' || sessionToken === '') {
         return json(res, 503, { error: 'Sessions require an authenticated host' });
       }
@@ -1698,7 +1699,7 @@ export function createDashboardServer(options = {}) {
       }
       // A mismatched Origin is an authorization refusal, so it is 403 like the
       // transport reads (`refuseTransportRead`) and writes (`checkExactOrigin`),
-      // not a malformed-request 400.
+      // not a malformed-request 400 (`CHANGES-15`).
       if (origin !== undefined && !isAllowedOrigin(origin, host, { requireHostMatch: true })) {
         return json(res, 403, { error: 'Forbidden' });
       }
