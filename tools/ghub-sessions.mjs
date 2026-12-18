@@ -298,18 +298,14 @@ function declaredSummary(value) {
  *   `attention-since-unproven`. Stamping the read instant on a nine-hour wait
  *   produces an age that is entirely an artefact of when the probe looked: a lie
  *   that looks like a measurement.
+ * - **A denial has to be a shape that cannot be produced by accident.** Only
+ *   `{ open: false }` rules a wait out. An absent key, `null` and `{}` are all
+ *   "the question was not answered", because all three are what an optional
+ *   field, an unset binding and a `value ?? null` produce when the probe had
+ *   nothing to say (#137). `null` used to sit on the denial side here, which put
+ *   the accidental spelling on the stronger footing of the two.
  */
 function readDeclaredAttention(declaration, limitMs) {
-  if (declaration.attention === null) {
-    // Explicitly "nothing is waiting": the probe looked and found none. This is
-    // a fact, so it is not a gap — see the absent case below for the other
-    // answer, which is not a fact and must not read the same.
-    return {
-      attention: { open: false, kind: null, since: null, summary: null },
-      sinceMs: null,
-      unproven: [],
-    };
-  }
   const declared = declaration.attention;
   if (!declared || typeof declared !== 'object') {
     // The question was never answered. `attention` is not a probe field whose
@@ -319,6 +315,10 @@ function readDeclaredAttention(declaration, limitMs) {
     // named as a gap rather than reported as a settled "nothing is waiting" —
     // the row still cannot claim a wait it has no evidence for, but it no
     // longer claims the wait was ruled out.
+    //
+    // `null` lands here too, and deliberately: it carries no evidence of
+    // looking, so it is the same answer as an absent key. The deliberate denial
+    // is `{ open: false }` below, which nothing coerces into.
     return {
       attention: { open: false, kind: null, since: null, summary: null },
       sinceMs: null,
@@ -326,8 +326,9 @@ function readDeclaredAttention(declaration, limitMs) {
     };
   }
   if (declared.open === false) {
-    // Present and explicitly not open: a second spelling of the same fact, and
-    // equally a fact. Nothing waiting, nothing unproven.
+    // Present and explicitly not open: the one denial, and therefore a fact.
+    // Nothing waiting, nothing unproven. This is the only spelling of the
+    // negative answer — see the block above for why `null` is not one.
     //
     // A denial settles the question whatever else the object carries, so
     // `{open:false, since:'…'}` and `{open:false, kind:'permission'}` are
