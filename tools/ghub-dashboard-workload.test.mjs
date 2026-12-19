@@ -86,12 +86,12 @@ test('WORKLOAD-3b: open rows beyond the limit are all returned', async () => {
   });
 });
 
-test('WORKLOAD-3c: open rows beyond the limit with no done rows are truncated', async () => {
+test('WORKLOAD-3c: open rows beyond the limit with no done rows are not truncated', async () => {
   const rows = Array.from({ length: 205 }, () => ({ state: 'open' }));
   await withServer({ dbPath: fixture(rows), config: { repositories: [allowed] } }, async base => {
     const body = await get(base);
     assert.equal(body.orders.length, 205);
-    assert.equal(body.truncated, true);
+    assert.equal(body.truncated, false);
   });
 });
 

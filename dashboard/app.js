@@ -528,7 +528,7 @@
     }
     if (!page.orders.length) groups.append(element('p', 'No work orders recorded.', 'meta'));
     status.textContent = 'Work orders read ' + (formatTime(page.observed_at) || 'at an unknown time') +
-      '; open work first.' + (page.truncated ? ` Incomplete: only the first ${page.limit} rows are shown.` : '');
+      '; open work first.' + (page.truncated ? ' Incomplete: some finished work is not shown. All open work is listed.' : '');
   }
   async function loadWorkload() {
     if (workload.request) return;
