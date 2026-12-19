@@ -224,7 +224,7 @@
     if (queueTimer !== null && queueTimerMs === ms) return;
     if (queueTimer !== null) window.clearInterval(queueTimer);
     queueTimerMs = ms;
-    queueTimer = window.setInterval(() => { void loadQueue(); void loadOverviewWork(); void loadWorkload(); }, ms);
+    queueTimer = window.setInterval(() => { void loadQueue(); void loadOverviewWork(); void loadWorkload(); void loadAgents(); }, ms);
   }
 
   function queueUnavailable() {
@@ -298,6 +298,11 @@
       const request = queueRequest;
       queueRequest = null;
       window.clearTimeout(request.timeout);
+      request.controller.abort();
+    }
+    if (agentsRequest) {
+      const request = agentsRequest;
+      agentsRequest = null;
       request.controller.abort();
     }
     if (queueTimer !== null) window.clearInterval(queueTimer);
@@ -763,13 +768,23 @@
   // bearer token: without an authenticated host the route answers 401/503 and
   // the panel says so, instead of showing an empty or trusted list.
   let sessionsRequest = null;
+  // Request identity like the queue: the refresh interval may start a new read
+  // while one is open, and a late response must not replace a newer one.
+  let agentsRequest = null;
   async function loadAgents() {
     const body = $('#agents-body'), status = $('#agents-status');
     if (!body || !status) return;
+    if (agentsRequest) agentsRequest.controller.abort();
+    const request = { controller: new AbortController() };
+    agentsRequest = request;
     try {
-      const response = await fetch(new URL('/api/agents', window.location.origin), { headers: { accept: 'application/json' } });
+      const response = await fetch(new URL('/api/agents', window.location.origin), {
+        headers: { accept: 'application/json' }, signal: request.controller.signal,
+      });
+      if (agentsRequest !== request) return;
       if (!response.ok) throw new Error('agents unavailable');
       const page = await response.json();
+      if (agentsRequest !== request) return;
       if (!page || !Array.isArray(page.agents)) throw new Error('invalid agents response');
       body.replaceChildren();
       for (const agent of page.agents) {
@@ -787,15 +802,25 @@
         );
         body.append(row);
       }
+      // A source can be unavailable and the list capped at once: list the
+      // unavailable sources, then every reason none of them covers
+      // (source-unavailable:<source> is already covered by its entry).
       const down = Array.isArray(page.unavailable) ? page.unavailable : [];
+      const covered = new Set(down.map((u) => `source-unavailable:${u.source}`));
+      const extra = Array.isArray(page.incomplete_reasons)
+        ? page.incomplete_reasons.filter((reason) => typeof reason === 'string' && !covered.has(reason))
+        : [];
       status.textContent = page.complete === true
         ? (page.agents.length ? 'Agents observed.' : 'No agents reported.')
-        : 'Agent list is incomplete: ' + (down.length
-          ? down.map((u) => `${u.source} (${u.reason})`).join('; ')
-          : (Array.isArray(page.incomplete_reasons) ? page.incomplete_reasons.join(', ') : 'unknown reason')) + '.';
+        : 'Agent list is incomplete: ' + (down.length || extra.length
+          ? [...down.map((u) => `${u.source} (${u.reason})`), ...extra].join('; ')
+          : 'unknown reason') + '.';
     } catch {
+      if (agentsRequest !== request) return;
       body.replaceChildren();
       status.textContent = 'Agents are unavailable. This is not an empty agent list.';
+    } finally {
+      if (agentsRequest === request) agentsRequest = null;
     }
   }
   async function loadSessions() {
