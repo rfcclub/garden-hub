@@ -75,6 +75,17 @@ test('WORKLOAD-3: truncation keeps open rows first', async () => {
   });
 });
 
+test('WORKLOAD-3b: open rows beyond the limit are all returned', async () => {
+  const rows = Array.from({ length: 205 }, () => ({ state: 'open' }));
+  rows.push({ state: 'done' });
+  await withServer({ dbPath: fixture(rows), config: { repositories: [allowed] } }, async base => {
+    const body = await get(base);
+    assert.equal(body.orders.length, 205);
+    assert.ok(body.orders.every(o => o.open));
+    assert.equal(body.truncated, true);
+  });
+});
+
 test('WORKLOAD-4: unconfigured, unreadable or table-less source is unavailable, never empty', async () => {
   await withServer({ config: { repositories: [allowed] } }, async base => {
     const body = await get(base);

@@ -649,7 +649,7 @@ function readWorkOverview(dbPath, config) {
 // --- workload view --------------------------------------------------------
 
 // Read-only view of work_orders. Open work (claimed, open, waiting) sorts
-// before finished work, so a full page never drops open rows for finished ones.
+// before finished work, and are never cut by the limit; only finished rows are.
 // An out-of-allowlist repository keeps its row but is withheld by name and link.
 const WORK_ORDERS_LIMIT = 200;
 const WORK_ORDER_OPEN_STATES = ['claimed', 'open', 'waiting'];
@@ -664,13 +664,19 @@ function positiveInteger(value) {
 function readWorkOrders(dbPath, config) {
   const db = new DatabaseSync(dbPath, { readOnly: true });
   try {
-    const rows = db.prepare(
-      'SELECT order_id, kind, repo, issue, pr_number, assignee, state, review_round, claimed_at, updated_at' +
-      ' FROM work_orders ORDER BY CASE state WHEN \'claimed\' THEN 0 WHEN \'open\' THEN 1' +
-      ' WHEN \'waiting\' THEN 2 ELSE 3 END, julianday(updated_at) DESC, rowid DESC LIMIT ?',
-    ).all(WORK_ORDERS_LIMIT + 1);
+    const columns = 'SELECT order_id, kind, repo, issue, pr_number, assignee, state, review_round, claimed_at, updated_at FROM work_orders';
+    // Every open row is returned. Finished rows fill what is left of the limit.
+    const openRows = db.prepare(
+      columns + " WHERE state IN ('claimed', 'open', 'waiting') ORDER BY CASE state WHEN 'claimed' THEN 0 WHEN 'open' THEN 1 ELSE 2 END, julianday(updated_at) DESC, rowid DESC",
+    ).all();
+    const room = Math.max(0, WORK_ORDERS_LIMIT - openRows.length);
+    const doneRows = db.prepare(
+      columns + " WHERE state IS NULL OR state NOT IN ('claimed', 'open', 'waiting') ORDER BY julianday(updated_at) DESC, rowid DESC LIMIT ?",
+    ).all(room + 1);
+    const rows = [...openRows, ...doneRows.slice(0, room)];
+    const truncated = doneRows.length > room;
     return {
-      orders: rows.slice(0, WORK_ORDERS_LIMIT).map((row) => {
+      orders: rows.map((row) => {
         const repository = typeof row.repo === 'string' ? config.repositoryLabels.get(row.repo.toLowerCase()) : undefined;
         const pr = positiveInteger(row.pr_number);
         const safeRepo = repository !== undefined && !repository.split('/').some((s) => s === '.' || s === '..');
@@ -690,7 +696,7 @@ function readWorkOrders(dbPath, config) {
           updated_at: isoFromText(row.updated_at),
         };
       }),
-      truncated: rows.length > WORK_ORDERS_LIMIT,
+      truncated,
       limit: WORK_ORDERS_LIMIT,
     };
   } finally {
@@ -1814,6 +1820,7 @@ export function createDashboardServer(options = {}) {
     }
 
     if (url.pathname === '/api/work-orders') {
+      if (req.method !== 'GET') return json(res, 405, { error: 'Method not allowed' }, { Allow: 'GET' });
       const observedAt = new Date().toISOString();
       const unavailable = { source: 'unavailable', observed_at: observedAt, orders: [], truncated: null };
       if (!dbPath) return json(res, 200, unavailable);
