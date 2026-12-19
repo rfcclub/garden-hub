@@ -674,7 +674,7 @@ function readWorkOrders(dbPath, config) {
       columns + " WHERE state IS NULL OR state NOT IN ('claimed', 'open', 'waiting') ORDER BY julianday(updated_at) DESC, rowid DESC LIMIT ?",
     ).all(room + 1);
     const rows = [...openRows, ...doneRows.slice(0, room)];
-    const truncated = doneRows.length > room;
+    const truncated = doneRows.length > room || openRows.length > WORK_ORDERS_LIMIT;
     return {
       orders: rows.map((row) => {
         const repository = typeof row.repo === 'string' ? config.repositoryLabels.get(row.repo.toLowerCase()) : undefined;
