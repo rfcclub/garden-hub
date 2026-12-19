@@ -402,6 +402,16 @@
     overview.milestoneTimer = null;
     overview.repoRequest = null;
   }
+  function orderLink(orderId) {
+    if (orderId == null) return cell('—');
+    const id = String(orderId);
+    if (!/^[A-Za-z0-9_.-]{1,120}$/.test(id)) return cell(id);
+    const td = element('td');
+    const link = element('a', id);
+    link.href = `#order-${encodeURIComponent(id)}`;
+    td.append(link);
+    return td;
+  }
   function workLink(work) {
     const label = `${work.repository} #${work.issue}`;
     const href = Number.isSafeInteger(work.issue) && work.issue > 0 && typeof work.repository === 'string'
@@ -703,12 +713,13 @@
       body.replaceChildren();
       for (const agent of page.agents) {
         const row = element('tr');
+        if (agent.order_id != null && /^[A-Za-z0-9_.-]{1,120}$/.test(String(agent.order_id))) row.id = `order-${agent.order_id}`;
         const older = Array.isArray(agent.history) ? agent.history.length : 0;
         row.append(
           cell(String(agent.name ?? agent.id) + (older ? ` (+${older} older offline)` : '')),
           cell(agent.harness == null ? '—' : String(agent.harness)),
           cell(String(agent.state)),
-          cell(agent.order_id == null ? '—' : String(agent.order_id)),
+          orderLink(agent.order_id),
           cell(agent.working_directory == null ? '—' : String(agent.working_directory)),
           cell(formatTime(agent.last_seen) || 'unknown'),
           cell(Array.isArray(agent.sources) ? agent.sources.join(', ') : 'unknown'),
