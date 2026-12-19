@@ -45,10 +45,9 @@ export function createAgentRuntimeSource({ baseUrl, fetchImpl = globalThis.fetch
   return {
     id: RUNTIME_SOURCE,
     async read() {
-      const signal = AbortSignal.timeout(RUNTIME_TIMEOUT_MS);
-      const health = await getJson(fetchImpl, `${root}/health`, signal);
+      const health = await getJson(fetchImpl, `${root}/health`, AbortSignal.timeout(RUNTIME_TIMEOUT_MS));
       if (health?.ok === false || health?.status === 'down') throw new Error('runtime unhealthy');
-      const body = await getJson(fetchImpl, `${root}/agents`, signal);
+      const body = await getJson(fetchImpl, `${root}/agents`, AbortSignal.timeout(RUNTIME_TIMEOUT_MS));
       const list = Array.isArray(body) ? body : body?.agents;
       if (!Array.isArray(list)) throw new Error('malformed agent list');
       return {

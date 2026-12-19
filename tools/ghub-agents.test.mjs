@@ -134,3 +134,15 @@ test('AGENTS-8: /api/agents needs the token and serves the projected page', asyn
     await new Promise((resolve) => server.close(resolve));
   }
 });
+
+test('runtime source gives each request its own timeout signal', async () => {
+  const signals = [];
+  const fetchImpl = async (url, init) => {
+    signals.push(init.signal);
+    return { ok: true, text: async () => (String(url).endsWith('/health') ? '{"ok":true}' : '[]') };
+  };
+  const source = createAgentRuntimeSource({ baseUrl: 'http://runtime.test', fetchImpl, now: clock });
+  await source.read();
+  assert.equal(signals.length, 2);
+  assert.notEqual(signals[0], signals[1]);
+});
