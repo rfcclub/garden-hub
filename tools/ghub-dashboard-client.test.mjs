@@ -20,12 +20,15 @@ function queue(items, status = 'ok', options = {}) {
   };
 }
 
-function setup(queueResponses) {
+function setup(queueResponses, config = {}) {
   const dom = new JSDOM(html, { url: 'http://127.0.0.1:47820/', runScripts: 'outside-only' });
   const { window } = dom;
   const timers = new Map();
   const timeouts = new Map();
   const signals = [];
+  const agentSignals = [];
+  const agentResponses = config.agents || null;
+  let agentCalls = 0;
   let nextTimer = 0;
   let calls = 0;
   window.setInterval = (fn, ms) => { const id = ++nextTimer; timers.set(id, { fn, ms }); return id; };
@@ -34,6 +37,15 @@ function setup(queueResponses) {
   window.clearTimeout = (id) => timeouts.delete(id);
   window.fetch = async (url, options) => {
     switch (new URL(url).pathname) {
+      case '/api/agents': {
+        if (!agentResponses) throw new Error('unexpected endpoint');
+        agentSignals.push(options?.signal);
+        const reply = agentResponses[Math.min(agentCalls, agentResponses.length - 1)];
+        agentCalls += 1;
+        if (reply instanceof Error) throw reply;
+        if (typeof reply === 'function') return reply();
+        return response(reply);
+      }
       case '/api/queue': {
         signals.push(options?.signal);
         const reply = queueResponses[Math.min(calls, queueResponses.length - 1)];
@@ -48,7 +60,8 @@ function setup(queueResponses) {
     }
   };
   window.eval(script);
-  return { window, document: window.document, timers, timeouts, signals, calls: () => calls,
+  return { window, document: window.document, timers, timeouts, signals, agentSignals,
+    calls: () => calls, agentCalls: () => agentCalls,
     tick: async () => { for (const timer of [...timers.values()]) timer.fn(); await flush(); },
     expireTimeouts: async () => {
       for (const [id, timer] of [...timeouts]) { timeouts.delete(id); timer.fn(); }
@@ -453,4 +466,61 @@ test('SESSIONS-UI-4: a capped sessions page says how many rows it withheld, and 
     await flush();
     assert.doesNotMatch(whole.document.getElementById('sessions-status').textContent, /withheld/i);
   } finally { whole.close(); }
+});
+
+function agentsPage(agents = [], overrides = {}) {
+  return {
+    observed_at: '2026-12-19T12:00:00.000Z', complete: true, incomplete_reasons: [],
+    sources: ['agent-runtime'], unavailable: [], agents, ...overrides,
+  };
+}
+
+const agentRow = (state) => ({ id: 'a1', name: 'aura', harness: 'omp', state, sources: ['agent-runtime'] });
+
+test('AGENTS-UI-1: the queue refresh also reloads the agent view (#176)', async () => {
+  const app = setup([queue([])], { agents: [agentsPage([agentRow('working')]), agentsPage([agentRow('idle')])] });
+  try {
+    await flush();
+    assert.equal(app.agentCalls(), 1);
+    assert.match(app.document.getElementById('agents-body').textContent, /working/);
+    await app.tick();
+    assert.equal(app.agentCalls(), 2);
+    const body = app.document.getElementById('agents-body').textContent;
+    assert.match(body, /idle/);
+    assert.doesNotMatch(body, /working/);
+  } finally { app.close(); }
+});
+
+test('AGENTS-UI-2: a late old agent response cannot replace a newer one (#176)', async () => {
+  let finishOld;
+  const app = setup([queue([])], { agents: [
+    () => new Promise((resolve) => { finishOld = resolve; }),
+    agentsPage([agentRow('idle')]),
+  ] });
+  try {
+    await flush();
+    await app.tick();
+    assert.equal(app.agentCalls(), 2);
+    assert.equal(app.agentSignals[0].aborted, true);
+    finishOld(response(agentsPage([agentRow('working')])));
+    await flush();
+    const body = app.document.getElementById('agents-body').textContent;
+    assert.match(body, /idle/);
+    assert.doesNotMatch(body, /working/);
+  } finally { app.close(); }
+});
+
+test('AGENTS-UI-3: an incomplete agent list names both the unavailable source and the cap (#177)', async () => {
+  const app = setup([queue([])], { agents: [agentsPage([], {
+    complete: false,
+    unavailable: [{ source: 'agent-runtime', reason: 'timeout' }],
+    incomplete_reasons: ['source-unavailable:agent-runtime', 'truncated'],
+  })] });
+  try {
+    await flush();
+    const status = app.document.getElementById('agents-status').textContent;
+    assert.match(status, /agent-runtime \(timeout\)/);
+    assert.match(status, /truncated/);
+    assert.doesNotMatch(status, /source-unavailable/);
+  } finally { app.close(); }
 });
