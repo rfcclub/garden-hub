@@ -1348,9 +1348,12 @@ test('SESSION-49: a probe-declared wait and a record-declared wait do not merge 
   // not stand in for it.
   assert.equal(session.attention.kind, 'permission');
   assert.equal(session.attention.summary, 'Approve deploy?');
-  // The age is the longest proven wait across both, not the newest.
-  assert.equal(session.attention.since, iso(-9 * HOUR_MS),
-    'the owner has been waited on for nine hours, whatever the current card asks');
+  // The age belongs to the affair the row names: the live card is five minutes
+  // old, and the nine-hour block is about a different wait (its class is not
+  // the card's). The row may still be waiting on the older block, but it must
+  // not present the two affairs as one wait (#167).
+  assert.equal(session.attention.since, iso(-2 * HOUR_MS),
+    'the age is the live card’s own, not an older affair’s');
 });
 
 test('SESSION-50: a declared instant past the future bound is dropped, not displayed', async () => {
@@ -1600,15 +1603,13 @@ test('SESSION-52: only an explicit `open:false` rules a wait out; any other unpr
   }
 });
 
-test('SESSION-53: an age a record proved is not also reported as an unproven declaration age', async () => {
+test('SESSION-53: a live card without an instant does not borrow an older block’s age', async () => {
   const { readSessions } = await import('./ghub-sessions.mjs');
-  // A declared wait and a record-declared wait are two sources of one fact.
-  // The row reports the earliest proven instant across both; that instant is
-  // the row's answer to "how long has the owner been waited on". Listing
-  // `attention-since` as unproven beside it makes the row contradict itself in
-  // one object: the same field both proved and not.
+  // A declared wait and a record-declared wait are two sources, but not
+  // necessarily one affair. When the card is live the row names the card, so
+  // the card's absent instant stays absent and is named as unproven; filling it
+  // from an older block would report one affair's age as another's (#167).
   //
-  // The trap is that the *declaration* really did leave its own age unproven.
   // The gap belongs to the row, not to the declaration, so it is computed
   // after the merge — from what the row ended up able to say.
   const source = (attention) => ({
@@ -1631,11 +1632,11 @@ test('SESSION-53: an age a record proved is not also reported as an unproven dec
     ['{open:true}', { open: true }],
   ]) {
     const row = await read(attention);
-    assert.equal(row.attention.since, iso(-5 * 60_000),
-      `${label}: the record proved when the wait began, and it is the row's age`);
+    assert.equal(row.attention.since, null,
+      `${label}: the card has no instant, and the older block is not its age`);
     assert.equal(row.state, 'waiting', `${label}: the wait is still open`);
-    assert.equal(row.provenance.unproven.includes('attention-since'), false,
-      `${label}: the row reports this age, so it cannot also call it unproven`);
+    assert.equal(row.provenance.unproven.includes('attention-since'), true,
+      `${label}: an age the row does not report is named as unproven`);
   }
 
   // The kind is a different question and keeps its own gap: the live
@@ -1657,10 +1658,10 @@ test('SESSION-53: an age a record proved is not also reported as an unproven dec
   // declaration, the instant from the record, and neither is evidence for the
   // other, so every class proves the age the same way.
   const recordProvedAge = await read({ open: true, kind: 'question' });
-  assert.equal(recordProvedAge.attention.since, iso(-5 * 60_000),
-    'this record does prove an age, which is the whole point of the case above');
-  assert.equal(recordProvedAge.provenance.unproven.includes('attention-since'), false,
-    'and an age the row reports is not also named as unproven');
+  assert.equal(recordProvedAge.attention.since, null,
+    'a class from the card does not carry the older record’s age with it');
+  assert.equal(recordProvedAge.provenance.unproven.includes('attention-since'), true,
+    'and the gap is named rather than filled from another affair');
 
   // When neither source proves an age, the gap stays — the fix must not become
   // a general licence to stop reporting it. `declaredOnly` is the case the
@@ -1924,4 +1925,92 @@ test('SESSION-56: the README states the gap rule whole — the row decides it, a
     'the README says whose gap it is, which is what decides it after the merge');
   assert.match(readme, /the row\s+reports that wait and the `attention` gap is gone/,
     'and that a proved wait lifts it, so the paragraph describes the projection it documents');
+});
+
+test('SESSION-139: a denial closes a record-opened wait, and only a denial does (#165)', async () => {
+  const { readSessions } = await import('./ghub-sessions.mjs');
+  // A record proves a wait *existed* at its instant; a probe's denial says
+  // there is none *now*. Believing the record forever is the precedence the
+  // projection never stated: an answered card would read `waiting` for the life
+  // of the session, and silence would be as strong as an answer.
+  const fields = {
+    workspace: '/w', channel: 'connected', turn: { started_at: iso(-13 * HOUR_MS) }, queue_depth: 0,
+    last_inbound_at: iso(-60_000), last_outbound_at: iso(-30_000),
+  };
+  const source = (attention) => ({
+    id: 'codex',
+    read: () => ({
+      observedAt: iso(0),
+      records: [
+        { instance_id: 's', type: 'BLOCKER_REPORTED', event_id: 'a', ts: iso(-9 * HOUR_MS) },
+        { instance_id: 's', type: 'HEARTBEAT', event_id: 'b', ts: iso(-60_000) },
+      ],
+      sessions: [{ id: 's', harness: 'codex', ...fields, ...(attention === undefined ? {} : { attention }) }],
+    }),
+  });
+  const read = async (attention) => {
+    const page = await readSessions({ sessionSource: source(attention), now: () => NOW });
+    return page.sessions[0];
+  };
+
+  const denied = await read({ open: false });
+  assert.equal(denied.state, 'working', 'the denial releases the row; liveness decides it');
+  assert.equal(denied.attention.open, false);
+  assert.equal(denied.attention.kind, null, 'a wait that is not happening has no class');
+  assert.equal(denied.attention.since, null, 'nor an age');
+  assert.equal(denied.attention.summary, null, 'nor a decision to offer');
+  assert.equal(denied.provenance.complete, true, 'the question was answered, so the row certifies itself');
+
+  // The other three shapes are not answers. #137 settled which spelling is a
+  // denial; here the point is that none of the non-answers may close a wait.
+  for (const [label, attention] of [['absent', undefined], ['null', null], ['{}', {}]]) {
+    const row = await read(attention);
+    assert.equal(row.state, 'waiting', `${label}: silence cannot close a wait`);
+    assert.equal(row.attention.open, true);
+  }
+});
+
+test('SESSION-140: a live card keeps its own age, never an older block’s (#167)', async () => {
+  const { readSessions } = await import('./ghub-sessions.mjs');
+  // Class and age must describe the same affair. The row already takes the
+  // class from the live card because an older record may be about a different
+  // wait; taking the age from that record presents two affairs as one.
+  const fields = {
+    workspace: '/w', channel: 'connected', turn: { started_at: iso(-13 * HOUR_MS) }, queue_depth: 0,
+    last_inbound_at: iso(-60_000), last_outbound_at: iso(-30_000),
+  };
+  const source = (attention) => ({
+    id: 'reasonix',
+    read: () => ({
+      observedAt: iso(0),
+      records: [
+        { instance_id: 's', type: 'BLOCKER_REPORTED', event_id: 'a', ts: iso(-168 * HOUR_MS) },
+        { instance_id: 's', type: 'HEARTBEAT', event_id: 'b', ts: iso(-60_000) },
+      ],
+      sessions: [{ id: 's', harness: 'reasonix', ...fields, ...(attention === undefined ? {} : { attention }) }],
+    }),
+  });
+  const read = async (attention) => {
+    const page = await readSessions({ sessionSource: source(attention), now: () => NOW });
+    return page.sessions[0];
+  };
+
+  const card = await read({ open: true, kind: 'permission', since: iso(-5 * 60_000), summary: 'Approve deploy?' });
+  assert.equal(card.attention.kind, 'permission');
+  assert.equal(card.attention.since, iso(-5 * 60_000),
+    'a five-minute card is five minutes old, whatever an older block reported');
+  assert.equal(card.provenance.complete, true);
+
+  // A card without an instant stays without one and names the gap; it does not
+  // inherit a seven-day age that would also sort it above every real old wait.
+  const undated = await read({ open: true, kind: 'permission' });
+  assert.equal(undated.attention.since, null);
+  assert.equal(undated.provenance.unproven.includes('attention-since'), true);
+  assert.equal(undated.provenance.reason, 'attention-since-unproven');
+
+  // Control: with no live card the record's own age is still the row's age.
+  const recordOnly = await read(null);
+  assert.equal(recordOnly.attention.kind, 'blocker');
+  assert.equal(recordOnly.attention.since, iso(-168 * HOUR_MS),
+    'the fix removes the loan, not the record’s own age');
 });

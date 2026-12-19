@@ -498,7 +498,7 @@ is `null` rather than a guess.
 | axis | question it answers | `observed_at` follows |
 | --- | --- | --- |
 | `liveness` | is the process working, and when was that last observed | the newest record that stated an outcome (`working`, `done`, `stopped`) |
-| `attention` | is the owner being waited on, and since when | `since` is the **first** unresolved block, never rewritten by later activity |
+| `attention` | is the owner being waited on, and since when | `since` is the **first** unresolved block, never rewritten by later activity; a live card reports its own |
 
 A probe declares its wait answer on `sessions[].attention`, and the spelling is
 part of the contract: a denial is `{ open: false }`. An absent `attention` key
@@ -514,12 +514,22 @@ keep their own gaps unless the row itself proved them. So `attention: null`
 beside a fresh `BLOCKER_REPORTED` reads `waiting`; an unanswered declaration
 never rules a wait out, but neither can it hide one the row can prove.
 
+A denial is an answer about *now*, so it also closes a wait that only a record
+opened: a record is evidence that a wait existed at its instant, not that it
+still does, and an answered card must not read `waiting` for the life of the
+session (#165). An unanswered declaration is not a denial and closes nothing.
+When the declaration reports a live wait, its `kind`, `summary` and `since` are
+the row's; an older unresolved block may keep the row `waiting` when the probe
+said nothing, but it does not lend the live card its age (#167).
+
 `state` is `waiting` whenever an attention item is open, whatever the process is
 doing — a session that keeps heartbeating while it waits on its owner is both
 working and waiting, and a heartbeat is not an answer. Otherwise `state` is its
-liveness. Only a `done` liveness closes an attention item: a session that ended
-is no longer waiting for anyone. This split is why the fields exist: folding
-both facts into one ordered reduction let a later heartbeat erase a block, so a
+liveness. A `done` liveness closes an attention item, and so does the probe's
+explicit denial: a session that ended is no longer waiting for anyone, and a
+probe that looked and saw no card is answering about now. This split is why the
+fields exist: folding both facts into one ordered reduction let a later
+heartbeat erase a block, so a
 parked session read `working` for as long as it was parked, and a wait older
 than the staleness window collapsed to `unknown` — a nine-hour wait was
 guaranteed to be shown as a dead session.

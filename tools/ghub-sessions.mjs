@@ -824,27 +824,36 @@ export function projectSessions({
     // Two sources of one fact, and one stated precedence rather than a merge
     // rule invented per field:
     //
-    // - the wait is open if *either* says so. A record is evidence that a wait
-    //   existed; dropping it because a probe was silent would rebuild the
-    //   nine-hour blindness. Nothing here closes a wait except an explicit
-    //   close, for the reason #87 established;
+    // - the wait is open if either source still says so, except that a proven
+    //   denial closes one only a record opened. A record is evidence that a
+    //   wait existed at its instant; the denial is an answer about *now*, from
+    //   the only source that can see the current state. Dropping a record
+    //   because a probe was silent would rebuild the nine-hour blindness, but
+    //   keeping it because a probe said "answered" leaves a card the owner
+    //   already answered reading `waiting` for the life of the session (#165).
+    //   Silence is not a denial: only `{open:false}` closes anything (#137);
     // - when the declaration reports an open wait, it describes the wait that
-    //   is happening *now*, so its `kind` and `summary` are the row's — even
-    //   when its kind is unproven. Letting an older record's class stand in for
-    //   a live card would be guessing which affair the owner is being asked
-    //   about, which is exactly what the contract forbids;
-    // - `since` is the earliest *proven* instant across both, because that is
-    //   what "how long has the owner been waited on" means. It is never filled
-    //   from `observedAt`: an absent age stays absent, and the ordering rule
-    //   already sorts a null age after every proven one inside group 1.
+    //   is happening *now*, so its `kind`, `summary` and `since` are the row's
+    //   — even when they are unproven. Letting an older record's class stand in
+    //   for a live card would be guessing which affair the owner is being
+    //   asked about, and lending it that record's age is the same guess in
+    //   another field (#167): the class and the age would then describe two
+    //   different affairs as one wait. `since` is never filled from
+    //   `observedAt`: an absent age stays absent, and the ordering rule already
+    //   sorts a null age after every proven one inside group 1.
     const declaredOpen = declaredWait?.attention?.open === true;
-    const attentionOpen = attention.open || declaredOpen;
+    const declaredDenied = declaredWait !== null
+      && declaredWait.attention.open === false
+      && !declaredWait.unproven.includes('attention');
+    const attentionOpen = declaredOpen || (attention.open && !declaredDenied);
     const declaredSince = declaredOpen ? declaredWait.sinceMs : null;
-    const attentionSince = declaredSince !== null && attention.since !== null
-      ? Math.min(declaredSince, attention.since)
-      : declaredSince ?? attention.since;
-    const attentionKind = declaredOpen ? declaredWait.attention.kind : attention.kind;
-    const attentionSummary = declaredOpen ? declaredWait.attention.summary : null;
+    const attentionSince = !attentionOpen ? null
+      : declaredOpen ? declaredSince
+        : attention.since;
+    const attentionKind = !attentionOpen ? null
+      : declaredOpen ? declaredWait.attention.kind
+        : attention.kind;
+    const attentionSummary = attentionOpen && declaredOpen ? declaredWait.attention.summary : null;
     // Named rather than implied, and absent rather than empty when nothing was
     // left unproven: "this source proved everything" and "this source was never
     // asked" must not read the same.
