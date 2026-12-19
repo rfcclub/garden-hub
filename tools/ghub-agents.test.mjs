@@ -85,6 +85,7 @@ test('AGENTS-5: an agent in both sources is one row naming both sources', () => 
   assert.deepEqual(rows[0].sources, ['agent-registry', 'agent-runtime']);
   assert.equal(rows[0].state, 'waiting');
   assert.equal(rows[0].working_directory, '/w/a');
+  assert.equal(rows[0].harness, 'omp');
   assert.equal(rows[0].last_seen, '2026-12-19T11:00:00.000Z');
 });
 
