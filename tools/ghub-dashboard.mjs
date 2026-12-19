@@ -29,6 +29,9 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import { pageEvents, storeDir } from './ghub-log.mjs';
+import {
+  createAgentRegistrySource, createAgentRuntimeSource, readAgents,
+} from './ghub-agents.mjs';
 import { createEventLogSessionSource, readSessions, unsupportedCapabilities } from './ghub-sessions.mjs';
 import { readSessionChanges } from './ghub-session-changes.mjs';
 import { createAssignmentApi } from './ghub-assignment-api.mjs';
@@ -948,6 +951,9 @@ export function createDashboardServer(options = {}) {
     assignmentIdentities,
     staleAfterSeconds,
     sessionSource: injectedSource,
+    agentSources: injectedAgentSources,
+    agentRuntimeUrl,
+    agentRegistryPath,
     sessionStaleAfterSeconds: injectedStale,
     transportAdapter = null,
     transportStateDir,
@@ -1062,6 +1068,12 @@ export function createDashboardServer(options = {}) {
   const github = createGithubReader({ repositories: config.repositories, run: githubRunner });
   const clock = typeof now === 'function' ? now : () => new Date();
   const sessionSource = injectedSource ?? createEventLogSessionSource({ dir: store, now: clock });
+  // Agent sources are read-only and opt-in: an unset address or path means the
+  // source is not asked, and the page then says no source is configured.
+  const agentSources = injectedAgentSources ?? [
+    ...(agentRuntimeUrl ? [createAgentRuntimeSource({ baseUrl: agentRuntimeUrl, now: clock })] : []),
+    ...(agentRegistryPath ? [createAgentRegistrySource({ path: agentRegistryPath, now: clock })] : []),
+  ];
   const sessionStale = injectedStale ?? config.sessionStaleAfterSeconds;
   const assignments = createAssignmentApi({
     stateRoot: assignmentsDir,
@@ -1678,6 +1690,26 @@ export function createDashboardServer(options = {}) {
       );
     }
 
+    if (url.pathname === '/api/agents') {
+      if (typeof sessionToken !== 'string' || sessionToken === '') {
+        return json(res, 503, { error: 'Agents require an authenticated host' });
+      }
+      const cookieResult = verifySessionCookie(req);
+      if (!cookieResult.ok && !tokenMatches(req.headers.authorization, sessionToken)) {
+        if (cookieResult.reason !== 'missing-session') {
+          return json(res, cookieResult.status, { error: cookieResult.error, reason: cookieResult.reason });
+        }
+        return json(res, 401, { error: 'Unauthorized' }, { 'WWW-Authenticate': 'Bearer' });
+      }
+      if (origin !== undefined && !isAllowedOrigin(origin, host, { requireHostMatch: true })) {
+        return json(res, 400, { error: 'Origin does not match this host' });
+      }
+      return void readAgents({ sources: agentSources, now: clock }).then(
+        result => json(res, 200, result),
+        () => json(res, 503, { error: 'Agents unavailable', complete: false, agents: [] }),
+      );
+    }
+
     if (url.pathname === '/api/sessions/changes') {
       // The changes view reads one session workspace. The workspace comes from
       // the operator's configuration (an injected resolver or a configured
@@ -1840,6 +1872,8 @@ if (main) {
         ...(transportStateDir ? { transportStateDir } : {}),
         ...(transportCommands.length > 0 ? { transportCommands } : {}),
         ...(changesWorkspace ? { changesWorkspace } : {}),
+        ...(process.env.GHUB_AGENT_RUNTIME_URL ? { agentRuntimeUrl: process.env.GHUB_AGENT_RUNTIME_URL } : {}),
+        ...(process.env.GHUB_AGENT_REGISTRY ? { agentRegistryPath: process.env.GHUB_AGENT_REGISTRY } : {}),
         ...(transport ? { transportAdapter: transport.adapter } : {}),
       });
     } catch (error) {

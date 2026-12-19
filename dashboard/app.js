@@ -692,6 +692,40 @@
   // bearer token: without an authenticated host the route answers 401/503 and
   // the panel says so, instead of showing an empty or trusted list.
   let sessionsRequest = null;
+  async function loadAgents() {
+    const body = $('#agents-body'), status = $('#agents-status');
+    if (!body || !status) return;
+    try {
+      const response = await fetch(new URL('/api/agents', window.location.origin), { headers: { accept: 'application/json' } });
+      if (!response.ok) throw new Error('agents unavailable');
+      const page = await response.json();
+      if (!page || !Array.isArray(page.agents)) throw new Error('invalid agents response');
+      body.replaceChildren();
+      for (const agent of page.agents) {
+        const row = element('tr');
+        const older = Array.isArray(agent.history) ? agent.history.length : 0;
+        row.append(
+          cell(String(agent.name ?? agent.id) + (older ? ` (+${older} older offline)` : '')),
+          cell(agent.harness == null ? '—' : String(agent.harness)),
+          cell(String(agent.state)),
+          cell(agent.order_id == null ? '—' : String(agent.order_id)),
+          cell(agent.working_directory == null ? '—' : String(agent.working_directory)),
+          cell(formatTime(agent.last_seen) || 'unknown'),
+          cell(Array.isArray(agent.sources) ? agent.sources.join(', ') : 'unknown'),
+        );
+        body.append(row);
+      }
+      const down = Array.isArray(page.unavailable) ? page.unavailable : [];
+      status.textContent = page.complete === true
+        ? (page.agents.length ? 'Agents observed.' : 'No agents reported.')
+        : 'Agent list is incomplete: ' + (down.length
+          ? down.map((u) => `${u.source} (${u.reason})`).join('; ')
+          : (Array.isArray(page.incomplete_reasons) ? page.incomplete_reasons.join(', ') : 'unknown reason')) + '.';
+    } catch {
+      body.replaceChildren();
+      status.textContent = 'Agents are unavailable. This is not an empty agent list.';
+    }
+  }
   async function loadSessions() {
     if (sessionsRequest) return;
     const request = { controller: new AbortController(), timeout: null };
@@ -1703,6 +1737,7 @@
   clear(queueList);
   void loadQueue();
   void loadSessions();
+  void loadAgents();
   loadEvents(null);
   loadWorks(null);
 })();
