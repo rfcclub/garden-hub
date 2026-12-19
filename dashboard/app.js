@@ -224,7 +224,7 @@
     if (queueTimer !== null && queueTimerMs === ms) return;
     if (queueTimer !== null) window.clearInterval(queueTimer);
     queueTimerMs = ms;
-    queueTimer = window.setInterval(() => { void loadQueue(); void loadOverviewWork(); }, ms);
+    queueTimer = window.setInterval(() => { void loadQueue(); void loadOverviewWork(); void loadWorkload(); }, ms);
   }
 
   function queueUnavailable() {
@@ -483,6 +483,66 @@
       }
     } finally { if (overview.workRequest === request) overview.workRequest = null; }
   }
+  // Progress is only what the table proves: state, review round, linked pull request.
+  const workload = { request: null };
+  function ageText(iso, nowMs) {
+    const ms = Date.parse(iso);
+    if (!Number.isFinite(ms)) return 'age unknown';
+    const s = Math.max(0, Math.floor((nowMs - ms) / 1000));
+    if (s < 60) return `${s}s ago`;
+    if (s < 3600) return `${Math.floor(s / 60)}m ago`;
+    if (s < 86400) return `${Math.floor(s / 3600)}h ago`;
+    return `${Math.floor(s / 86400)}d ago`;
+  }
+  function renderWorkload(page) {
+    const groups = $('#workload-groups'), status = $('#workload-status');
+    groups.replaceChildren();
+    const byState = new Map();
+    for (const order of page.orders) {
+      if (!byState.has(order.state)) byState.set(order.state, []);
+      byState.get(order.state).push(order);
+    }
+    const nowMs = Date.parse(page.observed_at) || Date.now();
+    for (const [name, orders] of byState) {
+      const section = element('section'); section.append(element('h3', `${name} (${orders.length})`));
+      const list = element('div', undefined, 'overview-work-list');
+      for (const order of orders) {
+        const row = element('div', undefined, 'overview-work-item');
+        const where = order.repository_withheld ? 'Repository withheld' : order.repository;
+        const target = order.issue !== null ? ` #${order.issue}` : '';
+        row.append(element('span', `${order.kind || 'order'} · ${where}${target} · ${order.order_id}`));
+        const bits = [];
+        bits.push(order.assignee ? `held by ${order.assignee}` + (order.claimed_at ? ` since ${formatTime(order.claimed_at)}` : '') : 'no assignee');
+        if (order.review_round !== null) bits.push(`review round ${order.review_round}`);
+        if (order.pull_request === null) bits.push('no pull request');
+        else bits.push(`pull request #${order.pull_request}`);
+        bits.push(order.updated_at ? `updated ${ageText(order.updated_at, nowMs)}` : 'update time unknown');
+        const small = element('small', bits.join(' · '));
+        row.append(small);
+        if (order.pull_request_url) {
+          const a = element('a', 'Pull request'); a.href = order.pull_request_url; a.rel = 'noopener noreferrer'; row.append(' ', a);
+        }
+        list.append(row);
+      }
+      section.append(list); groups.append(section);
+    }
+    if (!page.orders.length) groups.append(element('p', 'No work orders recorded.', 'meta'));
+    status.textContent = 'Work orders read ' + (formatTime(page.observed_at) || 'at an unknown time') +
+      '; open work first.' + (page.truncated ? ' Incomplete: some finished work is not shown. All open work is listed.' : '');
+  }
+  async function loadWorkload() {
+    if (workload.request) return;
+    const request = {}; workload.request = request;
+    const status = $('#workload-status');
+    try {
+      const page = await fetchJSON('/api/work-orders', {}, 10_000);
+      if (page.source !== 'available' || !Array.isArray(page.orders) || typeof page.truncated !== 'boolean') throw new Error('unavailable');
+      renderWorkload(page);
+    } catch {
+      $('#workload-groups').replaceChildren();
+      status.textContent = 'The work-order source is unavailable. This is not an empty list.';
+    } finally { workload.request = null; }
+  }
   function restoreMilestones() {
     const content = $('#overview-milestones'); content.replaceChildren();
     const cached = overview.cached.get(overview.repo);
@@ -583,6 +643,7 @@
     if (!overviewVisible()) return;
     restoreWorkOverview();
     void loadOverviewWork();
+    void loadWorkload();
     if (!overview.reposLoaded) void loadOverviewRepos();
     else if (overview.repo) { restoreMilestones(); void loadMilestones(); }
   }

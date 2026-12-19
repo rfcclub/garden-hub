@@ -646,6 +646,65 @@ function readWorkOverview(dbPath, config) {
   }
 }
 
+// --- workload view --------------------------------------------------------
+
+// Read-only view of work_orders. Open work (claimed, open, waiting) sorts
+// before finished work, and are never cut by the limit; only finished rows are.
+// An out-of-allowlist repository keeps its row but is withheld by name and link.
+const WORK_ORDERS_LIMIT = 200;
+const WORK_ORDER_OPEN_STATES = ['claimed', 'open', 'waiting'];
+function isoFromText(value) {
+  if (typeof value !== 'string') return null;
+  const ms = Date.parse(value);
+  return Number.isFinite(ms) ? new Date(ms).toISOString() : null;
+}
+function positiveInteger(value) {
+  return Number.isSafeInteger(value) && value > 0 ? value : null;
+}
+function readWorkOrders(dbPath, config) {
+  const db = new DatabaseSync(dbPath, { readOnly: true });
+  try {
+    const columns = 'SELECT order_id, kind, repo, issue, pr_number, assignee, state, review_round, claimed_at, updated_at FROM work_orders';
+    // Every open row is returned. Finished rows fill what is left of the limit.
+    const openRows = db.prepare(
+      columns + " WHERE state IN ('claimed', 'open', 'waiting') ORDER BY CASE state WHEN 'claimed' THEN 0 WHEN 'open' THEN 1 ELSE 2 END, julianday(updated_at) DESC, rowid DESC",
+    ).all();
+    const room = Math.max(0, WORK_ORDERS_LIMIT - openRows.length);
+    const doneRows = db.prepare(
+      columns + " WHERE state IS NULL OR state NOT IN ('claimed', 'open', 'waiting') ORDER BY julianday(updated_at) DESC, rowid DESC LIMIT ?",
+    ).all(room + 1);
+    const rows = [...openRows, ...doneRows.slice(0, room)];
+    // Open rows are never cut, so only withheld finished rows make the page incomplete.
+    const truncated = doneRows.length > room;
+    return {
+      orders: rows.map((row) => {
+        const repository = typeof row.repo === 'string' ? config.repositoryLabels.get(row.repo.toLowerCase()) : undefined;
+        const pr = positiveInteger(row.pr_number);
+        const safeRepo = repository !== undefined && !repository.split('/').some((s) => s === '.' || s === '..');
+        return {
+          order_id: String(row.order_id),
+          kind: typeof row.kind === 'string' ? row.kind : null,
+          repository: repository ?? null,
+          repository_withheld: repository === undefined,
+          issue: positiveInteger(row.issue),
+          pull_request: pr,
+          pull_request_url: pr !== null && safeRepo ? `https://github.com/${repository}/pull/${pr}` : null,
+          assignee: typeof row.assignee === 'string' && row.assignee !== '' ? row.assignee : null,
+          state: typeof row.state === 'string' ? row.state : 'unknown',
+          open: WORK_ORDER_OPEN_STATES.includes(row.state),
+          review_round: Number.isSafeInteger(row.review_round) ? row.review_round : null,
+          claimed_at: isoFromText(row.claimed_at),
+          updated_at: isoFromText(row.updated_at),
+        };
+      }),
+      truncated,
+      limit: WORK_ORDERS_LIMIT,
+    };
+  } finally {
+    db.close();
+  }
+}
+
 // --- needs-the-owner queue ------------------------------------------------
 
 const QUEUE_LIMIT = 100;
@@ -1758,6 +1817,18 @@ export function createDashboardServer(options = {}) {
         return json(res, 200, { source: 'available', observed_at: observedAt, ...overview });
       } catch {
         return json(res, 200, { source: 'unavailable', observed_at: observedAt, works: [], truncated: false });
+      }
+    }
+
+    if (url.pathname === '/api/work-orders') {
+      if (req.method !== 'GET') return json(res, 405, { error: 'Method not allowed' }, { Allow: 'GET' });
+      const observedAt = new Date().toISOString();
+      const unavailable = { source: 'unavailable', observed_at: observedAt, orders: [], truncated: null };
+      if (!dbPath) return json(res, 200, unavailable);
+      try {
+        return json(res, 200, { source: 'available', observed_at: observedAt, ...readWorkOrders(dbPath, config) });
+      } catch {
+        return json(res, 200, unavailable);
       }
     }
 
