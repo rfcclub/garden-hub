@@ -230,6 +230,53 @@ export function createEventLogSessionSource({ dir, read = null, windowBytes = 10
   };
 }
 
+/**
+ * A read-only Antigravity source (#192). It wraps an explicitly configured
+ * `read` (a controlled fixture or a host-owned reader); it discovers nothing,
+ * opens no route and holds no credentials. The probe's own observation instant
+ * is kept when it gave a valid one, so a declaration is never certified as
+ * fresher than the look that produced it; otherwise the host clock stamps it.
+ * Reads are bounded: past `maxRecords` the newest records are kept and the page
+ * reports `windowed-read`. A throwing or malformed read rejects, which the page
+ * reports as unavailable instead of an empty list.
+ */
+export const ANTIGRAVITY_MAX_RECORDS = 5000;
+
+export function createAntigravitySessionSource({ read = null, now = null, id = 'antigravity', maxRecords = ANTIGRAVITY_MAX_RECORDS } = {}) {
+  const stamp = () => (now === null ? new Date() : new Date(clockMillis(now))).toISOString();
+  const bound = Number.isSafeInteger(maxRecords) && maxRecords > 0 ? maxRecords : ANTIGRAVITY_MAX_RECORDS;
+  return {
+    id,
+    read() {
+      if (typeof read !== 'function') return { observedAt: stamp(), records: [] };
+      const answer = read();
+      if (Array.isArray(answer)) return bound_(answer, stamp(), bound, {});
+      if (!answer || typeof answer !== 'object') throw new TypeError('Antigravity read returned no answer');
+      const own = typeof answer.observedAt === 'string' && Number.isFinite(Date.parse(answer.observedAt)) ? answer.observedAt : stamp();
+      return bound_(Array.isArray(answer.records) ? answer.records : [], own, bound, answer);
+    },
+  };
+}
+
+function bound_(records, observedAt, limit, answer) {
+  const over = records.length > limit;
+  const kept = over
+    ? records.map((record, index) => ({ record, index, at: recordInstant(record) ?? -Infinity }))
+      .sort((x, y) => y.at - x.at || y.index - x.index).slice(0, limit)
+      .sort((x, y) => x.index - y.index).map((entry) => entry.record)
+    : records;
+  const out = {
+    observedAt,
+    records: kept,
+    unreadable: Number.isSafeInteger(answer.unreadable) && answer.unreadable > 0 ? answer.unreadable : 0,
+    windowed: over || answer.windowed === true,
+  };
+  if (Array.isArray(answer.sources)) out.sources = answer.sources;
+  if (Array.isArray(answer.source_status)) out.source_status = answer.source_status;
+  if (Array.isArray(answer.sessions)) out.sessions = answer.sessions;
+  return out;
+}
+
 function recordInstant(record) {
   const parsed = typeof record?.ts === 'string' ? Date.parse(record.ts) : NaN;
   return Number.isFinite(parsed) ? parsed : null;

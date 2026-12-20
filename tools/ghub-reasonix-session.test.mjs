@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mapReasonixSession } from './ghub-reasonix-session.mjs';
-import { projectSessions } from './ghub-sessions.mjs';
+import { projectSessions, sessionIdFor } from './ghub-sessions.mjs';
 
 const observedAt = '2026-12-17T12:00:00.000Z';
 const old = '2026-12-17T01:00:00.000Z';
@@ -99,4 +99,94 @@ test('rejects malformed session identifiers and observation instants', () => {
 test('a sparse inbox cannot prove queue depth', () => {
   assert.equal(map({}, { items: new Array(1) }).sessions[0].queue_depth, null);
   assert.equal(map({}, { items: [{ state: 'queued' }, , { state: 'running' }] }).sessions[0].queue_depth, null);
+});
+
+const now = '2026-12-17T12:00:00.000Z';
+import { createReasonixSessionSource } from './ghub-reasonix-session.mjs';
+import { readSessions } from './ghub-sessions.mjs';
+
+test('createReasonixSessionSource returns a read-only source with id and read()', async () => {
+  const source = createReasonixSessionSource({ sessionId: 'r1', status: { running: true, workspaceRoot: '/ws' }, inbox: { items: [], unrecovered: false } });
+  assert.equal(source.id, 'reasonix');
+  assert.equal(typeof source.read, 'function');
+  const answer = await source.read();
+  assert.ok(answer.observedAt);
+  assert.deepEqual(answer.records, []);
+  assert.equal(answer.sessions.length, 1);
+  assert.equal(answer.sessions[0].id, 'r1');
+  assert.equal(answer.sessions[0].workspace, '/ws');
+  assert.equal(answer.unreadable, 0);
+});
+
+test('readSessions reports a normal waiting-for-approval session', async () => {
+  const source = createReasonixSessionSource({
+    sessionId: 'r1',
+    status: { running: true, decisions: [{ id: 'd', kind: 'tool_approval' }] },
+    inbox: { items: [{ state: 'queued' }], unrecovered: false },
+    now,
+  });
+  const page = await readSessions({ sessionSource: source, now: new Date(now) });
+  assert.equal(page.sessions.length, 1);
+  assert.equal(page.sessions[0].state, 'waiting');
+  assert.deepEqual(page.sessions[0].attention, { open: true, kind: 'permission', since: null, summary: null });
+  assert.equal(page.sessions[0].queue_depth, 1);
+  assert.deepEqual(page.incomplete_reasons, ['attention-since-unproven']);
+});
+
+test('readSessions keeps a silent attached session without fabricating observations', async () => {
+  const source = createReasonixSessionSource({ sessionId: 'r1', status: {}, inbox: { items: [], unrecovered: false }, now });
+  const page = await readSessions({ sessionSource: source, now: new Date(now) });
+  assert.equal(page.sessions.length, 1);
+  assert.equal(page.sessions[0].state, 'unknown');
+  assert.equal(page.sessions[0].attention.open, false);
+  assert.equal(page.sessions[0].liveness.observed_at, null);
+  assert.equal(page.sessions[0].queue_depth, 0);
+  assert.ok(page.incomplete_reasons.includes('no-observation'));
+});
+
+test('readSessions reports a question waiting on a blocked inbox', async () => {
+  const source = createReasonixSessionSource({
+    sessionId: 'r1',
+    status: { decisions: [{ id: 'd', kind: 'ask' }] },
+    inbox: { items: [{ state: 'blocked' }], unrecovered: false },
+    now,
+  });
+  const page = await readSessions({ sessionSource: source, now: new Date(now) });
+  assert.equal(page.sessions[0].state, 'waiting');
+  assert.equal(page.sessions[0].attention.kind, 'question');
+  assert.equal(page.sessions[0].queue_depth, 1);
+});
+
+test('readSessions with the Reasonix source reports unavailable when not configured', async () => {
+  const page = await readSessions({ sessionSource: createReasonixSessionSource({}), now: new Date(now) });
+  assert.equal(page.sessions.length, 0);
+  assert.equal(page.complete, false);
+  assert.ok(page.incomplete_reasons.includes('source-unavailable'));
+});
+
+test('a malformed decision and sparse inbox stay unknown without dropping the session', async () => {
+  const source = createReasonixSessionSource({
+    sessionId: 'r1',
+    status: { decisions: [{ id: 'd', kind: 'ask' }, { kind: 42 }] },
+    inbox: { items: [{ state: 'queued' }, null] },
+    now,
+  });
+  const page = await readSessions({ sessionSource: source, now: new Date(now) });
+  assert.equal(page.sessions.length, 1);
+  assert.deepEqual(page.sessions[0].attention, { open: true, kind: null, since: null, summary: null });
+  assert.equal(page.sessions[0].queue_depth, null);
+});
+
+test('a hung read is bounded by the timeout', async () => {
+  const source = createReasonixSessionSource({ sessionId: 'r1', status: () => new Promise(() => {}), inbox: { items: [] }, timeoutMs: 20 });
+  const answer = await source.read();
+  assert.equal(answer.sessions.length, 1);
+  assert.equal(answer.unreadable, 1);
+});
+
+test('oversized inbox is reported unknown, not truncated', async () => {
+  const items = Array.from({ length: 1001 }, () => ({ state: 'queued' }));
+  const answer = await createReasonixSessionSource({ sessionId: 'r1', status: {}, inbox: { items } }).read();
+  assert.equal(answer.sessions[0].queue_depth, null);
+  assert.equal(answer.unreadable, 1);
 });
