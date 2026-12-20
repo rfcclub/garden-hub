@@ -65,6 +65,8 @@ const AUTH_ASSETS = new Map([
   ['/auth', ['auth.html', 'text/html; charset=utf-8']],
   ['/auth.js', ['auth.js', 'text/javascript; charset=utf-8']],
   ['/auth.css', ['auth.css', 'text/css; charset=utf-8']],
+  ['/favicon.svg', ['favicon.svg', 'image/svg+xml']],
+  ['/favicon.ico', ['favicon.ico', 'image/x-icon']],
 ]);
 
 const SECURITY_HEADERS = {

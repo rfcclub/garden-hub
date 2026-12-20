@@ -415,13 +415,17 @@ test('REMOTE-AUTH-5: full-surface gate, distinct 401/400/410/403 statuses, cooki
     now: () => new Date(nowMs),
   }, async ({ socketPath }) => {
     // Public auth assets are served with strict CSP without authentication
-    for (const [path, ct] of [['/auth', /^text\/html/], ['/auth.js', /^text\/javascript/], ['/auth.css', /^text\/css/]]) {
+    for (const [path, ct] of [
+      ['/auth', /^text\/html/], ['/auth.js', /^text\/javascript/], ['/auth.css', /^text\/css/],
+      ['/favicon.svg', /^image\/svg\+xml/], ['/favicon.ico', /^image\/x-icon/],
+    ]) {
       const res = await sendUnix(socketPath, path);
       assert.equal(res.status, 200, `expected 200 for ${path}`);
       assert.match(res.headers['content-type'], ct);
       assert.match(res.headers['content-security-policy'], /form-action 'none'/);
       assert.match(res.headers['content-security-policy'], /script-src 'self'/);
       assert.equal(res.body.includes(secret), false);
+      if (path === '/auth') assert.match(res.body, /<link rel="icon"[^>]*href="\/favicon\.svg"/);
     }
 
     // Wrong Host / wrong Origin -> 403 invalid-origin
