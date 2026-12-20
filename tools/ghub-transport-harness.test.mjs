@@ -9,7 +9,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
-import { mkdtempSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { request } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -28,6 +28,15 @@ const NOW = new Date('2026-12-16T10:00:00.000Z');
 
 function tmpdirFor(name) {
   return mkdtempSync(join(tmpdir(), `ght-harness-${name}-`));
+}
+
+// macOS keeps a Unix socket path under 104 bytes (sun_path), so a long TMPDIR must fall back to a short root (#169).
+const SOCKET_PATH_MAX_BYTES = 90;
+function socketDirFor() {
+  const dir = tmpdirFor('sock');
+  if (Buffer.byteLength(join(dir, 's')) <= SOCKET_PATH_MAX_BYTES) return dir;
+  rmSync(dir, { recursive: true, force: true });
+  return mkdtempSync(join(existsSync('/tmp') ? '/tmp' : tmpdir(), 'ght-'));
 }
 
 // A harness program: the smallest thing that speaks ACP well enough for the
@@ -125,7 +134,7 @@ function http(socketPath, path, { method = 'GET', headers = {}, body } = {}) {
 
 async function startServer(options) {
   const server = createDashboardServer(options);
-  const socketPath = join(tmpdirFor('sock'), 's');
+  const socketPath = join(socketDirFor(), 's');
   await new Promise((resolve, reject) => {
     server.once('error', reject);
     server.listen(socketPath, resolve);
@@ -448,5 +457,35 @@ test('HARNESS-11: without a peer the capability read says unreachable and the co
     }
   } finally {
     await running.close();
+  }
+});
+
+test('HARNESS-12: a long TMPDIR still yields a bindable short socket path', async () => {
+  const previous = process.env.TMPDIR;
+  const root = mkdtempSync(join(tmpdir(), 'socket-regression-'));
+  const longTmp = join(root, 'x'.repeat(80));
+  mkdirSync(longTmp);
+  process.env.TMPDIR = longTmp;
+  let running;
+  try {
+    running = await startServer({
+      sessionToken: TOKEN,
+      transportStateDir: tmpdirFor('state'),
+      transportCommands: ['session-prompt'],
+      now: () => NOW,
+    });
+    assert.ok(Buffer.byteLength(running.socketPath) <= 90, `socket path is short: ${running.socketPath}`);
+    const capabilities = await http(running.socketPath, '/api/transport/capabilities', {
+      headers: authorizedHeaders(),
+    });
+    assert.equal(capabilities.status, 200);
+  } finally {
+    if (running) {
+      await running.close();
+      rmSync(join(running.socketPath, '..'), { recursive: true, force: true });
+    }
+    if (previous === undefined) delete process.env.TMPDIR;
+    else process.env.TMPDIR = previous;
+    rmSync(root, { recursive: true, force: true });
   }
 });
