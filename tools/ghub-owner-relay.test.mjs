@@ -324,3 +324,99 @@ test('first enrollment admits one authorized process and rejects impostors', asy
     assert.equal(reopened.confirmation(pending).options.allowCredentials[0].id, credential.id);
   } finally { reopened.close(); }
 });
+
+test('owner cancellation or a failed prompt yields no assertion and no token', async t => {
+  const { a, begin, owner } = await fixture(t);
+  const p = begin();
+  const { JSDOM } = await import('jsdom');
+  const view = await import('./ghub-owner-confirm.mjs');
+  const dom = new JSDOM('<main></main>', { url: origin });
+  t.after(() => dom.window.close());
+  const root = dom.window.document.querySelector('main');
+  let prompts = 0;
+  const cancelled = view.showConfirmation(root, a.confirmation(p), async () => { prompts++; return null; });
+  root.querySelectorAll('button')[1].click();
+  assert.equal(await cancelled, null);
+  assert.equal(prompts, 0);
+  assert.ok([...root.querySelectorAll('button')].every(b => b.disabled));
+  const failed = view.showConfirmation(root, a.confirmation(p), async () => { throw Error('NotAllowedError'); });
+  root.querySelector('button').click();
+  assert.equal(await failed, null);
+  for (const empty of [null, undefined, {}]) assert.equal(await a.issue(p, empty), null);
+  // A cancelled attempt does not spend the grant: the owner may still confirm once.
+  assert.ok(await a.issue(p, assertion(owner, p.challenge)));
+});
+
+test('an unavailable or non-affirmative credential policy never confirms or issues', async t => {
+  const { relay, config, begin, owner, credential } = await fixture(t);
+  const p = begin();
+  const policies = [() => false, () => undefined, () => 'true', () => 1, () => { throw Error('policy offline'); }];
+  for (const acceptCredential of policies) {
+    const a = relay.createAuthority({ ...config, acceptCredential });
+    try {
+      assert.throws(() => a.confirmation(p));
+      assert.equal(await a.issue(p, assertion(owner, p.challenge)), null);
+      assert.equal(a.enroll(id(), credential), false);
+    } finally { a.close(); }
+  }
+  // The refused attempts did not consume the grant.
+  const ok = relay.createAuthority(config);
+  try { assert.ok(await ok.issue(p, assertion(owner, p.challenge))); } finally { ok.close(); }
+});
+
+test('a token cannot be downgraded or redirected to a weaker action', async t => {
+  const { a, relay, client, begin, issue } = await fixture(t);
+  const token = await issue(begin());
+  const variants = [
+    { ...action, kind: 'status' }, { ...action, executor_id: 'other' }, { ...action, version: 2 },
+    { ...action, parameters: {} }, { ...action, parameters: { revision: 'abc', extra: true } },
+    { ...action, extra: 1 }, { kind: action.kind },
+  ];
+  for (const variant of variants) {
+    assert.equal(await relay.verify(client, { ...request, action: variant, token }), false);
+    assert.deepEqual(await relay.verifier(client, () => variant)({ ...request, action: variant, token }), { verified: false });
+    assert.deepEqual(await relay.verifier(client, () => action)({ ...request, action: variant, token }), { verified: false });
+  }
+  for (const malformed of [variants[2], variants[5], variants[6]]) {
+    assert.throws(() => a.begin({ ...request, action: malformed, authorization: id(), expires: 1060 }), /unverified/);
+  }
+  // None of the refused attempts spent the token.
+  assert.equal(await relay.verify(client, { ...request, token }), true);
+});
+
+test('failure paths return no detail and print no secrets', async t => {
+  const { a, relay, client, begin, issue, owner, credential } = await fixture(t);
+  const p = begin();
+  const token = await issue(p);
+  const secrets = [token, p.challenge, p.instruction.trim(), p.authorization, credential.publicKey,
+  ];
+  const seen = [];
+  const hooks = ['log', 'error', 'warn', 'info', 'debug'].map(name => {
+    const original = console[name];
+    console[name] = (...args) => seen.push(args.join(' '));
+    return () => { console[name] = original; };
+  });
+  const out = process.stdout.write, err = process.stderr.write;
+  process.stdout.write = process.stderr.write = chunk => { seen.push(String(chunk)); return true; };
+  const results = [];
+  try {
+    results.push(await a.issue(p, assertion(owner, p.challenge)));            // replay
+    results.push(await a.issue(p, { ...assertion(owner, p.challenge), id: 'x' }));
+    results.push(a.confirm('not json'), a.confirm(canonical({ token, proof: {}, signature: 'x' })));
+    results.push(await relay.verify({ ...client, exchange: () => { throw Error(token + p.challenge); } }, { ...request, token }));
+    results.push(await relay.verifier(client, () => { throw Error(p.instruction); })({ ...request, token }));
+    results.push(a.enroll(token, { id: credential.id, publicKey: credential.publicKey }));
+  } finally { process.stdout.write = out; process.stderr.write = err; hooks.forEach(h => h()); }
+  assert.deepEqual(results, [null, null, null, null, false, { verified: false }, false]);
+  const output = seen.join('\n');
+  for (const secret of secrets) assert.ok(!output.includes(secret));
+  assert.equal(output, '');
+  // The HTTP route also answers a refusal with an empty body.
+  const server = relay.listen(a);
+  await once(server, 'listening');
+  t.after(() => server.close());
+  const response = await fetch('http://127.0.0.1:' + server.address().port + '/confirm',
+    { method: 'POST', body: 'x'.repeat(100) + token });
+  assert.equal(response.status, 403);
+  assert.equal(await response.text(), '');
+});
