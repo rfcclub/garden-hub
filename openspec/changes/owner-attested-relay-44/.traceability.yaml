@@ -1,4 +1,61 @@
 scenarios:
+  - scenario: verified-owner-authorization-verified-owner-authorization-issues-one-token
+    test: tests/owner-attested-relay-44/orca.test.ts
+    assertion: owner assertion binds the displayed command and is consumed once
+  - scenario: verified-owner-authorization-unauthenticated-or-forged-authorization-is-rejected
+    test: tests/owner-attested-relay-44/orca.test.ts
+    assertion: owner assertion binds the displayed command and is consumed once
+  - scenario: verified-owner-authorization-challenge-cannot-authorize-altered-command
+    test: tests/owner-attested-relay-44/orca.test.ts
+    assertion: owner assertion binds the displayed command and is consumed once
+  - scenario: verified-owner-authorization-authorization-cannot-be-minted-twice
+    test: tests/owner-attested-relay-44/orca.test.ts
+    assertion: owner assertion binds the displayed command and is consumed once
+  - scenario: verified-owner-authorization-first-credential-enrollment-is-protected
+    test: tests/owner-attested-relay-44/orca.test.ts
+    assertion: owner assertion binds the displayed command and is consumed once
+  - scenario: verified-owner-authorization-replacement-and-recovery-are-protected
+    test: tests/owner-attested-relay-44/orca.test.ts
+    assertion: owner assertion binds the displayed command and is consumed once
+  - scenario: verified-owner-authorization-unproven-authenticator-remains-unavailable
+    test: tests/owner-attested-relay-44/orca.test.ts
+    assertion: missing deployment evidence disables issuance even with a valid assertion
+  - scenario: executor-enforces-the-authorized-action-approved-action-cannot-authorize-a-different-operation
+    test: tests/owner-attested-relay-44/orca.test.ts
+    assertion: receiver requires an independently resolved matching operation
+  - scenario: executor-enforces-the-authorized-action-unknown-executor-or-action-is-unavailable
+    test: tests/owner-attested-relay-44/orca.test.ts
+    assertion: receiver requires an independently resolved matching operation
+  - scenario: online-receiver-bound-verification-matching-receiver-obtains-confirmation
+    test: tests/owner-attested-relay-44/orca.test.ts
+    assertion: receiver proof covers every field and a replay fails after restart
+  - scenario: online-receiver-bound-verification-altered-instruction-or-receiver-is-rejected
+    test: tests/owner-attested-relay-44/orca.test.ts
+    assertion: receiver proof covers every field and a replay fails after restart
+  - scenario: online-receiver-bound-verification-receiver-proof-binds-the-complete-request
+    test: tests/owner-attested-relay-44/orca.test.ts
+    assertion: receiver proof covers every field and a replay fails after restart
+  - scenario: online-receiver-bound-verification-expired-or-forged-token-is-rejected
+    test: tests/owner-attested-relay-44/orca.test.ts
+    assertion: receiver proof covers every field and a replay fails after restart
+  - scenario: online-receiver-bound-verification-used-nonce-is-rejected-across-restart
+    test: tests/owner-attested-relay-44/orca.test.ts
+    assertion: receiver proof covers every field and a replay fails after restart
+  - scenario: online-receiver-bound-verification-concurrent-use-has-at-most-one-winner
+    test: tests/owner-attested-relay-44/orca.test.ts
+    assertion: two processes racing to redeem a token have one winner
+  - scenario: online-receiver-bound-verification-forged-or-stale-confirmation-is-rejected
+    test: tests/owner-attested-relay-44/orca.test.ts
+    assertion: online verification through MCP rejects a lost or stale confirmation
+  - scenario: fail-closed-and-protect-evidence-lost-confirmation-is-not-success
+    test: tests/owner-attested-relay-44/orca.test.ts
+    assertion: online verification through MCP rejects a lost or stale confirmation
   - scenario: fail-closed-and-protect-evidence-ordinary-message-stays-ordinary
     test: tests/owner-attested-relay-44/orca.test.ts
     assertion: ordinary message without a token stays unverified
+  - scenario: fail-closed-and-protect-evidence-secure-deployment-is-explicit
+    test: tests/owner-attested-relay-44/orca.test.ts
+    assertion: missing deployment evidence disables issuance even with a valid assertion
+  - scenario: fail-closed-and-protect-evidence-hub-or-ledger-failure-is-unverified
+    test: tests/owner-attested-relay-44/orca.test.ts
+    assertion: failed confirmation stays unverified
