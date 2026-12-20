@@ -4,10 +4,10 @@ A small, local-first control plane for people who run several coding agents side
 
 - **`tools/ghub-log.mjs`** - an append-only JSONL event log (`emit` and `tail`), one file per month, with a validated schema.
 - **`tools/ghub-mcp-server.mjs`** - a local stdio MCP server for two jobs: durable threaded messages between named peers, and GitHub pull request handoff (watch, create, poll, review, merge).
-- **`tools/ghub-dashboard.mjs`** - a read-only loopback dashboard over the event log and a local work database, configured by a JSON allowlist file.
+- **`tools/ghub-dashboard.mjs`** - a local-first dashboard that reads the event log and work database and provides authenticated write surfaces, configured by a JSON allowlist file.
 - **`extensions/garden-hub-wake.mjs`** - an opt-in wake-up bridge so a client can notice a new inbox message.
 
-See [INSTALL.md](INSTALL.md) for setup and [docs/channel-wake.md](docs/channel-wake.md) for the wake protocol.
+See [INSTALL.md](INSTALL.md) for setup, [docs/channel-wake.md](docs/channel-wake.md) for the wake protocol, and the [code and change-record guide](docs/code-and-change-guide.md) for module boundaries and OpenSpec records.
 
 ## Event log
 
@@ -114,7 +114,7 @@ node tools/ghub-commit-identity.mjs install                           # owner ac
 
 ## Dashboard
 
-`tools/ghub-dashboard.mjs` is a read-only dashboard: a loopback-only HTTP server plus the static page in `dashboard/`. It uses Node built-ins only, reads the event log through `tools/ghub-log.mjs`, and reads a local SQLite work database through `node:sqlite`.
+`tools/ghub-dashboard.mjs` serves the static page in `dashboard/` and defaults to a loopback HTTP server. Its event-log and work-database views read their sources; authenticated endpoints also support owner mail, transport commands, and assignment writes. See the [code and change-record guide](docs/code-and-change-guide.md) for module boundaries. It uses Node built-ins, reads the event log through `tools/ghub-log.mjs`, and reads a local SQLite work database through `node:sqlite`.
 
 ```sh
 GHUB_DASHBOARD_CONFIG=/absolute/path/to/dashboard.json \
@@ -437,7 +437,7 @@ A queue request times out after 10 seconds. Existing items remain visible with a
 
 Opening a WAL-mode database for reading can create SQLite sidecar files; their new modification times may make local freshness `unknown` even when the rows are old. The connection does not issue SQL writes.
 
-Safety properties: the server binds IPv4 loopback only; `Host` and `Origin` must be loopback; only `GET` is accepted; responses carry a restrictive `Content-Security-Policy`, `X-Content-Type-Options: nosniff` and `Referrer-Policy: no-referrer`; pagination is bounded; and unknown paths return a plain 404 without reading files outside `dashboard/`.
+Safety properties: the server defaults to IPv4 loopback, with configurable authenticated remote access as described above. Write endpoints have their own authentication and origin requirements; responses carry a restrictive `Content-Security-Policy`, `X-Content-Type-Options: nosniff` and `Referrer-Policy: no-referrer`; pagination is bounded; and unknown paths return a plain 404 without reading files outside `dashboard/`.
 
 ### Owner mail & chat
 
