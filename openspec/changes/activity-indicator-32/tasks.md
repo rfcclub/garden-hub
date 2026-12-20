@@ -53,7 +53,7 @@ Issue: rfcclub/garden-hub#32. Order assigned by colony (`ord_514fd84fa5`, agent 
 - [x] `orca gate-plan activity-indicator-32` PASS before coding the implementation beyond the RED tests
 - [x] `orca gate-code activity-indicator-32` PASS before push (PASS_WITH_WARNINGS, trust 80; warnings are SPEC_MISMATCH matcher false-positives for ACT-001, which the test covers directly)
 - [ ] Push branch `lyra/32-activity-indicator` (via anima_github push or git push with noreply identity per repo conventions), open PR (English, `Fixes #32`, base `main`), assign `agora-colony-bot`, enable auto-merge squash
-- [ ] `anima work orders complete ord_5684a77681 --agent luna --pr <n> --head <sha>` in `/Users/thoor/repo/anima` (order reassigned to luna via `work orders pull`; lyra's prior order `ord_514fd84fa5` did not survive the work-lane migration)
+- [ ] Complete the reassigned work order in the orchestration repository with the PR number and head SHA.
 
 ## Verification
 

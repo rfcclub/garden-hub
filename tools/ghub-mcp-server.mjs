@@ -140,7 +140,7 @@ const tools = [
       properties: {
         instruction: { type: 'string' },
         token: { type: 'string' },
-        receiverProof: { type: 'object' },
+        action: { type: 'object' },
       },
     },
   },
@@ -374,7 +374,7 @@ export function createMcpServer({
             actor,
             instruction: args.instruction,
             token: args.token,
-            receiverProof: args.receiverProof,
+            action: args.action,
           }))
           .then(
             (outcome) => ({ verified: outcome?.verified === true }),

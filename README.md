@@ -1141,3 +1141,37 @@ with `orca verify <change>`, never asserted from a committed file.
 ## Part of ANIMA
 
 Garden Hub is a companion tool of [ANIMA](https://github.com/rfcclub/anima), a multi-agent runtime with an issue-to-pull-request-to-merge workflow. It is usable on its own with any MCP-capable coding client.
+
+### Owner attribution (experimental, disabled by default)
+
+Ordinary messages remain unverified. No executor or live owner channel is
+enabled. The following interfaces are for an isolated, reviewed host only.
+
+1. Provision a single owner credential out of band. Pin its ID, COSE public
+   key, RP ID and HTTPS origin in an independent deployment policy
+   (`acceptCredential`). Require audited hardware protection and enrollment
+   evidence. User verification and single-device flags alone cannot prove
+   this. Synced or backup-eligible credentials are refused.
+2. In a protected Hub service, use `createAuthority` in
+   `tools/ghub-owner-relay.mjs` with a private persistent SQLite path,
+   Hub Ed25519 signing key, audience and receiver public key map. Bootstrap
+   with a short-lived SHA-256 digest of a random 32-byte base64url capability.
+   Call `enroll` locally once. No replacement or recovery API is exposed.
+3. Retain the result of `begin` server-side. Display `confirmation(pending)`
+   through `showConfirmation` in `tools/ghub-owner-confirm.mjs` on the pinned
+   owner origin. Only pass a successful assertion with the original pending
+   record to `issue`. Protect this route against framing, script injection
+   and cross-site submissions. Never log assertions, instructions, capabilities,
+   tokens or private keys.
+4. `listen` exposes only confirmation on ephemeral IPv4 loopback. Pin the
+   port via trusted configuration for `transport`. Under a separate receiver
+   principal, protect its own Ed25519 key and pin the Hub public key. Inject
+   `verifier(client, resolveAction)` as MCP's `ownerAttributionVerifier`.
+   Resolve the exact operation from trusted local state independently of the
+   sender. A positive result is attribution only. An executor must apply its
+   own policy and bind execution to that same immutable operation.
+
+Protect the ledger against deletion and rollback. A restored snapshot may
+revive spent grants. Disable verification and rotate trust before recovery.
+Lost responses require fresh authorization. Synthetic tests do not establish
+real device custody, host isolation or live owner acceptance.
