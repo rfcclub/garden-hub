@@ -1175,3 +1175,5 @@ Protect the ledger against deletion and rollback. A restored snapshot may
 revive spent grants. Disable verification and rotate trust before recovery.
 Lost responses require fresh authorization. Synthetic tests do not establish
 real device custody, host isolation or live owner acceptance.
+
+See `docs/owner-attribution-acceptance.md` for the separate hardware acceptance procedure and required evidence.
