@@ -1,5 +1,10 @@
 # Garden Hub 0.1.0
 
+This is a historical release-kit record, not a description of every feature in
+current development. The test observations below describe the kit exercised at
+that time; consult [README.md](README.md) and [INSTALL.md](INSTALL.md) for the
+current checkout. This record does not establish that a release was published.
+
 First installable release kit. This file is the release record: what the kit
 contains, what was tested, how to upgrade and roll back, and what is not
 shipped. It describes the artifacts this repository builds; it does not claim a
