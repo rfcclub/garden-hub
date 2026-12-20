@@ -503,6 +503,7 @@ test('SESSION-22: two sources using the same instance_id are two sessions', asyn
   const page = projectSessions({
     records, observedAt: iso(0), now: () => NOW,
     staleAfterSeconds: 12 * 3600, sources: ['claude', 'codex'],
+    sourceStatus: [{ id: 'claude', read: true }, { id: 'codex', read: true }],
   });
 
   assert.equal(page.sessions.length, 2, 'one row per (source, session), not one per identifier');
@@ -556,6 +557,7 @@ test('SESSION-24: the same source and identifier stay one session', async () => 
       { source: 'claude', instance_id: '1', type: 'SESSION_ENDED', event_id: 'b', ts: iso(-4 * 60_000) },
     ],
     observedAt: iso(0), now: () => NOW, sources: ['claude'],
+    sourceStatus: [{ id: 'claude', read: true }],
   });
   assert.equal(page.sessions.length, 1);
   assert.equal(page.sessions[0].state, 'done');
@@ -586,6 +588,7 @@ test('SESSION-26: a composite source declares its sources through read()', async
     read: () => ({
       observedAt: iso(0),
       sources: ['claude', 'codex'],
+      source_status: [{ id: 'claude', read: true }, { id: 'codex', read: true }],
       records: [
         { source: 'claude', instance_id: '1', type: 'HEARTBEAT', event_id: 'a', ts: iso(-2 * 60_000), runtime: 'claude' },
         { source: 'codex', instance_id: '1', type: 'BLOCKER_REPORTED', event_id: 'b', ts: iso(-540 * 60_000), runtime: 'codex' },
@@ -2013,4 +2016,95 @@ test('SESSION-140: a live card keeps its own age, never an older block’s (#167
   assert.equal(recordOnly.attention.kind, 'blocker');
   assert.equal(recordOnly.attention.since, iso(-168 * HOUR_MS),
     'the fix removes the loan, not the record’s own age');
+});
+
+test('SESSION-141: declared sources need a proven read status before the page certifies coverage', async () => {
+  const { readSessions } = await import('./ghub-sessions.mjs');
+  const page = (extra = {}) => readSessions({
+    now: () => NOW,
+    sessionSource: {
+      id: 'composite',
+      read: async () => ({
+        observedAt: iso(0),
+        sources: ['codex', 'reasonix'],
+        records: [{ source: 'codex', instance_id: 'one', ts: iso(-60_000), type: 'HEARTBEAT' }],
+        ...extra,
+      }),
+    },
+  });
+
+  const legacy = await page();
+  assert.deepEqual(legacy.sources, ['codex', 'composite', 'reasonix']);
+  assert.deepEqual(legacy.source_status, [
+    { id: 'codex', read: null }, { id: 'composite', read: true }, { id: 'reasonix', read: null },
+  ]);
+  assert.equal(legacy.complete, false, 'a declared source with no read status cannot be certified');
+  assert.ok(legacy.incomplete_reasons.includes('source-read-unknown'));
+
+  const partial = await page({
+    source_status: [{ id: 'codex', read: true }, { id: 'reasonix', read: false }],
+  });
+  assert.equal(partial.complete, false);
+  assert.ok(partial.incomplete_reasons.includes('source-read-failed'));
+  assert.equal(partial.source_status.find((entry) => entry.id === 'reasonix').read, false);
+
+  const read = await page({
+    source_status: [{ id: 'codex', read: true }, { id: 'reasonix', read: true }],
+  });
+  assert.equal(read.complete, true);
+  assert.deepEqual(read.incomplete_reasons, []);
+});
+
+test('SESSION-142: invalid, conflicting and undeclared statuses cannot certify coverage', async () => {
+  const { readSessions } = await import('./ghub-sessions.mjs');
+  const page = (extra = {}) => readSessions({
+    now: () => NOW,
+    sessionSource: {
+      id: 'composite',
+      read: async () => ({
+        observedAt: iso(0),
+        sources: ['codex', 'reasonix'],
+        records: [{ source: 'codex', instance_id: 'one', ts: iso(-60_000), type: 'HEARTBEAT' }],
+        ...extra,
+      }),
+    },
+  });
+
+  const result = await page({
+    source_status: [
+      { id: 'codex', read: true }, { id: 'reasonix', read: true },
+      { id: 'reasonix', read: false }, { id: 'other', read: true },
+    ],
+  });
+  assert.equal(result.complete, false);
+  assert.equal(result.source_status.find((entry) => entry.id === 'reasonix').read, null);
+  assert.ok(result.incomplete_reasons.includes('source-read-unknown'));
+  assert.equal(result.source_status.some((entry) => entry.id === 'other'), false);
+
+  const invalid = await page({
+    source_status: [
+      { id: 'codex', read: true }, { id: 'codex', read: true },
+      { id: 'reasonix', read: 'true' },
+    ],
+  });
+  assert.equal(invalid.source_status.find((entry) => entry.id === 'codex').read, true);
+  assert.equal(invalid.source_status.find((entry) => entry.id === 'reasonix').read, null);
+  assert.equal(invalid.complete, false);
+
+  const unavailable = await readSessions({
+    sessionSource: { id: 'broken', read: () => { throw new Error('offline'); } },
+  });
+  assert.equal(unavailable.source, 'unavailable');
+  assert.equal(unavailable.complete, false);
+  assert.equal(unavailable.source_status, undefined);
+
+  const single = await readSessions({
+    now: () => NOW,
+    sessionSource: {
+      id: 'event-log',
+      read: () => ({ observedAt: iso(0), records: [{ instance_id: 'one', type: 'HEARTBEAT', ts: iso(-60_000) }] }),
+    },
+  });
+  assert.deepEqual(single.source_status, [{ id: 'event-log', read: true }]);
+  assert.equal(single.complete, true);
 });

@@ -650,6 +650,7 @@ export function projectSessions({
   unreadable = 0,
   windowed = false,
   sources = null,
+  sourceStatus = null,
   declaredSessions = null,
 } = {}) {
   const clock = clockMillis(now);
@@ -669,6 +670,27 @@ export function projectSessions({
   for (const label of Array.isArray(sources) ? sources : []) {
     if (isSourceLabel(label)) declaredSources.add(label);
   }
+
+  // A composite probe reports per-source coverage as `source_status: [{ id, read }]` (#166).
+  // A declared source without a boolean `read` is unknown, conflicting duplicate reports are
+  // unknown, and the adapter's own successful read is always true; an undeclared status id
+  // is ignored. An unproven or failed source read makes the page incomplete rather than
+  // letting it certify a source it never actually reached.
+  const readStatus = new Map();
+  for (const entry of Array.isArray(sourceStatus) ? sourceStatus : []) {
+    if (!entry || typeof entry !== 'object') continue;
+    const id = entry.id;
+    if (typeof id !== 'string' || !declaredSources.has(id) || id === adapterId) continue;
+    const value = typeof entry.read === 'boolean' ? entry.read : null;
+    if (!readStatus.has(id)) readStatus.set(id, value);
+    else if (readStatus.get(id) !== value) readStatus.set(id, null);
+  }
+  const sourceStatuses = [...declaredSources].sort().map((id) => ({
+    id,
+    read: id === adapterId ? true : (readStatus.get(id) ?? null),
+  }));
+  if (sourceStatuses.some((entry) => entry.read === null)) reasons.push('source-read-unknown');
+  if (sourceStatuses.some((entry) => entry.read === false)) reasons.push('source-read-failed');
 
   const bySession = new Map();
   const unidentified = [];
@@ -1141,6 +1163,7 @@ export function projectSessions({
     // itself, and a composite one names the adapters that contributed. A client
     // reading a row's `provenance.source` can check it against this list.
     sources: [...declaredSources].sort(),
+    source_status: sourceStatuses,
     observed_at: isoOrNull(observedMs),
     complete,
     incomplete_reasons: incompleteReasons,
@@ -1200,6 +1223,7 @@ export async function readSessions({ sessionSource, now = new Date(), staleAfter
       // A composite source names the adapters whose records it carries. A
       // source that declares nothing keeps slice 1's single-source behaviour.
       sources: Array.isArray(answer.sources) ? answer.sources : null,
+      sourceStatus: Array.isArray(answer.source_status) ? answer.source_status : null,
       unreadable: Number.isSafeInteger(answer.unreadable) ? answer.unreadable : 0,
       windowed: answer.windowed === true,
       // A probe may also declare the sessions it has attached. Absent means the

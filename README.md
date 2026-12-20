@@ -552,6 +552,15 @@ for is reported at page level as `sources`; a single-source projection is
 `[adapterId]`. The page's own adapter id is always declared, so a source that
 carries no per-record `source` keeps the single-source behaviour unchanged.
 
+A composite `read()` reports `source_status: [{ id, read }]` for each declared
+source: `read: true` means that source was read successfully (including an
+empty read), `false` means the read failed, and missing or invalid values are
+unknown (`null` on the page). Conflicting duplicate statuses are unknown;
+undeclared status IDs are ignored. The adapter's own successful `read()` is
+reported as `true`. Missing legacy statuses make the page incomplete with
+`source-read-unknown`; a failed read adds `source-read-failed`. Unavailable
+responses omit `sources` and `source_status`.
+
 `provenance` carries the `source`, a `kind` of `reported` or `observed`, the
 `observed_at` time and whether the observation is `complete`. Honest degradation
 is the rule:
