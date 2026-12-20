@@ -253,6 +253,12 @@ test('DASH-006: the page and its assets are served with a restrictive policy', a
     assert.equal(style.status, 200);
     assert.match(style.headers['content-type'], /^text\/css/);
 
+    const favicon = await get(socketPath, '/favicon.svg');
+    assert.equal(favicon.status, 200);
+    assert.match(favicon.headers['content-type'], /^image\/svg\+xml/);
+    assert.match(favicon.body, /<svg[^>]*viewBox/);
+    assert.match(page.body, /<link rel="icon"[^>]*href="\/favicon\.svg"/);
+
     for (const name of ['index.html', 'app.js', 'styles.css']) {
       const text = readFileSync(join(DASHBOARD_DIR, name), 'utf8');
       for (const secret of [SECRET_AGENT, SECRET_PROJECT, SECRET_REPO, 'sqlite']) {
