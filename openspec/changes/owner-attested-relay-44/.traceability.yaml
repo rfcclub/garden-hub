@@ -62,3 +62,15 @@ scenarios:
   - scenario: verified-owner-authorization-first-enrollment-has-at-most-one-winner
     test: tests/owner-attested-relay-44/orca.test.ts
     assertion: first enrollment has one winner
+  - scenario: follow-up-189-owner-cancellation-yields-no-token
+    test: tests/owner-attested-relay-44/orca.test.ts
+    assertion: owner cancellation or a failed prompt yields no assertion and no token
+  - scenario: follow-up-189-unavailable-credential-policy-never-issues
+    test: tests/owner-attested-relay-44/orca.test.ts
+    assertion: an unavailable or non-affirmative credential policy never confirms or issues
+  - scenario: follow-up-189-action-downgrade-is-rejected
+    test: tests/owner-attested-relay-44/orca.test.ts
+    assertion: a token cannot be downgraded or redirected to a weaker action
+  - scenario: follow-up-189-diagnostics-are-redacted
+    test: tests/owner-attested-relay-44/orca.test.ts
+    assertion: failure paths return no detail and print no secrets
