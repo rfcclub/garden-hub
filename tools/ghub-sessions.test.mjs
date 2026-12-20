@@ -234,7 +234,7 @@ test('SESSION-6: harness labels are neutral without an allowlist entry', async (
 });
 
 test('SESSION-7: no prompt, transcript, payload or path crosses the boundary', async () => {
-  const secret = '/Users/example/private/transcript.txt';
+  const secret = '/private/fixture/transcript.txt';
   const dir = eventsDir([
     event({
       type: 'SESSION_STARTED', ts: iso(-5 * 60_000), instance_id: 'run-e',
@@ -566,7 +566,7 @@ test('SESSION-24: the same source and identifier stay one session', async () => 
 
 test('SESSION-25: a source label that is not a label cannot cross the boundary', async () => {
   const { projectSessions } = await import('./ghub-sessions.mjs');
-  const unwearable = '/Users/example/private/transcript.txt';
+  const unwearable = '/private/fixture/transcript.txt';
   const page = projectSessions({
     records: [
       { source: unwearable, instance_id: '1', type: 'HEARTBEAT', event_id: 'a', ts: iso(-2 * 60_000) },

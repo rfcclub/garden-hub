@@ -291,24 +291,24 @@ test('RELEASE-9: dash-leading and non-ASCII tracked names are archived, not inte
     // A tracked file whose name looks like a tar option must be a member, never
     // an option (GNU tar would even run --checkpoint-action at build time).
     writeFileSync(join(workdir, '--exclude=README.md'), 'dash');
-    writeFileSync(join(workdir, 'unié.txt'), 'unicode');
+    writeFileSync(join(workdir, 'uni\u00e9.txt'), 'unicode');
     initGitRepo(workdir);
 
     const result = buildReleaseKit({ workdir, version: '0.1.0' });
     const manifest = JSON.parse(readFileSync(result.manifestPath, 'utf8'));
     const paths = manifest.files.map((f) => f.path);
     assert.ok(paths.includes('--exclude=README.md'), 'dash-leading file must be in the manifest');
-    assert.ok(paths.includes('unié.txt'), 'non-ASCII file must be in the manifest by its real name');
+    assert.ok(paths.includes('uni\u00e9.txt'), 'non-ASCII file must be in the manifest by its real name');
 
     // Inspect the raw tar bytes: `tar -tzf` escapes non-ASCII names for the
     // terminal, so a listing-based check would hide a mangled member name.
     const rawTar = execFileSync('gzip', ['-dc'], { input: readFileSync(result.tarPath), maxBuffer: 1024 * 1024 * 1024 });
     assert.ok(rawTar.includes(Buffer.from('--exclude=README.md')), 'dash-leading file must be in the archive');
-    assert.ok(rawTar.includes(Buffer.from('unié.txt', 'utf8')), 'non-ASCII file must be in the archive by its real name');
+    assert.ok(rawTar.includes(Buffer.from('uni\u00e9.txt', 'utf8')), 'non-ASCII file must be in the archive by its real name');
 
-    execFileSync('tar', ['-xzf', result.tarPath, '-C', extractDir, '--', 'README.md', '--exclude=README.md', 'unié.txt']);
+    execFileSync('tar', ['-xzf', result.tarPath, '-C', extractDir, '--', 'README.md', '--exclude=README.md', 'uni\u00e9.txt']);
     assert.equal(readFileSync(join(extractDir, 'README.md'), 'utf8'), 'ok', 'README.md must not be excluded');
-    assert.equal(readFileSync(join(extractDir, 'unié.txt'), 'utf8'), 'unicode');
+    assert.equal(readFileSync(join(extractDir, 'uni\u00e9.txt'), 'utf8'), 'unicode');
   } finally {
     execSync(`rm -rf ${JSON.stringify(workdir)} ${JSON.stringify(extractDir)}`, { stdio: 'ignore' });
   }

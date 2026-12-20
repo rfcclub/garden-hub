@@ -22,7 +22,7 @@
 //     linked worktree. Each lane declares its own identity without
 //     `extensions.worktreeConfig`, so this works on a checkout that has never
 //     been reconfigured.
-//   - A `...@users.noreply.github.com` address must carry a *numeric* app id.
+//   - A GitHub noreply address must carry a *numeric* app id.
 //     A check that matched only the `+<slug>[bot]@users.noreply.github.com`
 //     suffix let a wrong uid through, so the number is part of the comparison,
 //     not decoration.

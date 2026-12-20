@@ -4,3 +4,6 @@ node_modules/
 
 .orca-verify.json
 .orca-red.json
+
+openspec/changes/**/.harness/
+openspec/changes/**/self-check.md
