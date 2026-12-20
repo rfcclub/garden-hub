@@ -606,6 +606,51 @@ test('an active control becomes uncertain on readiness loss and is not replayed 
   assert.deepEqual(runtime.calls.map(([command]) => command), ['compact', 'wrapup']);
 });
 
+test('readiness-loss diagnostics carry bounded causes and do not leak input or worker state', async () => {
+  const diagnostics = [];
+  const runtime = scriptedRuntime({ compact: () => new Promise(() => {}) });
+  const { controller } = controls({ run: runtime, channel: { onDiagnostic: (event) => diagnostics.push(event) } });
+
+  for (const cause of ['worker-exited', 'probe-failed', 'transport-unavailable']) {
+    const active = ask(controller, '/compact');
+    controller.observeChannelReadiness('failed', { cause, detail: `${cause} detail` });
+    assert.deepEqual(diagnostics.at(-1), {
+      event: 'channel-readiness-lost',
+      from: 'ready',
+      to: 'failed',
+      cause,
+      activeControl: 'compact',
+      persistence: 'recorded',
+      inputStatus: 'uncertain',
+    });
+    controller.observeChannelReadiness('ready');
+    assert.deepEqual(diagnostics.at(-1), {
+      event: 'channel-readiness-restored',
+      from: 'failed',
+      to: 'ready',
+      cause: 'ready-observed',
+      activeControl: null,
+      persistence: 'not-needed',
+      inputStatus: 'uncertain',
+    });
+    assert.equal((await active).status, 'uncertain');
+  }
+
+  controller.observeChannelReadiness('failed', { cause: 'worker-exited', detail: 'final' });
+  controller.observeChannelReadiness('ready');
+  assert.deepEqual(diagnostics.at(-1), {
+    event: 'channel-readiness-restored',
+    from: 'failed',
+    to: 'ready',
+    cause: 'ready-observed',
+    activeControl: null,
+    persistence: 'not-needed',
+    inputStatus: 'uncertain',
+  });
+
+  assert.doesNotMatch(JSON.stringify(diagnostics), /detail|operator-1|private-chat-1|conv-1/);
+});
+
 test('late results cannot change the selected model or start a summary follow-up after readiness loss', async () => {
   let finishModel;
   let finishWrapUp;
