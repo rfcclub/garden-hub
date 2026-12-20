@@ -24,6 +24,30 @@ merge pull requests.
   [`dashboard/`](../dashboard/): HTTP server and browser UI. Dashboard mail,
   GitHub projections, sessions and transport have separate `tools/ghub-*.mjs`
   modules.
+- [`tools/ghub-assignments.mjs`](../tools/ghub-assignments.mjs) and
+  [`tools/ghub-assignment-api.mjs`](../tools/ghub-assignment-api.mjs): durable
+  records of work handed to an agent and the reports on it. They record who was
+  given what and when; they never dispatch work. The API module is the
+  authenticated HTTP boundary for configured identities (assignment writes and
+  the `/api/assignments`, `/api/agents` and `/api/roster` surfaces); reads are
+  open on loopback and writes require authentication.
+- [`tools/ghub-dashboard-mail.mjs`](../tools/ghub-dashboard-mail.mjs) over
+  [`tools/ghub-mcp-store.mjs`](../tools/ghub-mcp-store.mjs): owner inbox and chat
+  service and the mail store shared with the collaboration MCP, including
+  command-id idempotency and receipt storage.
+- [`tools/ghub-transport.mjs`](../tools/ghub-transport.mjs) and
+  [`tools/ghub-transport-host.mjs`](../tools/ghub-transport-host.mjs),
+  [`ghub-transport-acp.mjs`](../tools/ghub-transport-acp.mjs),
+  [`ghub-transport-policy.mjs`](../tools/ghub-transport-policy.mjs) and
+  [`ghub-transport-harness.mjs`](../tools/ghub-transport-harness.mjs): the
+  harness transport seam, its authenticated host, the ACP adapter, the
+  deterministic refusal policy and the production transport-peer owner. When a
+  command type is enabled and an adapter is configured, these modules request
+  session actions and write receipts.
+- [`tools/ghub-sessions.mjs`](../tools/ghub-sessions.mjs) and
+  [`tools/ghub-agents.mjs`](../tools/ghub-agents.mjs): read-only session list
+  and agent status views for the dashboard; they observe sources and never
+  start, stop, answer or resume a session.
 - [`extensions/garden-hub-wake.mjs`](../extensions/garden-hub-wake.mjs):
   opt-in client wake bridge; see the [wake protocol](channel-wake.md).
 - [`tools/release-kit.mjs`](../tools/release-kit.mjs): release-kit builder;
