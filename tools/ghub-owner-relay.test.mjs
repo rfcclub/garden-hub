@@ -128,7 +128,7 @@ async function fixture(t) {
     now: config.now, exchange: wire => a.confirm(wire) };
   const begin = () => a.begin({ ...request, authorization: id(), expires: 1060 });
   const issue = p => a.issue(p, assertion(owner, p.challenge));
-  return { a, relay, client, config, owner, begin, issue, advance: () => { now = 1060; } };
+  return { a, relay, client, config, cap, credential, owner, begin, issue, advance: () => { now = 1060; } };
 }
 
 test('owner assertion binds the displayed command and is consumed once', async t => {
@@ -287,4 +287,40 @@ test('offline timeout and failed ledger writes never confirm attribution', async
     assert.equal(await relay.verify(client, input), true);
     assert.equal(await relay.verify(client, input), false);
   } finally { db.close(); }
+});
+
+test('first enrollment admits one authorized process and rejects impostors', async t => {
+  const { config, cap, credential, relay } = await fixture(t);
+  const path = config.path + '.race';
+  const child = `
+    import { createAuthority } from './tools/ghub-owner-relay.mjs';
+    import { generateKeyPairSync } from 'node:crypto';
+    const p = JSON.parse(await new Response(process.stdin).text());
+    const keys = generateKeyPairSync('ed25519');
+    const a = createAuthority({ ...p, key: keys.privateKey, now: () => 1000,
+      receivers: new Map([['worker', keys.publicKey]]),
+      acceptCredential: record => record.id === p.pin.id && record.publicKey === p.pin.publicKey });
+    console.log(a.enroll(p.cap, p.candidate));
+    a.close();
+  `;
+  async function enroll(capability, candidate) {
+    const proc = spawn(process.execPath, ['--input-type=module', '-e', child],
+      { cwd: new URL('../', import.meta.url) });
+    const done = once(proc, 'close');
+    proc.stdin.end(JSON.stringify({ path, origin, rpID, audience: config.audience,
+      bootstrap: config.bootstrap, cap: capability, pin: credential, candidate }));
+    const output = await new Response(proc.stdout).text();
+    assert.equal((await done)[0], 0);
+    return output.trim();
+  }
+  const results = await Promise.all([enroll(id(), credential),
+    enroll(cap, { ...credential, publicKey: id() }), enroll(cap, credential), enroll(cap, credential)]);
+  assert.deepEqual(results.slice(0, 2), ['false', 'false']);
+  assert.deepEqual(results.slice(2).sort(), ['false', 'true']);
+  const reopened = relay.createAuthority({ ...config, path });
+  try {
+    assert.equal(reopened.enroll(cap, credential), false);
+    const pending = reopened.begin({ ...request, authorization: id(), expires: 1060 });
+    assert.equal(reopened.confirmation(pending).options.allowCredentials[0].id, credential.id);
+  } finally { reopened.close(); }
 });

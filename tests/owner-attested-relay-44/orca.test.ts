@@ -29,3 +29,4 @@ test('protected owner view displays exact pending details and requires a verifie
 test('missing deployment evidence disables issuance even with a valid assertion', () => runCase('missing deployment evidence disables issuance even with a valid assertion'));
 test('receiver requires an independently resolved matching operation', () => runCase('receiver requires an independently resolved matching operation'));
 test('failed confirmation stays unverified', () => runCase('offline timeout and failed ledger writes never confirm attribution'), 15000);
+test('first enrollment has one winner', () => runCase('first enrollment admits one authorized process and rejects impostors'), 15000);
