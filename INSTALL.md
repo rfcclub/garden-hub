@@ -20,8 +20,8 @@ It does **not** install an HTTP service, daemon, or hosted endpoint.
 
 Do not assume these files have been published to npm.
 
-The optional read-only dashboard is configured separately as described in the
-[dashboard guide](README.md#dashboard). Its first run is a single `node` command
+The optional dashboard, which is not exclusively read-only, is configured
+separately as described in the [dashboard guide](README.md#dashboard). Its first run is a single `node` command
 against a permanent checkout with no `npm install` or build; its
 [first-run section](README.md#first-run-on-a-clean-install) names the
 prerequisites, the ready line, the health check, and how to recover from a
@@ -35,9 +35,10 @@ installer adds none of its own; it installs the work database and the dashboard
 access token only when you name them, as described under
 [Dashboard service](README.md#dashboard-service).
 
-> Version 0.1.0 is the first installable release. Its release record — supported
-> platforms, what was tested, upgrade, rollback, and known limitations — is in
-> [RELEASES.md](RELEASES.md).
+> Version 0.1.0 is the historical first installable release kit. Its release
+> record — supported platforms, what was tested, upgrade, rollback, and known
+> limitations — is in [RELEASES.md](RELEASES.md); that record does not establish
+> that a release was published.
 
 ## 1. Prepare
 
