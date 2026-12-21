@@ -2127,6 +2127,24 @@ test('SESSION-143: partial adapter reads retain rows without certifying coverage
     if (!expected) assert.ok(page.incomplete_reasons.includes(
       expected === false ? 'source-read-failed' : 'source-read-unknown'));
   }
+  // The adapter owns its flag even when a child report contradicts it.
+  for (const [read, child] of [[false, true], [true, true], [true, false]]) {
+    const page = await readSessions({
+      now: () => NOW,
+      sessionSource: {
+        id: 'codex',
+        read: () => ({
+          read, observedAt: iso(0), sources: ['reasonix'],
+          records: [{ instance_id: 'one', source: 'reasonix', type: 'HEARTBEAT', ts: iso(-60_000) }],
+          source_status: [{ id: 'codex', read: !read }, { id: 'reasonix', read: child }],
+        }),
+      },
+    });
+    assert.deepEqual(page.source_status, [{ id: 'codex', read }, { id: 'reasonix', read: child }]);
+    assert.equal(page.sessions.length, 1);
+    assert.equal(page.complete, read && child);
+    assert.equal(page.incomplete_reasons.includes('source-read-failed'), !(read && child));
+  }
 });
 
 test('SESSION-144: wrapped partial reads preserve coverage and rows', async () => {
