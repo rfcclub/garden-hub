@@ -266,3 +266,46 @@ test('recorded work refreshes with the queue and stops after pagehide', async ()
     assert.equal(calls, 2);
   } finally { dom.window.close(); }
 });
+
+function openOrders(page) {
+  return openDom(url => new URL(String(url)).pathname === '/api/work-orders' ? reply(page) : defaults(url));
+}
+
+test('Floor separates current orders from finished work', async () => {
+  const orders = ['implement', 'review', 'resolve-review', 'review'].map((kind, i) => ({
+    kind, state: ['open', 'claimed', 'waiting', 'done'][i], open: i !== 3,
+    order_id: 'order-' + i, repository: repo, issue: 12, assignee: 'agent-' + i,
+    claimed_at: i === 1 ? time : null, updated_at: time, review_round: null, pull_request: null,
+  }));
+  const { dom, doc } = openOrders({ source: 'available', observed_at: time, orders, truncated: false });
+  try {
+    await waitFor(() => text(doc, 'workload-groups').includes('agent-1'), 'work orders');
+    assert.match(text(doc, 'working-orders'), /Working lane.*2.*agent-0.*waiting.*agent-2/s);
+    assert.match(text(doc, 'review-orders'), /Review lane.*1.*claimed.*agent-1/s);
+    assert.doesNotMatch(text(doc, 'review-orders'), /agent-3|since/);
+    assert.match(doc.querySelector('#workload-groups details:not([open])').textContent, /agent-3/);
+    assert.ok(doc.querySelector('#workload-heading').compareDocumentPosition(doc.querySelector('#overview-heading')) & 4);
+  } finally { dom.window.close(); }
+});
+
+test('Floor missing orders do not imply zero work', async () => {
+  const { dom, doc } = openOrders({ source: 'unavailable' });
+  try {
+    await waitFor(() => /unavailable/.test(text(doc, 'workload-status')), 'missing orders');
+    assert.equal(text(doc, 'workload-groups'), '');
+  } finally { dom.window.close(); }
+});
+
+test('Floor keeps long lanes compact without losing orders', async () => {
+  const orders = Array.from({ length: 6 }, (_, i) => ({
+    kind: 'implement', state: 'open', open: true, order_id: 'job-' + i,
+    repository: repo, issue: i + 1, review_round: null, pull_request: null,
+  }));
+  const { dom, doc } = openOrders({ source: 'available', observed_at: time, orders, truncated: false });
+  try {
+    await waitFor(() => text(doc, 'workload-groups').includes('job-5'), 'long lane');
+    assert.equal(doc.querySelectorAll('#working-orders > .overview-work-list > .overview-work-item').length, 4);
+    assert.equal(doc.querySelectorAll('#working-orders details:not([open]) .overview-work-item').length, 2);
+    assert.match(text(doc, 'review-orders'), /Review lane \(0\)/);
+  } finally { dom.window.close(); }
+});

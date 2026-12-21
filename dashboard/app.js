@@ -512,22 +512,29 @@
   function renderWorkload(page) {
     const groups = $('#workload-groups'), status = $('#workload-status');
     groups.replaceChildren();
-    const byState = new Map();
+    const working = [], reviews = [], finished = [];
     for (const order of page.orders) {
-      if (!byState.has(order.state)) byState.set(order.state, []);
-      byState.get(order.state).push(order);
+      if (typeof order.open !== 'boolean') throw new Error('Missing order status');
+      if (!order.open) finished.push(order);
+      else if (order.kind === 'review') reviews.push(order);
+      else working.push(order);
     }
     const nowMs = Date.parse(page.observed_at) || Date.now();
-    for (const [name, orders] of byState) {
-      const section = element('section'); section.append(element('h3', `${name} (${orders.length})`));
+    function lane(id, title, orders, history = false) {
+      const section = element(history ? 'details' : 'section');
+      section.id = id;
+      section.append(element(history ? 'summary' : 'h3', `${title} (${orders.length})`));
+      if (!orders.length) section.append(element('p', 'No open orders', 'meta'));
       const list = element('div', undefined, 'overview-work-list');
+      const overflow = element('div', undefined, 'overview-work-list');
+      const visible = history ? orders.length : 4;
       for (const order of orders) {
         const row = element('div', undefined, 'overview-work-item');
         const where = order.repository_withheld ? 'Repository withheld' : order.repository;
         const target = order.issue !== null ? ` #${order.issue}` : '';
-        row.append(element('span', `${order.kind || 'order'} · ${where}${target} · ${order.order_id}`));
+        row.append(element('span', `${order.state} · ${order.kind || 'order'} · ${where}${target} · ${order.order_id}`));
         const bits = [];
-        bits.push(order.assignee ? `held by ${order.assignee}` + (order.claimed_at ? ` since ${formatTime(order.claimed_at)}` : '') : 'no assignee');
+        bits.push(order.assignee || 'no assignee');
         if (order.review_round !== null) bits.push(`review round ${order.review_round}`);
         if (order.pull_request === null) bits.push('no pull request');
         else bits.push(`pull request #${order.pull_request}`);
@@ -537,11 +544,19 @@
         if (order.pull_request_url) {
           const a = element('a', 'Pull request'); a.href = order.pull_request_url; a.rel = 'noopener noreferrer'; row.append(' ', a);
         }
-        list.append(row);
+        (list.childElementCount < visible ? list : overflow).append(row);
       }
-      section.append(list); groups.append(section);
+      section.append(list);
+      if (overflow.childElementCount) {
+        const more = element('details');
+        more.append(element('summary', `Show ${overflow.childElementCount} more orders`), overflow);
+        section.append(more);
+      }
+      groups.append(section);
     }
-    if (!page.orders.length) groups.append(element('p', 'No work orders recorded.', 'meta'));
+    lane('working-orders', 'Working lane', working);
+    lane('review-orders', 'Review lane', reviews);
+    if (finished.length) lane('finished-orders', 'Finished orders shown', finished, true);
     status.textContent = 'Work orders read ' + (formatTime(page.observed_at) || 'at an unknown time') +
       '; open work first.' + (page.truncated ? ' Incomplete: some finished work is not shown. All open work is listed.' : '');
   }
