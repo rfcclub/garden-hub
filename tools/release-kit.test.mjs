@@ -140,7 +140,7 @@ test('RELEASE-4: buildReleaseKit produces reproducible artifacts across a second
     // The executable bit must survive extraction from the tarball.
     const extractDir = join(saved, 'extract');
     mkdirSync(extractDir, { recursive: true });
-    execFileSync('tar', ['-xzf', second.tarPath, '-C', extractDir, 'run.sh']);
+    execFileSync('tar', ['-xpzf', second.tarPath, '-C', extractDir, 'run.sh']);
     assert.equal(statSync(join(extractDir, 'run.sh')).mode & 0o777, 0o755, 'run.sh must extract as 0755');
   } finally {
     execSync(`rm -rf ${JSON.stringify(workdir)} ${JSON.stringify(saved)}`, { stdio: 'ignore' });
@@ -274,7 +274,7 @@ test('RELEASE-8: staged modes come from the git index, not the worktree or umask
 
     const extractDir = join(workdir, '.extract');
     mkdirSync(extractDir, { recursive: true });
-    execFileSync('tar', ['-xzf', second.tarPath, '-C', extractDir, 'run.sh', 'plain.txt']);
+    execFileSync('tar', ['-xpzf', second.tarPath, '-C', extractDir, 'run.sh', 'plain.txt']);
     assert.equal(statSync(join(extractDir, 'run.sh')).mode & 0o777, 0o755, 'indexed 100755 must extract as 0755');
     assert.equal(statSync(join(extractDir, 'plain.txt')).mode & 0o777, 0o644, 'indexed 100644 must extract as 0644');
   } finally {
