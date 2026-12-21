@@ -21,3 +21,4 @@ function runCase(name: string) {
 test('partial read preserves rows', () => runCase('SESSION-143: partial adapter reads retain rows without certifying coverage'));
 test('wrapped partial read', () => runCase('SESSION-144: wrapped partial reads preserve coverage and rows'));
 test('four adapter identities', () => runCase('SESSION-145: identical local IDs survive composition across four adapters'));
+test('nested coverage', () => runCase('SESSION-146: composition preserves nested coverage without overriding another adapter'));

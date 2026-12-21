@@ -10,3 +10,6 @@ The projection SHALL preserve failed and unknown adapter reads.
 #### Scenario: Identical session IDs across adapters
 - WHEN four independent adapters report the same local ID
 - THEN retain four source-qualified sessions and independent read coverage.
+#### Scenario: Nested coverage
+- WHEN a leaf declares a child source
+- THEN preserve failed or unknown coverage and reject collisions with host source IDs.

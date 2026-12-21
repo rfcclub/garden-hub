@@ -8,3 +8,6 @@ scenarios:
   - scenario: adapter-coverage-identical-session-ids-across-adapters
     test: tests/session-read-89/orca.test.ts
     assertion: four adapter identities
+  - scenario: adapter-coverage-nested-coverage
+    test: tests/session-read-89/orca.test.ts
+    assertion: nested coverage

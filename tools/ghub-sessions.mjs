@@ -1356,7 +1356,7 @@ export function createCompositeSessionSource(sources) {
     async read() {
       const ids = [...adapters.keys()];
       const answers = await Promise.all([...adapters.values()].map(readLeaf));
-      const result = { sources: ids, source_status: [], records: [], sessions: [], unreadable: 0, windowed: false };
+      const result = { sources: [...ids], source_status: [], records: [], sessions: [], unreadable: 0, windowed: false };
       let oldest = Infinity;
       for (const [index, id] of ids.entries()) {
         const answer = answers[index];
@@ -1369,6 +1369,29 @@ export function createCompositeSessionSource(sources) {
         let read = Object.hasOwn(flag, 'read') ? flag.read : true;
         if (Number.isFinite(time)) oldest = Math.min(oldest, time);
         else if (read === true) read = null;
+        // Preserve nested coverage without letting a leaf speak for a configured peer.
+        const children = new Set(Array.isArray(answer.sources) ? answer.sources.filter(isSourceLabel) : []);
+        children.delete(id);
+        for (const child of children) {
+          if (child === 'composite' || adapters.has(child)) {
+            result.unreadable++;
+            read = false;
+            continue;
+          }
+          result.sources.push(child);
+        }
+        const reported = new Set();
+        for (const entry of Array.isArray(answer.source_status) ? answer.source_status : []) {
+          if (children.has(entry?.id) && entry.id !== 'composite' && !adapters.has(entry.id)) {
+            reported.add(entry.id);
+            result.source_status.push({ id: entry.id, read: entry.read });
+          }
+        }
+        for (const child of children) {
+          if (!reported.has(child) && child !== 'composite' && !adapters.has(child)) {
+            result.source_status.push({ id: child, read: null });
+          }
+        }
         for (const key of ['records', 'sessions']) {
           const rows = answer[key];
           if (rows === undefined) continue;
