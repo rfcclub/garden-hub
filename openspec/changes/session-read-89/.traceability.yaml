@@ -1,0 +1,4 @@
+scenarios:
+  - scenario: adapter-coverage-partial-read
+    test: tests/session-read-89/orca.test.ts
+    assertion: partial read preserves rows

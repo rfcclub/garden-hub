@@ -1,0 +1,1 @@
+- [x] 1.1 Exercise readSessions with false, invalid and true flags, then pass adapterRead into projectSessions and check retained rows.
