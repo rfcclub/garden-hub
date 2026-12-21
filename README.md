@@ -552,14 +552,20 @@ for is reported at page level as `sources`; a single-source projection is
 `[adapterId]`. The page's own adapter id is always declared, so a source that
 carries no per-record `source` keeps the single-source behaviour unchanged.
 
-A composite `read()` reports `source_status: [{ id, read }]` for each declared
-source: `read: true` means that source was read successfully (including an
-empty read), `false` means the read failed, and missing or invalid values are
-unknown (`null` on the page). Conflicting duplicate statuses are unknown;
-undeclared status IDs are ignored. The adapter's own successful `read()` is
-reported as `true`. Missing legacy statuses make the page incomplete with
-`source-read-unknown`; a failed read adds `source-read-failed`. Unavailable
-responses omit `sources` and `source_status`.
+The result of `read()` can include a top-level `read` flag for the adapter
+itself. A successful read, including an empty result, uses `true`. For
+compatibility, omitting the flag also counts as success. An explicit `false`
+marks the read as failed. Any other value, including `null` or the string
+`"false"`, means the adapter's coverage is unknown.
+
+A composite adapter reports each declared child in `source_status: [{ id, read }]`.
+A missing, invalid or conflicting child status means unknown. Entries for
+undeclared IDs or the adapter's own ID are ignored.
+
+Failed and unknown reads preserve valid session rows but set `complete: false`.
+A failed read adds `source-read-failed` to `incomplete_reasons`. An unknown
+read adds `source-read-unknown` and appears as `read: null` in the page's
+`source_status`. Unavailable responses omit `sources` and `source_status`.
 
 `provenance` carries the `source`, a `kind` of `reported` or `observed`, the
 `observed_at` time and whether the observation is `complete`. Honest degradation

@@ -219,6 +219,7 @@ export function createEventLogSessionSource({ dir, read = null, windowBytes = 10
       }
       return {
         observedAt: stamp(),
+        ...readCoverage(answer),
         records: Array.isArray(answer?.records) ? answer.records : [],
         unreadable: Number.isSafeInteger(answer?.unreadable) && answer.unreadable > 0 ? answer.unreadable : 0,
         // A window that left bytes unread is reported, never absorbed: the
@@ -258,6 +259,11 @@ export function createAntigravitySessionSource({ read = null, now = null, id = '
   };
 }
 
+function readCoverage(answer) {
+  if (!answer || !Object.hasOwn(answer, 'read')) return {};
+  return { read: typeof answer.read === 'boolean' ? answer.read : null };
+}
+
 function bound_(records, observedAt, limit, answer) {
   const over = records.length > limit;
   const kept = over
@@ -267,6 +273,7 @@ function bound_(records, observedAt, limit, answer) {
     : records;
   const out = {
     observedAt,
+    ...readCoverage(answer),
     records: kept,
     unreadable: Number.isSafeInteger(answer.unreadable) && answer.unreadable > 0 ? answer.unreadable : 0,
     windowed: over || answer.windowed === true,
@@ -698,6 +705,7 @@ export function projectSessions({
   windowed = false,
   sources = null,
   sourceStatus = null,
+  adapterRead = true,
   declaredSessions = null,
 } = {}) {
   const clock = clockMillis(now);
@@ -720,7 +728,7 @@ export function projectSessions({
 
   // A composite probe reports per-source coverage as `source_status: [{ id, read }]` (#166).
   // A declared source without a boolean `read` is unknown, conflicting duplicate reports are
-  // unknown, and the adapter's own successful read is always true; an undeclared status id
+  // unknown, and the adapter reports its own coverage separately; an undeclared status id
   // is ignored. An unproven or failed source read makes the page incomplete rather than
   // letting it certify a source it never actually reached.
   const readStatus = new Map();
@@ -734,7 +742,7 @@ export function projectSessions({
   }
   const sourceStatuses = [...declaredSources].sort().map((id) => ({
     id,
-    read: id === adapterId ? true : (readStatus.get(id) ?? null),
+    read: id === adapterId ? adapterRead : (readStatus.get(id) ?? null),
   }));
   if (sourceStatuses.some((entry) => entry.read === null)) reasons.push('source-read-unknown');
   if (sourceStatuses.some((entry) => entry.read === false)) reasons.push('source-read-failed');
@@ -1270,6 +1278,8 @@ export async function readSessions({ sessionSource, now = new Date(), staleAfter
       // A composite source names the adapters whose records it carries. A
       // source that declares nothing keeps slice 1's single-source behaviour.
       sources: Array.isArray(answer.sources) ? answer.sources : null,
+      adapterRead: !Object.hasOwn(answer, 'read') || answer.read === true
+        ? true : answer.read === false ? false : null,
       sourceStatus: Array.isArray(answer.source_status) ? answer.source_status : null,
       unreadable: Number.isSafeInteger(answer.unreadable) ? answer.unreadable : 0,
       windowed: answer.windowed === true,

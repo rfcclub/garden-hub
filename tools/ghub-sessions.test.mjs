@@ -2108,3 +2108,39 @@ test('SESSION-142: invalid, conflicting and undeclared statuses cannot certify c
   assert.deepEqual(single.source_status, [{ id: 'event-log', read: true }]);
   assert.equal(single.complete, true);
 });
+
+test('SESSION-143: partial adapter reads retain rows without certifying coverage', async () => {
+  const { readSessions } = await import('./ghub-sessions.mjs');
+  for (const [read, expected] of [[false, false], ['false', null], [true, true]]) {
+    const page = await readSessions({
+      now: () => NOW,
+      sessionSource: {
+        id: 'reasonix',
+        read: () => ({ read, observedAt: iso(0), records: [
+          { instance_id: 'one', type: 'HEARTBEAT', ts: iso(-60_000) },
+        ] }),
+      },
+    });
+    assert.deepEqual(page.source_status, [{ id: 'reasonix', read: expected }]);
+    assert.equal(page.sessions.length, 1);
+    assert.equal(page.complete, expected === true);
+    if (!expected) assert.ok(page.incomplete_reasons.includes(
+      expected === false ? 'source-read-failed' : 'source-read-unknown'));
+  }
+});
+
+test('SESSION-144: wrapped partial reads preserve coverage and rows', async () => {
+  const { createEventLogSessionSource, createAntigravitySessionSource, readSessions } = await import('./ghub-sessions.mjs');
+  for (const create of [createEventLogSessionSource, createAntigravitySessionSource]) {
+    for (const [extra, expected] of [[{}, true], [{ read: true }, true], [{ read: false }, false], [{ read: 'false' }, null]]) {
+      const now = () => NOW;
+      const sessionSource = create({ now, read: () => ({
+        records: [{ instance_id: 'one', type: 'HEARTBEAT', ts: iso(-60_000) }], ...extra,
+      }) });
+      const page = await readSessions({ sessionSource, now });
+      assert.equal(page.sessions.length, 1);
+      assert.deepEqual(page.source_status, [{ id: sessionSource.id, read: expected }]);
+      assert.equal(page.complete, expected === true);
+    }
+  }
+});
