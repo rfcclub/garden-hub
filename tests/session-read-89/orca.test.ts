@@ -19,3 +19,4 @@ function runCase(name: string) {
   expect(output).not.toMatch(/^not ok /m);
 }
 test('partial read preserves rows', () => runCase('SESSION-143: partial adapter reads retain rows without certifying coverage'));
+test('wrapped partial read', () => runCase('SESSION-144: wrapped partial reads preserve coverage and rows'));

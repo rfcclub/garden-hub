@@ -2128,3 +2128,19 @@ test('SESSION-143: partial adapter reads retain rows without certifying coverage
       expected === false ? 'source-read-failed' : 'source-read-unknown'));
   }
 });
+
+test('SESSION-144: wrapped partial reads preserve coverage and rows', async () => {
+  const { createEventLogSessionSource, createAntigravitySessionSource, readSessions } = await import('./ghub-sessions.mjs');
+  for (const create of [createEventLogSessionSource, createAntigravitySessionSource]) {
+    for (const [extra, expected] of [[{}, true], [{ read: true }, true], [{ read: false }, false], [{ read: 'false' }, null]]) {
+      const now = () => NOW;
+      const sessionSource = create({ now, read: () => ({
+        records: [{ instance_id: 'one', type: 'HEARTBEAT', ts: iso(-60_000) }], ...extra,
+      }) });
+      const page = await readSessions({ sessionSource, now });
+      assert.equal(page.sessions.length, 1);
+      assert.deepEqual(page.source_status, [{ id: sessionSource.id, read: expected }]);
+      assert.equal(page.complete, expected === true);
+    }
+  }
+});

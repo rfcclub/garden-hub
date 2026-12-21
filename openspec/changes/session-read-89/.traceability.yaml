@@ -2,3 +2,6 @@ scenarios:
   - scenario: adapter-coverage-partial-read
     test: tests/session-read-89/orca.test.ts
     assertion: partial read preserves rows
+  - scenario: adapter-coverage-wrapped-partial-read
+    test: tests/session-read-89/orca.test.ts
+    assertion: wrapped partial read

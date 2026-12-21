@@ -219,6 +219,7 @@ export function createEventLogSessionSource({ dir, read = null, windowBytes = 10
       }
       return {
         observedAt: stamp(),
+        ...readCoverage(answer),
         records: Array.isArray(answer?.records) ? answer.records : [],
         unreadable: Number.isSafeInteger(answer?.unreadable) && answer.unreadable > 0 ? answer.unreadable : 0,
         // A window that left bytes unread is reported, never absorbed: the
@@ -258,6 +259,11 @@ export function createAntigravitySessionSource({ read = null, now = null, id = '
   };
 }
 
+function readCoverage(answer) {
+  if (!answer || !Object.hasOwn(answer, 'read')) return {};
+  return { read: typeof answer.read === 'boolean' ? answer.read : null };
+}
+
 function bound_(records, observedAt, limit, answer) {
   const over = records.length > limit;
   const kept = over
@@ -267,6 +273,7 @@ function bound_(records, observedAt, limit, answer) {
     : records;
   const out = {
     observedAt,
+    ...readCoverage(answer),
     records: kept,
     unreadable: Number.isSafeInteger(answer.unreadable) && answer.unreadable > 0 ? answer.unreadable : 0,
     windowed: over || answer.windowed === true,
