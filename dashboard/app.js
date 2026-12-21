@@ -500,14 +500,14 @@
   }
   // Progress is only what the table proves: state, review round, linked pull request.
   const workload = { request: null };
-  function ageText(iso, nowMs) {
+  function ageText(iso, nowMs, suffix = ' ago') {
     const ms = Date.parse(iso);
     if (!Number.isFinite(ms)) return 'age unknown';
     const s = Math.max(0, Math.floor((nowMs - ms) / 1000));
-    if (s < 60) return `${s}s ago`;
-    if (s < 3600) return `${Math.floor(s / 60)}m ago`;
-    if (s < 86400) return `${Math.floor(s / 3600)}h ago`;
-    return `${Math.floor(s / 86400)}d ago`;
+    if (s < 60) return `${s}s${suffix}`;
+    if (s < 3600) return `${Math.floor(s / 60)}m${suffix}`;
+    if (s < 86400) return `${Math.floor(s / 3600)}h${suffix}`;
+    return `${Math.floor(s / 86400)}d${suffix}`;
   }
   function renderWorkload(page) {
     const groups = $('#workload-groups'), status = $('#workload-status');
@@ -851,12 +851,17 @@
       handleAuthResponse(response, null, { isSessionsRoute: true });
       if (sessionLogout) sessionLogout.hidden = false;
       sessionsBody.replaceChildren();
+      const snapshot = Date.parse(page.observed_at);
       for (const session of page.sessions) {
         const row = element('tr');
         const provenance = session.provenance && typeof session.provenance === 'object' ? session.provenance : {};
+        const since = session.attention?.since;
+        const wait = session.state === 'waiting' && session.attention?.open === true &&
+          typeof since === 'string' && Date.parse(since) <= snapshot
+          ? ' · ' + ageText(since, snapshot, '') : '';
         row.append(
           cell(typeof session.id === 'string' && session.id ? session.id : 'unidentified'),
-          cell(session.state + (session.stale === true ? ' (stale)' : '')),
+          cell(session.state + wait + (session.stale === true ? ' (stale)' : '')),
           cell(typeof session.harness === 'string' ? session.harness : 'Other harness'),
           cell(session.workspace == null ? '—' : String(session.workspace)),
           cell(formatTime(session.observed_at) || 'observation time unknown'),

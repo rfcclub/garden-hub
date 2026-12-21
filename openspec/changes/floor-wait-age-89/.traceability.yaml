@@ -1,0 +1,4 @@
+scenarios:
+  - scenario: waiting-age-heartbeat-during-wait
+    test: tests/floor-wait-age-89/orca.test.ts
+    assertion: heartbeat during wait
