@@ -7,3 +7,6 @@ The projection SHALL preserve failed and unknown adapter reads.
 #### Scenario: Wrapped partial read
 - WHEN an event-log or Antigravity reader reports incomplete coverage
 - THEN retain valid rows and preserve failed or unknown coverage.
+#### Scenario: Identical session IDs across adapters
+- WHEN four independent adapters report the same local ID
+- THEN retain four source-qualified sessions and independent read coverage.

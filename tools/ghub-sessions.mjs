@@ -1324,3 +1324,70 @@ export function unsupportedCapabilities() {
     },
   ].map((entry) => ({ ...entry, status: 'unsupported' }));
 }
+
+// Compose independent leaf adapters. Only the host can assign a source ID.
+export function createCompositeSessionSource(sources) {
+  if (!Array.isArray(sources) || !sources.length) throw new TypeError('Expected session sources');
+  const adapters = new Map();
+  for (const source of sources) {
+    const id = source?.id;
+    if (!isSourceLabel(id) || id === 'composite' || adapters.has(id) || typeof source.read !== 'function') {
+      throw new TypeError('Expected a unique leaf session source');
+    }
+    adapters.set(id, source);
+  }
+
+  async function readLeaf(source) {
+    let timer;
+    try {
+      return await Promise.race([
+        Promise.resolve().then(() => source.read()),
+        new Promise(resolve => { timer = setTimeout(() => resolve(null), 5000); }),
+      ]);
+    } catch {
+      return null;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  return {
+    id: 'composite',
+    async read() {
+      const ids = [...adapters.keys()];
+      const answers = await Promise.all([...adapters.values()].map(readLeaf));
+      const result = { sources: ids, source_status: [], records: [], sessions: [], unreadable: 0, windowed: false };
+      let oldest = Infinity;
+      for (const [index, id] of ids.entries()) {
+        const answer = answers[index];
+        if (!Array.isArray(answer?.records)) {
+          result.source_status.push({ id, read: false });
+          continue;
+        }
+        const time = typeof answer.observedAt === 'string' ? Date.parse(answer.observedAt) : NaN;
+        const flag = readCoverage(answer);
+        let read = Object.hasOwn(flag, 'read') ? flag.read : true;
+        if (Number.isFinite(time)) oldest = Math.min(oldest, time);
+        else if (read === true) read = null;
+        for (const key of ['records', 'sessions']) {
+          const rows = answer[key];
+          if (rows === undefined) continue;
+          if (!Array.isArray(rows)) { read = false; continue; }
+          for (const row of rows) {
+            if (!row || typeof row !== 'object' || (row.source != null && row.source !== id)) {
+              result.unreadable++;
+              read = false;
+              continue;
+            }
+            result[key].push({ ...row, source: id });
+          }
+        }
+        if (Number.isSafeInteger(answer.unreadable) && answer.unreadable > 0) result.unreadable += answer.unreadable;
+        result.windowed ||= answer.windowed === true;
+        result.source_status.push({ id, read });
+      }
+      result.observedAt = Number.isFinite(oldest) ? new Date(oldest).toISOString() : '';
+      return result;
+    },
+  };
+}

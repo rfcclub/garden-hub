@@ -5,3 +5,6 @@ scenarios:
   - scenario: adapter-coverage-wrapped-partial-read
     test: tests/session-read-89/orca.test.ts
     assertion: wrapped partial read
+  - scenario: adapter-coverage-identical-session-ids-across-adapters
+    test: tests/session-read-89/orca.test.ts
+    assertion: four adapter identities

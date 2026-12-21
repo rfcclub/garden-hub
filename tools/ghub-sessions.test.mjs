@@ -2144,3 +2144,17 @@ test('SESSION-144: wrapped partial reads preserve coverage and rows', async () =
     }
   }
 });
+
+test('SESSION-145: identical local IDs survive composition across four adapters', async () => {
+  const { createCompositeSessionSource, readSessions } = await import('./ghub-sessions.mjs');
+  const ids = ['codex', 'claude-code', 'reasonix', 'antigravity'];
+  const sources = ids.map(id => ({ id, read: () => ({
+    observedAt: iso(0), records: [{ instance_id: 'shared', type: 'HEARTBEAT', ts: iso(-1000) }],
+    sessions: [{ id: 'shared' }], read: id !== 'reasonix',
+  }) }));
+  const page = await readSessions({ sessionSource: createCompositeSessionSource(sources), now: () => NOW });
+  assert.equal(page.sessions.length, 4);
+  assert.deepEqual(page.sessions.map(row => row.provenance.source).sort(), ids.sort());
+  assert.equal(page.complete, false);
+  assert.ok(page.incomplete_reasons.includes('source-read-failed'));
+});
