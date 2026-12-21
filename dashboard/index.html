@@ -38,19 +38,19 @@
       <div class="surface-stack">
         <section class="surface" data-view="floor" aria-labelledby="floorTitle">
           <header class="page-heading"><div><p class="overline">WORK OVERVIEW · READ-ONLY</p><h1 id="floorTitle">Floor</h1><p class="subhead">Work, reviews and milestones in the configured scope.</p></div><button class="secondary-button" type="button" data-go="project">Explore projects <span aria-hidden="true">↗</span></button></header>
+          <section class="panel" aria-labelledby="workload-heading">
+            <div class="panel-heading"><div><p class="overline">WORK ORDERS</p><h2 id="workload-heading">Current orders</h2></div><span class="quiet-badge">Read-only</span></div>
+            <p id="workload-status" class="meta" role="status">Loading work orders.</p>
+            <div id="workload-groups"></div>
+          </section>
           <section class="panel overview" aria-labelledby="overview-heading">
-            <div class="panel-heading"><div><p class="overline">RECORDED WORK</p><h2 id="overview-heading">Working lane</h2></div><span class="quiet-badge">Read-only</span></div>
+            <div class="panel-heading"><div><p class="overline">RECORDED WORK</p><h2 id="overview-heading">Recorded work</h2></div><span class="quiet-badge">Read-only</span></div>
             <p id="overview-work-status" class="meta" role="status">Loading recorded work.</p>
             <div class="overview-grid">
-              <section><h3>Working lane</h3><div id="overview-lane"></div></section>
+              <section><h3>Work history</h3><div id="overview-lane"></div></section>
               <section><h3>Active projects</h3><div id="overview-projects"></div></section>
               <section><h3>Reviewing issues</h3><div id="overview-reviews"></div></section>
             </div>
-          </section>
-          <section class="panel" aria-labelledby="workload-heading">
-            <div class="panel-heading"><div><p class="overline">WORK ORDERS</p><h2 id="workload-heading">Workload</h2></div><span class="quiet-badge">Read-only</span></div>
-            <p id="workload-status" class="meta" role="status">Loading work orders.</p>
-            <div id="workload-groups"></div>
           </section>
           <section class="panel overview-milestone-panel" aria-labelledby="overview-milestone-heading">
             <div class="panel-heading overview-milestone-heading"><div><p class="overline">GITHUB · READ-ONLY</p><h2 id="overview-milestone-heading">Milestone progress</h2></div><div class="overview-controls"><label for="overview-repository">Repository</label><select id="overview-repository" disabled><option>Loading repositories…</option></select><button class="secondary-button" id="overview-milestone-refresh" type="button">Refresh</button></div></div>

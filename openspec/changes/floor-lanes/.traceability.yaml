@@ -1,0 +1,7 @@
+scenarios:
+  - scenario: floor-lanes-separate-orders
+    test: tests/floor-lanes/orca.test.ts
+    assertion: separate orders
+  - scenario: floor-lanes-missing-orders
+    test: tests/floor-lanes/orca.test.ts
+    assertion: missing orders

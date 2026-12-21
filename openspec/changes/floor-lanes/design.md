@@ -1,0 +1,1 @@
+Partition open orders by review kind. Keep resolve-review with implementation. Show state and assignee separately. Only successful reads support empty counts. Use responsive columns and a native history disclosure.
