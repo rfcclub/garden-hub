@@ -32,6 +32,7 @@ import { pageEvents, storeDir } from './ghub-log.mjs';
 import {
   createAgentRegistrySource, createAgentRuntimeSource, readAgents,
 } from './ghub-agents.mjs';
+import { createReasonixLiveSessionSource } from './ghub-reasonix-live.mjs';
 import { createCompositeSessionSource, createEventLogSessionSource, readSessions, unsupportedCapabilities } from './ghub-sessions.mjs';
 import { readSessionChanges } from './ghub-session-changes.mjs';
 import { createAssignmentApi } from './ghub-assignment-api.mjs';
@@ -1001,6 +1002,25 @@ function tokenMatches(header, token) {
   return constantTimeEquals(Buffer.from(match[1]), Buffer.from(token));
 }
 
+function localReasonix({ port, runtimeId, tokenFile }, dashboardToken, now) {
+  if (typeof port !== 'string' || !/^[1-9][0-9]{0,4}$/.test(port) || Number(port) > 65535) {
+    fail('Invalid local runtime port');
+  }
+  if (!runtimeId || !tokenFile || !dashboardToken) fail('Incomplete runtime configuration');
+  const token = readTokenFile(tokenFile);
+  if (token === dashboardToken) fail('Use separate runtime and dashboard tokens');
+  const baseUrl = 'http://127.0.0.1:' + port;
+  const origin = new URL(baseUrl).origin;
+  return createReasonixLiveSessionSource({
+    baseUrl, runtimeId, now: () => new Date(now()),
+    client(url, { signal }) {
+      if (new URL(url).origin !== origin) throw new Error('Unexpected runtime origin');
+      return fetch(url, { method: 'GET', redirect: 'error', signal,
+        headers: { Authorization: 'Bearer ' + token } });
+    },
+  });
+}
+
 export function createDashboardServer(options = {}) {
   const {
     config: rawConfig,
@@ -1131,9 +1151,13 @@ export function createDashboardServer(options = {}) {
   if (injectedSource != null && options.sessionSources != null) {
     throw new TypeError('Choose either sessionSource or sessionSources');
   }
-  const sessionSource = injectedSource ?? (options.sessionSources == null
-    ? createEventLogSessionSource({ dir: store, now: clock })
-    : createCompositeSessionSource(options.sessionSources));
+  if (options.reasonix != null && (injectedSource != null || options.sessionSources != null)) {
+    fail('Runtime configuration conflicts with injected sources');
+  }
+  const eventLog = () => createEventLogSessionSource({ dir: store, now: clock });
+  const sources = options.reasonix == null ? options.sessionSources
+    : [eventLog(), localReasonix(options.reasonix, sessionToken, clock)];
+  const sessionSource = injectedSource ?? (sources == null ? eventLog() : createCompositeSessionSource(sources));
   // Agent sources are read-only and opt-in: an unset address or path means the
   // source is not asked, and the page then says no source is configured.
   const agentSources = injectedAgentSources ?? [
@@ -1944,7 +1968,13 @@ if (main) {
       // A command line that cannot be split is a start-up failure like a
       // rejected configuration: one line and no URL, never a stack trace.
       transport = createHarnessTransport();
+      const reasonix = {
+        port: process.env.GHUB_REASONIX_PORT,
+        runtimeId: process.env.GHUB_REASONIX_RUNTIME_ID,
+        tokenFile: process.env.GHUB_REASONIX_TOKEN_FILE,
+      };
       server = createDashboardServer({
+        reasonix: Object.values(reasonix).some(value => value !== undefined) ? reasonix : undefined,
         configPath: process.env.GHUB_DASHBOARD_CONFIG || undefined,
         dbPath: process.env.GHUB_WORK_DB || undefined,
         ...(transportStateDir ? { transportStateDir } : {}),
