@@ -82,3 +82,17 @@ test('unrecoverable and unsupported inbox snapshots are incomplete', async () =>
   assert.equal((await read(status(), { ...inbox(), unrecovered: true })).sessions[0].queue_depth, null);
   assert.equal((await read(status(), { ...inbox(), unrecovered: false })).read, true);
 });
+
+test('accepts structured approval posture and rejects incomplete fields', async () => {
+  const posture = { defaulted: false, writesConfined: true, trust: 'unknown', trustable: false };
+  const check = approvalDefault => read({ ...status(), approvalDefault }, inbox());
+  assert.equal((await check(posture)).read, true);
+  for (const key of Object.keys(posture)) {
+    const partial = { ...posture };
+    delete partial[key];
+    assert.equal((await check(partial)).read, false);
+    const invalid = await check({ ...posture, [key]: 1 });
+    assert.equal(invalid.read, false);
+    assert.equal(invalid.sessions[0].queue_depth, 1);
+  }
+});

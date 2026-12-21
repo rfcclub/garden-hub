@@ -1,0 +1,4 @@
+scenarios:
+  - scenario: approval-posture-structured-posture
+    test: tests/reasonix-posture-89/orca.test.ts
+    assertion: structured posture
