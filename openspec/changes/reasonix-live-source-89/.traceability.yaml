@@ -1,0 +1,16 @@
+scenarios:
+  - scenario: single-runtime-reasonix-source-independent-reads
+    test: tests/reasonix-live-source-89/orca.test.ts
+    assertion: independent reads
+  - scenario: single-runtime-reasonix-source-safe-configuration
+    test: tests/reasonix-live-source-89/orca.test.ts
+    assertion: safe configuration
+  - scenario: single-runtime-reasonix-source-schema-failure
+    test: tests/reasonix-live-source-89/orca.test.ts
+    assertion: schema failure
+  - scenario: single-runtime-reasonix-source-bounded-payloads
+    test: tests/reasonix-live-source-89/orca.test.ts
+    assertion: bounded payloads
+  - scenario: single-runtime-reasonix-source-partial-projection
+    test: tests/reasonix-live-source-89/orca.test.ts
+    assertion: partial projection
