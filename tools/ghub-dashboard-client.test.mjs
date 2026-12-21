@@ -524,3 +524,18 @@ test('AGENTS-UI-3: an incomplete agent list names both the unavailable source an
     assert.doesNotMatch(status, /source-unavailable/);
   } finally { app.close(); }
 });
+
+test('SESSIONS-UI-89: heartbeat does not reset wait age', async () => {
+  const page = sessionsPage({ observed_at: '2026-12-08T12:00:00Z' });
+  Object.assign(page.sessions[0], { state: 'waiting', observed_at: '2026-12-08T11:59:00Z',
+    attention: { open: true, since: '2026-12-08T03:00:00Z' } });
+  Object.assign(page.sessions[1], { state: 'waiting', attention: { open: true, since: '2026-12-08T13:00:00Z' } });
+  const app = setupWithSessions([queue([])], response(page));
+  try {
+    await flush();
+    const rows = app.document.getElementById('sessions-body').querySelectorAll('tr');
+    assert.equal(rows[0].children[1].textContent, 'waiting · 9h');
+    assert.match(rows[0].textContent, /11:59/);
+    assert.equal(rows[1].children[1].textContent, 'waiting');
+  } finally { app.close(); }
+});
