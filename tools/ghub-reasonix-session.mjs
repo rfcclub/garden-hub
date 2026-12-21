@@ -29,8 +29,8 @@ export function mapReasonixSession({ id, observedAt, status, inbox }) {
   return { observedAt, records: [], sessions: [session] };
 }
 
-const MAX_INBOX_ITEMS = 1000;
-const MAX_DECISIONS = 100;
+export const MAX_INBOX_ITEMS = 1000;
+export const MAX_DECISIONS = 100;
 const DEFAULT_TIMEOUT_MS = 2000;
 
 // Run one injected read under a time bound. Returns { ok, value }.
