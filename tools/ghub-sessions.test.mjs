@@ -2127,6 +2127,24 @@ test('SESSION-143: partial adapter reads retain rows without certifying coverage
     if (!expected) assert.ok(page.incomplete_reasons.includes(
       expected === false ? 'source-read-failed' : 'source-read-unknown'));
   }
+  // The adapter owns its flag even when a child report contradicts it.
+  for (const [read, child] of [[false, true], [true, true], [true, false]]) {
+    const page = await readSessions({
+      now: () => NOW,
+      sessionSource: {
+        id: 'codex',
+        read: () => ({
+          read, observedAt: iso(0), sources: ['reasonix'],
+          records: [{ instance_id: 'one', source: 'reasonix', type: 'HEARTBEAT', ts: iso(-60_000) }],
+          source_status: [{ id: 'codex', read: !read }, { id: 'reasonix', read: child }],
+        }),
+      },
+    });
+    assert.deepEqual(page.source_status, [{ id: 'codex', read }, { id: 'reasonix', read: child }]);
+    assert.equal(page.sessions.length, 1);
+    assert.equal(page.complete, read && child);
+    assert.equal(page.incomplete_reasons.includes('source-read-failed'), !(read && child));
+  }
 });
 
 test('SESSION-144: wrapped partial reads preserve coverage and rows', async () => {
@@ -2142,5 +2160,41 @@ test('SESSION-144: wrapped partial reads preserve coverage and rows', async () =
       assert.deepEqual(page.source_status, [{ id: sessionSource.id, read: expected }]);
       assert.equal(page.complete, expected === true);
     }
+  }
+});
+
+test('SESSION-145: identical local IDs survive composition across four adapters', async () => {
+  const { createCompositeSessionSource, readSessions } = await import('./ghub-sessions.mjs');
+  const ids = ['codex', 'claude-code', 'reasonix', 'antigravity'];
+  const sources = ids.map(id => ({ id, read: () => ({
+    observedAt: iso(0), records: [{ instance_id: 'shared', type: 'HEARTBEAT', ts: iso(-1000) }],
+    sessions: [{ id: 'shared' }], read: id !== 'reasonix',
+  }) }));
+  const page = await readSessions({ sessionSource: createCompositeSessionSource(sources), now: () => NOW });
+  assert.equal(page.sessions.length, 4);
+  assert.deepEqual(page.sessions.map(row => row.provenance.source).sort(), ids.sort());
+  assert.equal(page.complete, false);
+  assert.ok(page.incomplete_reasons.includes('source-read-failed'));
+});
+
+test('SESSION-146: composition preserves nested coverage without overriding another adapter', async () => {
+  const { createAntigravitySessionSource, createCompositeSessionSource, readSessions } = await import('./ghub-sessions.mjs');
+  const now = () => NOW;
+  for (const reads of [[false], [], [true, false], [true]]) {
+    const leaf = createAntigravitySessionSource({ now, read: () => ({
+      read: true, sources: ['reasonix'],
+      source_status: [{ id: 'antigravity', read: false }, ...reads.map(read => ({ id: 'reasonix', read }))],
+      records: [{ instance_id: 'one', type: 'HEARTBEAT', ts: iso(-1000) }],
+    }) });
+    const direct = await readSessions({ now, sessionSource: leaf });
+    const page = await readSessions({ now, sessionSource: createCompositeSessionSource([leaf]) });
+    assert.deepEqual(page.source_status.filter(s => s.id !== 'composite'), direct.source_status);
+    assert.deepEqual(page.incomplete_reasons, direct.incomplete_reasons);
+    assert.equal(page.sessions.length, 1);
+    const sibling = { id: 'reasonix', read: () => ({ observedAt: iso(0), records: [], read: true }) };
+    const collision = await readSessions({ now, sessionSource: createCompositeSessionSource([leaf, sibling]) });
+    assert.equal(collision.complete, false);
+    assert.equal(collision.source_status.find(s => s.id === 'reasonix').read, true);
+    assert.equal(collision.sessions.length, 1);
   }
 });

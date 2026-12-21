@@ -11,3 +11,5 @@
 ## 3. Verification
 - [x] 3.1 Run node --test tools/ghub-*session*.test.mjs and npm test. Verify the existing session coverage and remote access tests remain green.
 - [x] 4.1 [SC-1] [SC-2] [SC-3] Test nested reads in both source factories and propagate explicit read flags without forwarding unrelated fields.
+- [x] 5.1 [SC-1] [SC-4] Compose independent sources in createDashboardServer. Preserve source identity on records and declarations, isolate rejected reads and keep explicit incomplete coverage.
+- [x] 5.2 [SC-4] Preserve declared child coverage and reject host ID collisions in SESSION-146.

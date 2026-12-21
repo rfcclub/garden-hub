@@ -552,6 +552,14 @@ for is reported at page level as `sources`; a single-source projection is
 `[adapterId]`. The page's own adapter id is always declared, so a source that
 carries no per-record `source` keeps the single-source behaviour unchanged.
 
+Hosts may pass `sessionSources` to `createDashboardServer` as an array of
+independent adapters with unique IDs instead of supplying a single
+`sessionSource`. Each adapter owns its records and declarations. The dashboard
+waits up to five seconds for each concurrent read. A conflicting source label
+is counted as unreadable. A failed adapter does not discard other adapters'
+rows. Without either option the dashboard continues to read the event log.
+The command-line launcher does not discover or connect external readers.
+
 The result of `read()` can include a top-level `read` flag for the adapter
 itself. A successful read, including an empty result, uses `true`. For
 compatibility, omitting the flag also counts as success. An explicit `false`

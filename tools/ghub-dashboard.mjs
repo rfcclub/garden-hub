@@ -32,7 +32,7 @@ import { pageEvents, storeDir } from './ghub-log.mjs';
 import {
   createAgentRegistrySource, createAgentRuntimeSource, readAgents,
 } from './ghub-agents.mjs';
-import { createEventLogSessionSource, readSessions, unsupportedCapabilities } from './ghub-sessions.mjs';
+import { createCompositeSessionSource, createEventLogSessionSource, readSessions, unsupportedCapabilities } from './ghub-sessions.mjs';
 import { readSessionChanges } from './ghub-session-changes.mjs';
 import { createAssignmentApi } from './ghub-assignment-api.mjs';
 import {
@@ -1128,7 +1128,12 @@ export function createDashboardServer(options = {}) {
   const store = eventsDir ?? storeDir();
   const github = createGithubReader({ repositories: config.repositories, run: githubRunner });
   const clock = typeof now === 'function' ? now : () => new Date();
-  const sessionSource = injectedSource ?? createEventLogSessionSource({ dir: store, now: clock });
+  if (injectedSource != null && options.sessionSources != null) {
+    throw new TypeError('Choose either sessionSource or sessionSources');
+  }
+  const sessionSource = injectedSource ?? (options.sessionSources == null
+    ? createEventLogSessionSource({ dir: store, now: clock })
+    : createCompositeSessionSource(options.sessionSources));
   // Agent sources are read-only and opt-in: an unset address or path means the
   // source is not asked, and the page then says no source is configured.
   const agentSources = injectedAgentSources ?? [
