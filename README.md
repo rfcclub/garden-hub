@@ -1191,3 +1191,13 @@ Lost responses require fresh authorization. Synthetic tests do not establish
 real device custody, host isolation or live owner acceptance.
 
 See `docs/owner-attribution-acceptance.md` for the separate hardware acceptance procedure and required evidence.
+
+### Optional local Reasonix session reader
+
+Set all three environment variables on the dashboard process to add one local runtime alongside the event log. Leave all three unset for the event log alone.
+
+- `GHUB_REASONIX_PORT` selects a TCP port on IPv4 loopback.
+- `GHUB_REASONIX_RUNTIME_ID` selects one runtime explicitly.
+- `GHUB_REASONIX_TOKEN_FILE` names a private regular file (0600 or stricter) containing a separate runtime bearer token. The dashboard also needs its own token. Restart after rotating credentials.
+
+The server reads status and inbox only after dashboard authentication. It rejects redirects. A missing endpoint leaves the other endpoint's evidence visible with incomplete coverage.

@@ -1,0 +1,7 @@
+scenarios:
+  - scenario: local-reader-explicit-runtime
+    test: tests/reasonix-host-89/orca.test.ts
+    assertion: explicit-runtime
+  - scenario: local-reader-invalid-configuration
+    test: tests/reasonix-host-89/orca.test.ts
+    assertion: invalid-configuration

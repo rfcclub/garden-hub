@@ -1033,3 +1033,41 @@ test('DASH-020: owner queue retains a large rowid while works stays available', 
     assert.equal(page.next, null);
   });
 });
+
+test('DASH-RX-1: local runtime retains partial rows and uses separate credentials', async () => {
+  const { createServer } = await import('node:http');
+  const calls = [];
+  const peer = createServer((req, res) => {
+    calls.push([req.method, req.url, req.headers.authorization]);
+    if (req.url.endsWith('/inbox')) res.writeHead(503);
+    res.end(JSON.stringify({ workspaceRoot: '/fixture' }));
+  });
+  await new Promise(resolve => peer.listen(0, '127.0.0.1', resolve));
+  try {
+    const dir = eventsDir([]);
+    const tokenFile = join(dir, 'runtime.token');
+    writeFileSync(tokenFile, 'fixture-runtime', { mode: 0o600 });
+    const reasonix = { port: String(peer.address().port), runtimeId: 'r1', tokenFile };
+    await withServer({ eventsDir: dir, sessionToken: 'fixture-dashboard', reasonix }, async ({ socketPath }) => {
+      assert.equal((await get(socketPath, '/api/sessions')).status, 401);
+      assert.equal(calls.length, 0);
+      const response = await get(socketPath, '/api/sessions', { headers: { authorization: 'Bearer fixture-dashboard' } });
+      const page = JSON.parse(response.body);
+      assert.deepEqual(calls.sort(), ['inbox', 'status'].map(path => ['GET', '/rt/r1/' + path, 'Bearer fixture-runtime']));
+      assert.equal(page.source_status.find(s => s.id === 'event-log').read, true);
+      assert.equal(page.source_status.find(s => s.id === 'reasonix').read, false);
+      assert.equal(page.sessions[0].workspace, '/fixture');
+      assert.equal(page.complete, false);
+      assert.ok(!response.body.includes('fixture-runtime'));
+    });
+    assert.throws(() => createDashboardServer({ reasonix, sessionToken: 'fixture-runtime' }), /separate/);
+  } finally { peer.close(); }
+});
+
+test('DASH-RX-2: invalid runtime configuration fails before listening', () => {
+  for (const port of [undefined, '0', '65536', '1@example.invalid', '1.5']) {
+    assert.throws(() => createDashboardServer({ reasonix: { port } }), /port/);
+  }
+  assert.throws(() => createDashboardServer({ reasonix: { port: '1234' } }), /runtime/);
+  assert.throws(() => createDashboardServer({ reasonix: {}, sessionSources: [] }), /conflict/);
+});
