@@ -4,7 +4,7 @@ import { createGithubReader, GithubInputError } from './ghub-dashboard-github.mj
 //
 // A loopback-only HTTP server plus static assets in ../dashboard/. Every
 // agent, project and repository name is an allowlist entry from a JSON
-// configuration file (see README.md). Without configuration every value is a
+// configuration file (see docs/dashboard.md). Without configuration every value is a
 // neutral label: "Other agent", "Other project", "Other repository",
 // "Other event", "Other reason". Event payloads never cross the boundary.
 //

@@ -165,9 +165,9 @@ test('ROWID20 an unreadable SQLite source remains unavailable', async () => {
 });
 
 test('ROWID20 the dashboard documentation discloses the inclusive rowid exclusion', () => {
-  const readme = readFileSync(new URL('../../../README.md', import.meta.url), 'utf8');
+  const readme = readFileSync(new URL('../../../docs/dashboard.md', import.meta.url), 'utf8');
   const dashboard = readme.split(/^## Dashboard\s*$/m)[1]?.split(/^## /m)[0];
-  assert.ok(dashboard, 'README has a dashboard section');
+  assert.ok(dashboard, 'docs/dashboard.md has a dashboard section');
   assert.match(dashboard, /\/api\/works/);
   assert.match(dashboard, /\browid\b/i);
   assert.match(dashboard, /-9007199254740991/);

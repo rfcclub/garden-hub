@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // ghub-dashboard-firstrun-demo - write the controlled-data first-run fixture.
 //
-// The manual browser check in README.md needs a deterministic config file, one
+// The manual browser check in docs/dashboard.md needs a deterministic config file, one
 // event and one blocked work row. This script writes those three files into a
 // directory you name and prints the exact commands that serve them, so the
 // recipe is reproducible without hand-editing JSON.
@@ -144,7 +144,7 @@ function main(argv) {
   console.log(demoCommands(paths));
   console.log('');
   console.log(`Then open http://127.0.0.1:${process.env.GHUB_DASHBOARD_PORT || '47820'}/ and check the`
-    + ' sections listed in README.md under "Browser check with controlled data".');
+    + ' sections listed in docs/dashboard.md under "Browser check with controlled data".');
 }
 
 function isMainInvocation() {
