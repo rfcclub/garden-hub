@@ -444,7 +444,7 @@ function parseLines(buf, { maxLineBytes, from = 0 }) {
 export function createEventLogTailReader(dir, { maxBytes = 4 * 1024 * 1024, maxLineBytes = MAX_EVENT_LINE_BYTES } = {}) {
   if (!Number.isInteger(maxBytes) || maxBytes < 1) throw new Error('invalid maxBytes');
   if (!Number.isInteger(maxLineBytes) || maxLineBytes < 1) throw new Error('invalid maxLineBytes');
-  // file -> { size, mtimeMs, consumedTo, windowFrom, records: [{record, bytes}], unreadable, dropped, probe }
+  // file -> { dev, ino, size, mtimeMs, consumedTo, windowFrom, records: [{record, bytes}], unreadable, dropped, probe }
   const cache = new Map();
   // The flattened answer is rebuilt only when an entry changed, so a request
   // over an unchanged store pays one stat per file and nothing else. Without
@@ -528,7 +528,10 @@ export function createEventLogTailReader(dir, { maxBytes = 4 * 1024 * 1024, maxL
           continue;
         }
         const cap = Math.min(budget, maxBytes);
-        const cached = cache.get(name);
+        // Atomic rotation can preserve both size and modification time.
+        const { dev, ino } = stat;
+        const previous = cache.get(name);
+        const cached = previous?.dev === dev && previous.ino === ino ? previous : undefined;
 
         // Unchanged since the last read: the entry stands as it is.
         if (cached && size === cached.size && mtimeMs === cached.mtimeMs) {
@@ -599,7 +602,7 @@ export function createEventLogTailReader(dir, { maxBytes = 4 * 1024 * 1024, maxL
               const firstNewline = buf.indexOf(NEWLINE);
               if (firstNewline === -1) {
                 cache.set(name, {
-                  size, mtimeMs, consumedTo: size, windowFrom, records: [],
+                  dev, ino, size, mtimeMs, consumedTo: size, windowFrom, records: [],
                   bytes: 0, unreadable: 0, dropped: false, probe: { from: size, hex: '' },
                 });
                 structural = true;
@@ -612,7 +615,7 @@ export function createEventLogTailReader(dir, { maxBytes = 4 * 1024 * 1024, maxL
             const parsed = parseLines(body, { maxLineBytes, from: windowFrom + skip });
             const bodyStart = windowFrom + skip;
             const entry = {
-              size, mtimeMs, consumedTo: parsed.consumed, windowFrom,
+              dev, ino, size, mtimeMs, consumedTo: parsed.consumed, windowFrom,
               records: parsed.records, unreadable: parsed.unreadable, dropped: false,
               bytes: bytesOfRecords(parsed.records),
               probe: probeOf(body, parsed.consumed - bodyStart, bodyStart),

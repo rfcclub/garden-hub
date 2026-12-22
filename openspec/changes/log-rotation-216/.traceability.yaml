@@ -1,0 +1,4 @@
+scenarios:
+  - scenario: file-identity-atomic-replacement
+    test: tests/log-rotation-216/orca.test.ts
+    assertion: atomic replacement refreshes sessions

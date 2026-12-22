@@ -8,7 +8,7 @@
 // weaken on a fast or a slow machine.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, writeFileSync, appendFileSync, openSync, writeSync, closeSync, symlinkSync, unlinkSync, statSync, lstatSync, mkdirSync } from 'node:fs';
+import { renameSync, rmSync, utimesSync, mkdtempSync, writeFileSync, appendFileSync, openSync, writeSync, closeSync, symlinkSync, unlinkSync, statSync, lstatSync, mkdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
@@ -255,4 +255,27 @@ test('TAIL-12: a log skipped because it is not a readable file makes the answer 
   assert.equal(goneReader.read().windowed, false);
   unlinkSync(join(gone, 'events-2026-12.jsonl'));
   assert.equal(goneReader.read().windowed, false, 'a deleted log was reported as omitted');
+});
+
+test('ROT-216: atomic replacement refreshes sessions', async (t) => {
+  const ts = '2026-12-01T12:00:00Z';
+  const dir = store('rotation', [event({ ts, instance_id: 'old' })]);
+  t.after(() => rmSync(dir, { recursive: true }));
+  const path = join(dir, 'events-2026-12.jsonl');
+  const stamp = Date.parse(ts) / 1000;
+  utimesSync(path, stamp, stamp);
+  const source = createEventLogSessionSource({ dir, now: () => new Date(ts) });
+  const ids = async (sessionSource) => {
+    const page = await readSessions({ sessionSource, now: new Date(ts) });
+    assert.equal(page.complete, true);
+    assert.equal(page.sessions.length, 1);
+    return page.sessions.map((row) => row.id);
+  };
+  const before = await ids(source);
+  writeFileSync(path + '.new', JSON.stringify(event({ ts, instance_id: 'new' })) + '\n');
+  utimesSync(path + '.new', stamp, stamp);
+  renameSync(path + '.new', path);
+  const expected = await ids(createEventLogSessionSource({ dir, now: () => new Date(ts) }));
+  assert.notDeepEqual(expected, before);
+  assert.deepEqual(await ids(source), expected);
 });
