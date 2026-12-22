@@ -20,7 +20,7 @@ import { createMcpServer } from './ghub-mcp-server.mjs';
 import '../tests/ghub-mcp-stdio-error-isolation/stdio-regression.node.mjs';
 
 const SERVER = fileURLToPath(new URL('./ghub-mcp-server.mjs', import.meta.url));
-const README = fileURLToPath(new URL('../docs/collaboration.md', import.meta.url));
+const CLIENT_DOC = fileURLToPath(new URL('../docs/collaboration.md', import.meta.url));
 
 function stateRoot() {
   return mkdtempSync(join(tmpdir(), 'garden-hub-mcp-'));
@@ -419,8 +419,8 @@ test('MCP-004: one stdio batch answers every request and notifications stay sile
   assert.match(JSON.parse(replies[2].result.content[0].text).error, /not configured/i);
 });
 
-test('README documents both client registrations and the actor boundary', () => {
-  const readme = readFileSync(README, 'utf8');
+test('the collaboration doc covers both client registrations and the actor boundary', () => {
+  const readme = readFileSync(CLIENT_DOC, 'utf8');
   assert.match(readme, /codex mcp add garden-hub/);
   assert.match(readme, /claude mcp add garden-hub/);
   assert.match(readme, /GHUB_MCP_ACTOR/);
