@@ -20,7 +20,7 @@ import { createMcpServer } from './ghub-mcp-server.mjs';
 import '../tests/ghub-mcp-stdio-error-isolation/stdio-regression.node.mjs';
 
 const SERVER = fileURLToPath(new URL('./ghub-mcp-server.mjs', import.meta.url));
-const README = fileURLToPath(new URL('../README.md', import.meta.url));
+const README = fileURLToPath(new URL('../docs/collaboration.md', import.meta.url));
 
 function stateRoot() {
   return mkdtempSync(join(tmpdir(), 'garden-hub-mcp-'));

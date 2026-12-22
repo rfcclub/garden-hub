@@ -322,8 +322,10 @@ test('DISCLOSURE-97-1: an unconfigured host is refused over HTTP before any func
   }
 });
 
-test('DISCLOSURE-97-2: README names both layers and lists every transport route', () => {
-  const readme = readFileSync(new URL('../README.md', import.meta.url), 'utf8');
+test('DISCLOSURE-97-2: the docs name both layers and list every transport route', () => {
+  const readme = ['../docs/workbench.md', '../docs/dashboard.md']
+    .map((path) => readFileSync(new URL(path, import.meta.url), 'utf8'))
+    .join('\n');
   for (const route of [
     'GET /api/transport/capabilities',
     'GET /api/transport/questions',

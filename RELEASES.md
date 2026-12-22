@@ -42,7 +42,7 @@ bytes (possibly from outside the repository) as ordinary kit content.
 
 Supported platforms, prerequisites, configuration and installation steps live
 in [INSTALL.md](INSTALL.md) and the dashboard
-[first-run section](README.md#first-run-on-a-clean-install). This record does
+[first-run section](docs/dashboard.md#first-run-on-a-clean-install). This record does
 not repeat them.
 
 ## Tested
