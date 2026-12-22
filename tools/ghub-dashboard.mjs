@@ -32,6 +32,9 @@ import { pageEvents, storeDir } from './ghub-log.mjs';
 import {
   createAgentRegistrySource, createAgentRuntimeSource, readAgents,
 } from './ghub-agents.mjs';
+import {
+  createEscalationFileSource, createEscalationHttpSource, readEscalations,
+} from './ghub-escalations.mjs';
 import { createReasonixLiveSessionSource } from './ghub-reasonix-live.mjs';
 import { createCompositeSessionSource, createEventLogSessionSource, readSessions, unsupportedCapabilities } from './ghub-sessions.mjs';
 import { readSessionChanges } from './ghub-session-changes.mjs';
@@ -1035,6 +1038,9 @@ export function createDashboardServer(options = {}) {
     agentSources: injectedAgentSources,
     agentRuntimeUrl,
     agentRegistryPath,
+    escalationSources: injectedEscalationSources,
+    escalationSourceUrl,
+    escalationFilePath,
     sessionStaleAfterSeconds: injectedStale,
     transportAdapter = null,
     transportStateDir,
@@ -1163,6 +1169,10 @@ export function createDashboardServer(options = {}) {
   const agentSources = injectedAgentSources ?? [
     ...(agentRuntimeUrl ? [createAgentRuntimeSource({ baseUrl: agentRuntimeUrl, now: clock })] : []),
     ...(agentRegistryPath ? [createAgentRegistrySource({ path: agentRegistryPath, now: clock })] : []),
+  ];
+  const escalationSources = injectedEscalationSources ?? [
+    ...(escalationSourceUrl ? [createEscalationHttpSource({ url: escalationSourceUrl })] : []),
+    ...(escalationFilePath ? [createEscalationFileSource({ path: escalationFilePath })] : []),
   ];
   const sessionStale = injectedStale ?? config.sessionStaleAfterSeconds;
   const assignments = createAssignmentApi({
@@ -1800,6 +1810,48 @@ export function createDashboardServer(options = {}) {
       );
     }
 
+    if (url.pathname === '/api/escalations') {
+      if (typeof sessionToken !== 'string' || sessionToken === '') {
+        return json(res, 503, {
+          error: 'Escalations require an authenticated host',
+          available: false,
+          complete: false,
+          incomplete_reasons: ['auth-not-configured'],
+          unavailable: [],
+          sources: [],
+          items: [],
+          resolved: null,
+          ownerPending: null,
+          unclassified: null,
+        });
+      }
+      const cookieResult = verifySessionCookie(req);
+      if (!cookieResult.ok && !tokenMatches(req.headers.authorization, sessionToken)) {
+        if (cookieResult.reason !== 'missing-session') {
+          return json(res, cookieResult.status, { error: cookieResult.error, reason: cookieResult.reason });
+        }
+        return json(res, 401, { error: 'Unauthorized' }, { 'WWW-Authenticate': 'Bearer' });
+      }
+      if (origin !== undefined && !isAllowedOrigin(origin, host, { requireHostMatch: true })) {
+        return json(res, 400, { error: 'Origin does not match this host' });
+      }
+      return void readEscalations({ sources: escalationSources, now: clock }).then(
+        result => json(res, 200, result),
+        () => json(res, 503, {
+          error: 'Escalations unavailable',
+          available: false,
+          complete: false,
+          incomplete_reasons: ['source-unavailable'],
+          unavailable: [],
+          sources: [],
+          items: [],
+          resolved: null,
+          ownerPending: null,
+          unclassified: null,
+        }),
+      );
+    }
+
     if (url.pathname === '/api/sessions/changes') {
       // The changes view reads one session workspace. The workspace comes from
       // the operator's configuration (an injected resolver or a configured
@@ -1982,6 +2034,8 @@ if (main) {
         ...(changesWorkspace ? { changesWorkspace } : {}),
         ...(process.env.GHUB_AGENT_RUNTIME_URL ? { agentRuntimeUrl: process.env.GHUB_AGENT_RUNTIME_URL } : {}),
         ...(process.env.GHUB_AGENT_REGISTRY ? { agentRegistryPath: process.env.GHUB_AGENT_REGISTRY } : {}),
+        ...(process.env.GHUB_ESCALATION_URL ? { escalationSourceUrl: process.env.GHUB_ESCALATION_URL } : {}),
+        ...(process.env.GHUB_ESCALATION_FILE ? { escalationFilePath: process.env.GHUB_ESCALATION_FILE } : {}),
         ...(transport ? { transportAdapter: transport.adapter } : {}),
       });
     } catch (error) {

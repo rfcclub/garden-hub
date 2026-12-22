@@ -69,6 +69,10 @@
             <p class="meta" id="agents-status" role="status">Loading agents.</p>
             <div class="table-wrap"><table><thead><tr><th scope="col">Agent</th><th scope="col">Harness</th><th scope="col">State</th><th scope="col">Work item</th><th scope="col">Directory</th><th scope="col">Last seen</th><th scope="col">Source</th></tr></thead><tbody id="agents-body"></tbody></table></div>
           </section>
+          <section class="panel escalations-floor-panel" aria-labelledby="escalations-floor-heading">
+            <div class="panel-heading"><div><p class="overline">ESCALATIONS · READ-ONLY</p><h2 id="escalations-floor-heading">Escalations</h2></div><button type="button" class="secondary-button escalations-open-link" data-go="escalations">Open escalations</button></div>
+            <p class="meta" id="escalations-floor-status" role="status">Escalation panel decisions and outcomes are read-only. Open escalations to inspect.</p>
+          </section>
           <section class="panel sessions-panel" aria-labelledby="sessions-heading">
             <div class="panel-heading"><div><p class="overline">SESSIONS · READ-ONLY</p><h2 id="sessions-heading">Sessions</h2></div><span class="quiet-badge">Observed</span></div>
             <p class="meta" id="sessions-status" role="status">Loading sessions.</p>
@@ -191,6 +195,28 @@
             </section>
           </div>
           <p class="panel-footnote">Messages are persisted in the local mail store with idempotent command receipts. Delivered and answered states are unavailable.</p>
+        </section>
+
+        <section class="surface escalations-surface" data-view="escalations" aria-labelledby="escalations-heading" hidden>
+          <p class="back-row"><button type="button" class="secondary-button escalations-back-button" data-go="floor">← Floor</button></p>
+          <section class="panel escalations-panel" aria-labelledby="escalations-heading">
+            <div class="panel-heading">
+              <div><p class="overline">ESCALATIONS · READ-ONLY</p><h1 id="escalations-heading">Escalations</h1></div>
+              <div class="escalations-actions">
+                <span class="quiet-badge">Read-only · No write actions</span>
+                <button type="button" class="secondary-button escalations-refresh-button" id="escalations-refresh">Refresh</button>
+              </div>
+            </div>
+            <p class="meta escalations-status" id="escalations-status" role="status" aria-live="polite">Open escalations to load recorded panel evidence.</p>
+            <div class="escalations-summary" id="escalations-summary" aria-label="Escalation totals">
+              <div class="escalations-stat"><span>Resolved</span><strong id="escalations-resolved-count">Unknown</strong></div>
+              <div class="escalations-stat"><span>Owner-pending</span><strong id="escalations-pending-count">Unknown</strong></div>
+              <div class="escalations-stat"><span>Unclassified</span><strong id="escalations-unclassified-count">Unknown</strong></div>
+              <div class="escalations-stat"><span>Observed</span><strong id="escalations-observed-at">—</strong></div>
+            </div>
+            <div class="escalations-list" id="escalations-list"></div>
+          </section>
+          <p class="panel-footnote">Read-only view of recorded escalation panel outcomes. Missing or partial sources report totals as unknown and never invent resolved or empty states.</p>
         </section>
       </div>
       <footer class="footer">Garden Hub · Read-only · Labels come from the local configuration.</footer>
