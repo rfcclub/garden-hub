@@ -701,6 +701,7 @@
     });
     if (view === 'floor') startOverview();
     else if (view === 'mail') void loadMailView();
+    else if (view === 'escalations') void loadEscalations();
     else if (view === 'project') {
       if (!state.reposLoaded && !state.reposLoading) loadRepositories();
       else if (state.reposLoaded) loadProject();
@@ -836,6 +837,154 @@
       status.textContent = 'Agents are unavailable. This is not an empty agent list.';
     } finally {
       if (agentsRequest === request) agentsRequest = null;
+    }
+  }
+
+  let escalationsRequest = null;
+  function formatEscalationDetail(value) {
+    if (value == null) return null;
+    if (typeof value === 'string') return value.trim() || null;
+    if (typeof value === 'number' || typeof value === 'boolean') return String(value);
+    if (Array.isArray(value)) {
+      const parts = value.map(formatEscalationDetail).filter(Boolean);
+      return parts.length ? parts.join(', ') : null;
+    }
+    if (typeof value === 'object') {
+      const parts = [];
+      for (const [k, v] of Object.entries(value)) {
+        const rendered = formatEscalationDetail(v);
+        if (rendered !== null) parts.push(`${k}: ${rendered}`);
+      }
+      return parts.length ? parts.join(' · ') : null;
+    }
+    return String(value);
+  }
+  function escalationOutcomeLabel(item) {
+    if (item.outcome === 'resolved') return 'Resolved';
+    if (item.outcome === 'owner-pending') return 'Owner-pending';
+    const raw = formatEscalationDetail(item.outcome_raw);
+    return raw ? `Unknown (${raw})` : 'Unknown outcome';
+  }
+  function renderEscalations(page) {
+    const status = $('#escalations-status');
+    const resolvedEl = $('#escalations-resolved-count');
+    const pendingEl = $('#escalations-pending-count');
+    const unclassifiedEl = $('#escalations-unclassified-count');
+    const observedEl = $('#escalations-observed-at');
+    const list = $('#escalations-list');
+    if (!status || !list) return;
+
+    const complete = page.available === true && page.complete === true;
+    if (resolvedEl) resolvedEl.textContent = complete && typeof page.resolved === 'number' ? String(page.resolved) : 'Unknown';
+    if (pendingEl) pendingEl.textContent = complete && typeof page.ownerPending === 'number' ? String(page.ownerPending) : 'Unknown';
+    if (unclassifiedEl) unclassifiedEl.textContent = complete && typeof page.unclassified === 'number' ? String(page.unclassified) : 'Unknown';
+    if (observedEl) observedEl.textContent = formatTime(page.observed_at) || '—';
+
+    list.replaceChildren();
+    const down = Array.isArray(page.unavailable) ? page.unavailable : [];
+    const covered = new Set(down.map((u) => `source-unavailable:${u.source}`));
+    const extra = Array.isArray(page.incomplete_reasons)
+      ? page.incomplete_reasons.filter((reason) => typeof reason === 'string' && !covered.has(reason))
+      : [];
+    const reasonText = [...down.map((u) => `${u.source} (${u.reason})`), ...extra].join('; ');
+
+    if (page.available !== true) {
+      status.textContent = 'Escalations are unavailable. This is not an empty list.' + (reasonText ? ` (${reasonText})` : '');
+      return;
+    }
+
+    const items = Array.isArray(page.items) ? page.items : [];
+    if (complete) {
+      status.textContent = items.length ? 'Recorded escalation panel decisions.' : 'No escalations recorded.';
+    } else {
+      status.textContent = 'Escalation totals are unknown (incomplete evidence' + (reasonText ? `: ${reasonText}` : '') + '). Valid recorded rows are shown below.';
+    }
+
+    if (!items.length) {
+      if (complete) list.append(element('p', 'No escalation items recorded in the configured sources.', 'meta'));
+      return;
+    }
+
+    for (const item of items) {
+      const card = element('article', undefined, 'escalations-item');
+      const head = element('div', undefined, 'escalations-item-head');
+      const badge = element('span', escalationOutcomeLabel(item), 'escalations-outcome-badge');
+      badge.dataset.outcome = item.outcome === 'resolved' || item.outcome === 'owner-pending' ? item.outcome : 'unknown';
+      const titleParts = [];
+      if (item.id) titleParts.push(`#${item.id}`);
+      const si = item.source_item;
+      if (si && typeof si === 'object') {
+        if (si.repository) titleParts.push(si.repository);
+        if (si.issue != null) titleParts.push(`issue #${si.issue}`);
+        if (si.pull_request != null) titleParts.push(`PR #${si.pull_request}`);
+        if (si.title) titleParts.push(si.title);
+        else if (si.label) titleParts.push(si.label);
+        else if (si.ref) titleParts.push(si.ref);
+      }
+      head.append(element('strong', titleParts.length ? titleParts.join(' · ') : 'Escalation', 'escalations-item-title'), badge);
+      card.append(head);
+
+      const metaBits = [];
+      if (item.source) metaBits.push(`source: ${item.source}`);
+      const when = formatTime(item.updated_at || item.created_at || item.observed_at);
+      if (when) metaBits.push(when);
+      if (metaBits.length) card.append(element('p', metaBits.join(' · '), 'row-meta escalations-item-meta'));
+
+      if (si && typeof si === 'object' && si.url) {
+        const href = safeQueueHref(si.url);
+        if (href) {
+          const linkRow = element('p', undefined, 'escalations-detail');
+          const a = element('a', 'Source item link');
+          a.href = href;
+          a.rel = 'noopener noreferrer';
+          linkRow.append(a);
+          card.append(linkRow);
+        }
+      }
+      if (item.outcome_summary) {
+        card.append(element('p', `Outcome: ${item.outcome_summary}`, 'escalations-detail'));
+      }
+      const panelText = formatEscalationDetail(item.panel);
+      if (panelText) card.append(element('p', `Panel: ${panelText}`, 'escalations-detail'));
+      const contextText = formatEscalationDetail(item.context);
+      if (contextText) card.append(element('p', `Context: ${contextText}`, 'escalations-detail'));
+
+      list.append(card);
+    }
+  }
+  async function loadEscalations() {
+    const status = $('#escalations-status'), list = $('#escalations-list');
+    if (!status || !list) return;
+    if (escalationsRequest) escalationsRequest.controller.abort();
+    const request = { controller: new AbortController() };
+    escalationsRequest = request;
+    status.textContent = 'Loading escalations.';
+    try {
+      const response = await fetch(new URL('/api/escalations', window.location.origin), {
+        headers: { accept: 'application/json' },
+        signal: request.controller.signal,
+      });
+      if (escalationsRequest !== request) return;
+      let body = null;
+      try { body = await response.json(); } catch { /* ignore non-JSON */ }
+      if (escalationsRequest !== request) return;
+      handleAuthResponse(response, body);
+      if (!response.ok || !body || typeof body !== 'object') throw new Error('escalations unavailable');
+      renderEscalations(body);
+    } catch {
+      if (escalationsRequest !== request) return;
+      list.replaceChildren();
+      const resolvedEl = $('#escalations-resolved-count');
+      const pendingEl = $('#escalations-pending-count');
+      const unclassifiedEl = $('#escalations-unclassified-count');
+      const observedEl = $('#escalations-observed-at');
+      if (resolvedEl) resolvedEl.textContent = 'Unknown';
+      if (pendingEl) pendingEl.textContent = 'Unknown';
+      if (unclassifiedEl) unclassifiedEl.textContent = 'Unknown';
+      if (observedEl) observedEl.textContent = '—';
+      status.textContent = 'Escalations are unavailable. This is not an empty list.';
+    } finally {
+      if (escalationsRequest === request) escalationsRequest = null;
     }
   }
   async function loadSessions() {
@@ -1843,9 +1992,14 @@
       }
     });
   }
+  const escalationsRefresh = $('#escalations-refresh');
+  if (escalationsRefresh) {
+    escalationsRefresh.addEventListener('click', () => { void loadEscalations(); });
+  }
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'hidden') { clearRefreshTimer(); stopOverview(); return; }
     if (state.view === 'floor') startOverview();
+    else if (state.view === 'escalations') void loadEscalations();
     else if (state.view === 'project') loadProject();
     else if (state.view === 'review') loadReview();
   });
