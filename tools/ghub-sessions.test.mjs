@@ -1919,7 +1919,7 @@ test('SESSION-56: the README states the gap rule whole — the row decides it, a
   // whole rule: the gap is decided on the row, after the merge, so a record
   // that already proves an open wait removes it. Stating only the first half
   // describes a projection lower in this file that does not exist.
-  const readme = readFileSync(new URL('../README.md', import.meta.url), 'utf8');
+  const readme = readFileSync(new URL('../docs/sessions.md', import.meta.url), 'utf8');
   assert.match(readme, /a denial is `\{ open: false \}`/,
     'the one denial spelling stays named as the contract');
   assert.match(readme, /`null` carries no\s+evidence of looking, so it cannot rule a wait out/,

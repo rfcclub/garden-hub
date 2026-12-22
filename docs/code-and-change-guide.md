@@ -7,9 +7,9 @@ views read their sources; the work-database connection does not issue SQL
 writes, though SQLite may create WAL sidecars. Its Project, Review and
 milestone projections read GitHub. Owner mail can write messages and receipts;
 transport commands can write receipts and, when enabled and backed by an
-adapter, request session actions. See the [dashboard endpoints](../README.md#endpoints),
-[owner mail and chat](../README.md#owner-mail--chat) and
-[transport commands](../README.md#transport-commands) for their boundaries.
+adapter, request session actions. See the [dashboard endpoints](dashboard.md#endpoints),
+[owner mail and chat](dashboard.md#owner-mail--chat) and
+[transport commands](workbench.md#transport-commands) for their boundaries.
 The dashboard does not write to GitHub. The collaboration MCP separately writes
 mail and acknowledgements, and its GitHub App write tools can create, review and
 merge pull requests.
