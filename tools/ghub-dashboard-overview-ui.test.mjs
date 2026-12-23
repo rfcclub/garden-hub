@@ -329,3 +329,82 @@ test('Floor displays verified execution separately from reservations and stale a
     assert.match(text(doc, 'review-orders'), /Review lane.*0 running.*reserved.*stale.*execution unknown/s);
   } finally { dom.window.close(); }
 });
+
+test('COLONY-201-1: default floor and separate progress', async () => {
+  const { dom, doc } = openDom();
+  try {
+    assert.equal(doc.querySelector('[data-view="floor"]').hidden, false);
+    assert.equal(doc.querySelector('[data-view="track"]').hidden, true);
+    await waitFor(() => /unavailable/i.test(text(doc, 'colony-work-status')), 'missing workload');
+    assert.match(text(doc, 'colony-approve'), /unavailable/i);
+    assert.equal(doc.querySelectorAll('#colony-workers [data-order]').length, 0);
+    doc.querySelector('[data-go="track"]').click();
+    assert.equal(doc.querySelector('[data-view="track"]').hidden, false);
+    assert.equal(doc.querySelector('[data-view="floor"]').hidden, true);
+    assert.ok(doc.querySelector('[data-view="track"] #overview-milestones'));
+  } finally { dom.window.close(); }
+});
+
+test('COLONY-201-2: verified execution and stable cards', async () => {
+  const orders = ['implement', 'review', 'review', 'implement'].map((kind, i) => ({
+    kind, state: 'claimed', open: i !== 3, order_id: 'job-' + i, repository: repo,
+    issue: i + 1, assignee: 'agent-' + i, pull_request: null, review_round: null,
+  }));
+  const rows = orders.map((order, i) => ({
+    order_id: order.order_id, attempt: 1,
+    state: i === 1 ? 'claimed' : 'running',
+    liveness: i === 2 ? 'stale' : 'active', execution_started_at: time,
+  }));
+  const page = { source: 'available', observed_at: time, orders, truncated: false,
+    attempt_evidence: { available: true, rows, activeCounts: { work: 2, review: 0 } } };
+  const { dom, doc, advance } = openDom(url => new URL(String(url)).pathname === '/api/work-orders' ? reply(page) : defaults(url), true);
+  try {
+    await waitFor(() => doc.querySelector('#colony-workers [data-order="job-0"]'), 'worker card');
+    const card = doc.querySelector('[data-order="job-0"]');
+    assert.equal(card.dataset.execution, 'running');
+    assert.equal(doc.querySelector('[data-order="job-1"]').dataset.execution, 'reserved');
+    assert.equal(doc.querySelector('[data-order="job-2"]').dataset.execution, 'stale');
+    assert.equal(doc.querySelector('[data-order="job-3"]'), null);
+    rows[0].liveness = 'stale';
+    advance(60_001);
+    await waitFor(() => card.dataset.execution === 'stale', 'stale refreshed card');
+    assert.equal(doc.querySelector('[data-order="job-0"]'), card);
+  } finally { dom.window.close(); }
+});
+
+test('COLONY-201-3: partial repository counts', async () => {
+  const { dom, doc } = openDom(url => {
+    const parsed = new URL(String(url));
+    if (parsed.pathname === '/api/github/project') {
+      if (parsed.searchParams.get('repo') === other) return reply({}, false);
+      return reply({ repo, partial: true, fetchedAt: time, pullRequests: [{ number: 1, title: attack }], issues: [] });
+    }
+    return defaults(url);
+  });
+  try {
+    await waitFor(() => text(doc, 'colony-repositories').includes('1+ open PR'), 'partial PR count');
+    assert.match(text(doc, 'colony-repositories'), /PR count unknown/i);
+    assert.equal(doc.querySelector('#overview-attack'), null);
+  } finally { dom.window.close(); }
+});
+
+test('COLONY-201-4: conflicting attempt and missing agent evidence stay unknown', async () => {
+  const order = { kind: 'implement', state: 'claimed', open: true, order_id: 'job-identity',
+    repository: repo, issue: 5, assignee: 'worker', pull_request: null };
+  const row = { order_id: order.order_id, is_current: 1, state: 'running', liveness: 'active',
+    execution_started_at: time, assignee: 'other-worker' };
+  const { dom, doc } = openDom(url => {
+    const path = new URL(String(url)).pathname;
+    if (path === '/api/work-orders') return reply({ source: 'available', observed_at: time, orders: [order], truncated: false,
+      attempt_evidence: { available: true, rows: [row] } });
+    if (path === '/api/agents') return reply({ complete: true, agents: [{ id: 'agent', name: 'worker',
+      state: 'idle', harness: 'cli', last_seen: time, order_id: order.order_id, sources: ['agent-registry'] }] });
+    return defaults(url);
+  });
+  try {
+    await waitFor(() => doc.querySelector('[data-order="job-identity"]') && text(doc, 'colony-local').includes('worker'), 'observations');
+    assert.equal(doc.querySelector('[data-order="job-identity"]').dataset.execution, 'unknown');
+    assert.match(text(doc, 'colony-local'), /Activity unknown/);
+    assert.doesNotMatch(text(doc, 'colony-local'), /Running verified|idle/);
+  } finally { dom.window.close(); }
+});

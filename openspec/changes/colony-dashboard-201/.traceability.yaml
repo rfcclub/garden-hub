@@ -1,0 +1,13 @@
+scenarios:
+  - scenario: colony-operations-floor-navigation-and-missing-data
+    test: tests/colony-dashboard-201/orca.test.ts
+    assertion: 'COLONY-201-1: default floor and separate progress'
+  - scenario: colony-operations-floor-current-execution
+    test: tests/colony-dashboard-201/orca.test.ts
+    assertion: 'COLONY-201-2: verified execution and stable cards'
+  - scenario: colony-operations-floor-repository-coverage
+    test: tests/colony-dashboard-201/orca.test.ts
+    assertion: 'COLONY-201-3: partial repository counts'
+  - scenario: colony-operations-floor-conflicting-attempt
+    test: tests/colony-dashboard-201/orca.test.ts
+    assertion: 'COLONY-201-4: conflicting attempt and missing agent evidence stay unknown'

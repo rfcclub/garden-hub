@@ -1,0 +1,3 @@
+# Design
+
+Keep the detailed Floor panels in Track progress; render the default Colony view from the same workload, queue, agent and repository observations. The repository summaries use the existing project endpoint with a six-repository cap, a bounded ten-minute refresh, and independent error handling. Use order IDs as card keys across lane changes. Do not infer execution order, host location, PR checks, merge readiness or idle state from unsupported fields; show the missing evidence. Use safe text nodes and existing safe links. CSS provides responsive 7:3 layout, sparse sphere geometry, verified-activity motion and reduced-motion support.
