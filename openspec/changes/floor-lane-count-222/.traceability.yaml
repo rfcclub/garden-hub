@@ -1,0 +1,4 @@
+scenarios:
+  - scenario: lane-count-scope-open-verified-orders
+    test: tests/floor-lane-count-222/orca.test.ts
+    assertion: 'LANE-222: Track counts only open verified orders and discloses withheld coverage'
