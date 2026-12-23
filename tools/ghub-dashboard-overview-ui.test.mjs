@@ -408,3 +408,24 @@ test('COLONY-201-4: conflicting attempt and missing agent evidence stay unknown'
     assert.doesNotMatch(text(doc, 'colony-local'), /Running verified|idle/);
   } finally { dom.window.close(); }
 });
+
+test('LANE-222: Track counts only open verified orders and discloses withheld coverage', async () => {
+  const orders = ['claimed', 'done', 'claimed', 'waiting'].map((state, i) => ({
+    kind: 'implement', state, open: i !== 1, order_id: 'order-' + i,
+    repository: i === 2 ? null : repo, repository_withheld: i === 2,
+    issue: i + 1, assignee: 'worker-' + i, pull_request: null, review_round: null,
+  }));
+  const rows = orders.slice(0, 2).map(order => ({
+    order_id: order.order_id, is_current: 1, state: 'running', liveness: 'active', execution_started_at: time,
+  }));
+  const { dom, doc } = openOrders({ source: 'available', observed_at: time, orders, truncated: false,
+    attempt_evidence: { available: true, rows, activeCounts: { work: 2, review: 0 } } });
+  try {
+    await waitFor(() => text(doc, 'workload-groups').includes('worker-3'), 'lane counts');
+    assert.match(text(doc, 'working-orders'), /1 running.*permitted repositories/);
+    assert.doesNotMatch(text(doc, 'working-orders'), /2 running/);
+    assert.match(text(doc, 'colony-queue'), /Waiting/);
+    await waitFor(() => text(doc, 'colony-repositories').includes('1 waiting'), 'waiting repository count');
+    assert.match(text(doc, 'colony-work-status'), /1\+ verified running/);
+  } finally { dom.window.close(); }
+});

@@ -522,6 +522,7 @@
 
   function colonyExecution(order, attempt) {
     if (order.state === 'open') return 'queued';
+    if (order.state === 'waiting') return 'waiting';
     if (order.state !== 'claimed' || !attempt || attempt.is_current === false || attempt.is_current === 0) return 'unknown';
     if (attempt.assignee !== undefined && attempt.assignee !== order.assignee) return 'unknown';
     if (attempt.repo !== undefined && (typeof attempt.repo !== 'string' || attempt.repo.toLowerCase() !== order.repository?.toLowerCase())) return 'unknown';
@@ -578,7 +579,7 @@
       const [holder, title, detail, link] = card.children;
       colonyText(holder, order.assignee || 'Unassigned');
       colonyText(title, colonyOrderTitle(order));
-      const label = execution === 'running' ? 'Running verified' : execution === 'reserved' ? 'Reserved' : execution === 'stale' ? 'Stale' : execution === 'queued' ? 'Queued' : 'Execution unknown';
+      const label = execution === 'running' ? 'Running verified' : execution === 'reserved' ? 'Reserved' : execution === 'stale' ? 'Stale' : execution === 'queued' ? 'Queued' : execution === 'waiting' ? 'Waiting' : 'Execution unknown';
       colonyText(detail, [label, order.repository || 'Repository withheld', order.updated_at ? formatTime(order.updated_at) : 'Update time unknown'].join(' · '));
       const ref = order.pull_request ? 'pull' : 'issues';
       const number = order.pull_request || order.issue;
@@ -651,8 +652,9 @@
       const namesText = [...new Set(running.map(row => row.order.assignee).filter(Boolean))].join(' · ');
       colonyText(satellites, namesText);
       const queued = orders.filter(row => row.order.repository === repo && row.execution === 'queued').length;
+      const waiting = orders.filter(row => row.order.repository === repo && row.execution === 'waiting').length;
       colonyText(card.children[2], (project ? project.pullRequests.length + (project.partial ? '+' : '') + ' open PR' : 'PR count unknown') +
-        ' · ' + (colony.workload ? queued + ' queued' : 'Queue unknown'));
+        ' · ' + (colony.workload ? queued + ' queued' + (waiting ? ' · ' + waiting + ' waiting' : '') : 'Queue unknown'));
       colonyText(card.children[3], project ? (project.partial ? 'Partial · ' : '') + (formatTime(project.fetchedAt) || 'Time unknown') : 'GitHub evidence unavailable');
       if (list.children[index] !== card) list.insertBefore(card, list.children[index] || null);
     }
@@ -721,20 +723,17 @@
     const evidence = page.attempt_evidence;
     const attempts = new Map(evidence?.available === true && Array.isArray(evidence.rows)
       ? evidence.rows.map(row => [row.order_id, row]) : []);
-    function executionLabel(attempt) {
-      if (!attempt) return 'execution unknown';
-      if (attempt.state === 'queued') return 'queued';
-      if (attempt.liveness === 'stale') return 'stale';
-      if (attempt.liveness !== 'active') return 'execution unknown';
-      if (attempt.state === 'claimed') return 'reserved';
-      if (attempt.state === 'running' && attempt.execution_started_at) return 'running verified';
-      return 'execution unknown';
+    function executionLabel(order) {
+      const execution = colonyExecution(order, attempts.get(order.order_id));
+      if (execution === 'running') return 'running verified';
+      return execution === 'unknown' ? 'execution unknown' : execution;
     }
     function lane(id, title, orders, history = false) {
       const section = element(history ? 'details' : 'section');
       section.id = id;
-      const laneCount = evidence?.available === true ? evidence.activeCounts?.[id === 'working-orders' ? 'work' : 'review'] : null;
-      const executionCount = Number.isSafeInteger(laneCount) && laneCount >= 0 ? `${laneCount} running` : 'running unknown';
+      const laneCount = evidence?.available === true ? orders.filter(order => order.open === true && executionLabel(order) === 'running verified').length : null;
+      const scope = orders.some(order => order.repository_withheld) ? ' (permitted repositories; other execution unknown)' : '';
+      const executionCount = laneCount !== null ? `${laneCount} running${scope}` : 'running unknown';
       section.append(element(history ? 'summary' : 'h3', `${title} (${orders.length})${history ? '' : ` · ${executionCount}`}`));
       if (!orders.length) section.append(element('p', 'No open orders', 'meta'));
       const list = element('div', undefined, 'overview-work-list');
@@ -747,7 +746,7 @@
         row.append(element('span', `${order.state} · ${order.kind || 'order'} · ${where}${target} · ${order.order_id}`));
         const bits = [];
         bits.push(order.assignee || 'no assignee');
-        if (!history) bits.push(executionLabel(attempts.get(order.order_id)));
+        if (!history) bits.push(executionLabel(order));
         if (order.review_round !== null) bits.push(`review round ${order.review_round}`);
         if (order.pull_request === null) bits.push('no pull request');
         else bits.push(`pull request #${order.pull_request}`);
