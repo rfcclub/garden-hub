@@ -166,7 +166,8 @@ test('QUEUE-UI-11: duplicate issues are not silently deduplicated', async () => 
   const app = setup([queue([{ ...first, id: 'one' }, { ...first, id: 'two' }], 'unknown')]);
   try {
     await flush();
-    assert.equal(app.document.querySelectorAll('.queue-item').length, 2);
+    assert.equal(app.document.querySelectorAll('#queue-list .queue-item').length, 2);
+    assert.equal(app.document.querySelectorAll('#colony-focus .queue-item').length, 2);
   } finally { app.close(); }
 });
 

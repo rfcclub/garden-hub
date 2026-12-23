@@ -17,6 +17,7 @@
       </button>
       <nav class="rail-nav">
         <button class="rail-link" type="button" data-go="floor"><span class="nav-icon" aria-hidden="true">⌂</span><span>Floor</span></button>
+        <button class="rail-link" type="button" data-go="track"><span class="nav-icon" aria-hidden="true">▥</span><span>Track</span></button>
         <button class="rail-link" type="button" data-go="mail"><span class="nav-icon" aria-hidden="true">✉</span><span>Mail</span></button>
         <button class="rail-link" type="button" data-go="project"><span class="nav-icon" aria-hidden="true">◇</span><span>Project</span></button>
         <button class="rail-link" type="button" data-go="crew"><span class="nav-icon" aria-hidden="true">◉</span><span>Crew</span></button>
@@ -36,8 +37,46 @@
       <div id="auth-banner" class="auth-banner" role="alert" hidden><span id="auth-banner-text"></span> <a id="auth-banner-link" href="/auth">Sign in</a></div>
 
       <div class="surface-stack">
-        <section class="surface" data-view="floor" aria-labelledby="floorTitle">
-          <header class="page-heading"><div><p class="overline">WORK OVERVIEW · READ-ONLY</p><h1 id="floorTitle">Floor</h1><p class="subhead">Work, reviews and milestones in the configured scope.</p></div><button class="secondary-button" type="button" data-go="project">Explore projects <span aria-hidden="true">↗</span></button></header>
+        <section class="surface colony-floor" data-view="floor" aria-labelledby="colony-title">
+          <header class="colony-heading"><div><h1 id="colony-title">Colony</h1><p id="colony-work-status" class="meta" role="status">Loading work lanes…</p></div><button type="button" class="secondary-button" data-go="track">Track progress ↗</button></header>
+          <div class="colony-layout">
+            <div class="colony-main">
+              <section class="colony-panel" aria-labelledby="colony-repo-title">
+                <h2 id="colony-repo-title">Repositories</h2>
+                <div id="colony-repositories" class="colony-repos"><p class="meta">Loading repositories…</p></div>
+              </section>
+              <section class="colony-panel" aria-labelledby="colony-work-title">
+                <h2 id="colony-work-title">Worklane <span class="colony-tag">CORE</span></h2>
+                <div class="colony-work-grid">
+                  <div><h3>Queue <small>Execution order unavailable</small></h3><div id="colony-queue" class="colony-stack"></div></div>
+                  <div><h3>Workers</h3><div id="colony-workers" class="colony-workers"></div></div>
+                </div>
+              </section>
+              <section class="colony-panel" aria-labelledby="colony-cli-title">
+                <h2 id="colony-cli-title">CLI agents</h2>
+                <p id="colony-agent-status" class="meta">Loading agent observations…</p>
+                <div class="colony-pair">
+                  <div><h3>Local / host unreported</h3><div id="colony-local" class="colony-stack"></div></div>
+                  <div><h3>Remote</h3><div id="colony-remote" class="colony-stack"><p class="meta">Remote host evidence unavailable</p></div></div>
+                </div>
+              </section>
+              <section class="colony-panel" aria-labelledby="colony-review-title">
+                <h2 id="colony-review-title">Review lane</h2>
+                <div class="colony-pair">
+                  <div><h3>Waiting for work <small>Reviewer availability unknown</small></h3><div id="colony-review-queue" class="colony-stack"></div></div>
+                  <div><h3>Review assignments</h3><div id="colony-reviewers" class="colony-workers"></div></div>
+                </div>
+              </section>
+            </div>
+            <aside class="colony-rail">
+              <section class="colony-panel"><h2>Approve</h2><div id="colony-approve"><p class="meta">Approval source unavailable</p></div></section>
+              <section class="colony-panel"><h2>Focus</h2><div id="colony-focus"><p class="meta">Loading owner queue…</p></div></section>
+            </aside>
+          </div>
+        </section>
+
+        <section class="surface" data-view="track" aria-labelledby="floorTitle" hidden>
+          <header class="page-heading"><div><p class="overline">WORK OVERVIEW · READ-ONLY</p><h1 id="floorTitle">Track progress</h1><p class="subhead">Work, reviews and milestones in the configured scope.</p></div><button class="secondary-button" type="button" data-go="project">Explore projects <span aria-hidden="true">↗</span></button></header>
           <section class="panel" aria-labelledby="workload-heading">
             <div class="panel-heading"><div><p class="overline">WORK ORDERS</p><h2 id="workload-heading">Current orders</h2></div><span class="quiet-badge">Read-only</span></div>
             <p id="workload-status" class="meta" role="status">Loading work orders.</p>
@@ -134,7 +173,7 @@
         <section class="surface" data-view="status" aria-labelledby="statusTitle" hidden>
           <header class="page-heading"><div><p class="overline">RECENTLY OBSERVED</p><h1 id="statusTitle">Status</h1><p class="subhead">Counts reflect loaded pages, not a complete live inventory.</p></div></header>
           <div class="status-strip"><article class="panel"><span>EVENTS</span><strong id="statusEventsCount">—</strong><small>loaded</small></article><article class="panel"><span>AGENTS SEEN</span><strong id="statusAgentsCount">—</strong><small>in loaded events</small></article><article class="panel"><span>BLOCKED WORK</span><strong id="statusWorksCount">—</strong><small>loaded</small></article></div>
-          <section class="panel status-note"><p class="overline">ABOUT THIS VIEW</p><h2>Evidence, not presence</h2><p>A recent event is an observation, not proof that an agent or service is running now.</p><button type="button" class="text-button" data-go="floor">View recent activity →</button></section>
+          <section class="panel status-note"><p class="overline">ABOUT THIS VIEW</p><h2>Evidence, not presence</h2><p>A recent event is an observation, not proof that an agent or service is running now.</p><button type="button" class="text-button" data-go="track">View recent activity →</button></section>
         </section>
 
         <section class="surface" data-view="mail" aria-labelledby="mailTitle" hidden>
@@ -220,7 +259,7 @@
         </section>
       </div>
       <footer class="footer">Garden Hub · Read-only · Labels come from the local configuration.</footer>
-      <nav class="mobile-nav" aria-label="Mobile navigation"><button type="button" data-go="floor"><span>⌂</span>Floor</button><button type="button" data-go="mail"><span>✉</span>Mail</button><button type="button" data-go="project"><span>◇</span>Project</button><button type="button" data-go="crew"><span>◉</span>Crew</button><button type="button" data-go="meeting"><span>▤</span>Meeting</button><button type="button" data-go="shift"><span>◷</span>Shift</button><button type="button" data-go="status"><span>⌁</span>Status</button></nav>
+      <nav class="mobile-nav" aria-label="Mobile navigation"><button type="button" data-go="floor"><span>⌂</span>Floor</button><button type="button" data-go="track"><span>▥</span>Track</button><button type="button" data-go="mail"><span>✉</span>Mail</button><button type="button" data-go="project"><span>◇</span>Project</button><button type="button" data-go="crew"><span>◉</span>Crew</button><button type="button" data-go="meeting"><span>▤</span>Meeting</button><button type="button" data-go="shift"><span>◷</span>Shift</button><button type="button" data-go="status"><span>⌁</span>Status</button></nav>
     </main>
   </div>
 </body>

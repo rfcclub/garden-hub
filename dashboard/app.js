@@ -231,6 +231,7 @@
     if (queueTimer === null) scheduleQueue(60);
     queueStatus.textContent = 'The queue is unavailable. Any displayed items may be stale.';
     queueCategories.textContent = 'The last successful result may be out of date.';
+    renderColonyQueue(null);
     for (const detail of queueList.querySelectorAll('.queue-category .status')) {
       detail.textContent = 'The last successful result may be out of date.';
     }
@@ -283,6 +284,7 @@
         queueStatus.textContent = 'The queue source state is unknown. This list may be incomplete.';
       }
       queueCategories.textContent = lines.join(' ');
+      renderColonyQueue(page);
     } catch {
       if (!queueActive || queueRequest !== request) return;
       queueUnavailable();
@@ -399,7 +401,7 @@
   const overviewMilestoneStatus = $('#overview-milestone-status');
 
   function overviewVisible() {
-    return overview.active && state.view === 'floor' && document.visibilityState !== 'hidden';
+    return overview.active && ['floor', 'track'].includes(state.view) && document.visibilityState !== 'hidden';
   }
   function stopOverview() {
     overview.epoch++;
@@ -509,6 +511,202 @@
     if (s < 86400) return `${Math.floor(s / 3600)}h${suffix}`;
     return `${Math.floor(s / 86400)}d${suffix}`;
   }
+  // The overview is a projection of observations. Cards keep their identity
+  // when an order changes lanes; missing evidence never becomes a running job.
+  const colony = { workload: null, repositories: null, projects: new Map(), agents: null, cards: new Map(), repoCards: new Map(), projectReadAt: null, projectFlight: false };
+  const colonyGroups = ['colony-queue', 'colony-workers', 'colony-review-queue', 'colony-reviewers'];
+
+  function colonyText(node, value) {
+    if (node.textContent !== value) node.textContent = value;
+  }
+
+  function colonyExecution(order, attempt) {
+    if (order.state === 'open') return 'queued';
+    if (order.state !== 'claimed' || !attempt || attempt.is_current === false || attempt.is_current === 0) return 'unknown';
+    if (attempt.assignee !== undefined && attempt.assignee !== order.assignee) return 'unknown';
+    if (attempt.repo !== undefined && (typeof attempt.repo !== 'string' || attempt.repo.toLowerCase() !== order.repository?.toLowerCase())) return 'unknown';
+    if (attempt.kind !== undefined && attempt.kind !== order.kind) return 'unknown';
+    if (attempt.liveness === 'stale') return 'stale';
+    if (attempt.liveness !== 'active') return 'unknown';
+    if (attempt.state === 'claimed') return 'reserved';
+    return attempt.state === 'running' && attempt.execution_started_at ? 'running' : 'unknown';
+  }
+
+  function colonyOrders() {
+    const page = colony.workload;
+    const evidence = page?.attempt_evidence;
+    const rows = evidence?.available === true && Array.isArray(evidence.rows) ? evidence.rows : [];
+    const attempts = new Map(rows.map(row => [row.order_id, row]));
+    return (page?.orders || []).filter(order => order.open === true).map(order => ({
+      order, execution: colonyExecution(order, attempts.get(order.order_id)),
+    }));
+  }
+
+  function colonyOrderTitle(order) {
+    const project = colony.projects.get(order.repository);
+    const items = order.pull_request ? project?.pullRequests : project?.issues;
+    const number = order.pull_request || order.issue;
+    return items?.find(item => item.number === number)?.title || order.kind || 'Work order';
+  }
+
+  function renderColonyWork() {
+    const page = colony.workload;
+    const orders = colonyOrders();
+    const seen = new Set();
+    const counts = new Map(colonyGroups.map(id => [id, 0]));
+    for (const { order, execution } of orders) {
+      const review = order.kind === 'review';
+      const queued = order.state === 'open' || order.state === 'waiting';
+      const group = document.getElementById(review
+        ? (queued ? 'colony-review-queue' : 'colony-reviewers')
+        : (queued ? 'colony-queue' : 'colony-workers'));
+      let card = colony.cards.get(order.order_id);
+      const existing = Boolean(card);
+      if (!card) {
+        card = element('article', undefined, 'colony-order');
+        card.dataset.order = order.order_id;
+        card.append(element('strong'), element('p'), element('small'), element('a'));
+        colony.cards.set(order.order_id, card);
+      }
+      const priorExecution = card.dataset.execution;
+      const moved = existing && (card.parentNode !== group || priorExecution !== execution);
+      const animate = moved && state.view === 'floor' && execution !== 'stale' && execution !== 'unknown'
+        && !window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+      const before = animate ? card.getBoundingClientRect() : null;
+      card.dataset.execution = execution;
+      card.dataset.hasPr = String(Boolean(order.pull_request));
+      const [holder, title, detail, link] = card.children;
+      colonyText(holder, order.assignee || 'Unassigned');
+      colonyText(title, colonyOrderTitle(order));
+      const label = execution === 'running' ? 'Running verified' : execution === 'reserved' ? 'Reserved' : execution === 'stale' ? 'Stale' : execution === 'queued' ? 'Queued' : 'Execution unknown';
+      colonyText(detail, [label, order.repository || 'Repository withheld', order.updated_at ? formatTime(order.updated_at) : 'Update time unknown'].join(' · '));
+      const ref = order.pull_request ? 'pull' : 'issues';
+      const number = order.pull_request || order.issue;
+      const href = number && order.repository ? safeQueueHref('https://github.com/' + order.repository + '/' + ref + '/' + number) : null;
+      link.hidden = !href;
+      if (href) { link.href = href; link.rel = 'noopener noreferrer'; colonyText(link, (order.pull_request ? 'PR #' : 'Issue #') + number); }
+      else link.removeAttribute('href');
+      const index = counts.get(group.id);
+      if (group.children[index] !== card) group.insertBefore(card, group.children[index] || null);
+      counts.set(group.id, index + 1);
+      if (before && card.animate) {
+        const after = card.getBoundingClientRect();
+        if (before.width && after.width && (before.left !== after.left || before.top !== after.top)) {
+          card.animate([{ transform: 'translate(' + (before.left - after.left) + 'px,' + (before.top - after.top) + 'px)' }, { transform: 'none' }], { duration: 350, easing: 'ease-out' });
+        }
+      }
+      seen.add(order.order_id);
+    }
+    for (const [id, card] of colony.cards) if (!seen.has(id)) { card.remove(); colony.cards.delete(id); }
+    for (const id of colonyGroups) {
+      const group = document.getElementById(id);
+      const message = group.querySelector('.colony-empty');
+      if (counts.get(id)) { message?.remove(); continue; }
+      const empty = message || element('p', undefined, 'meta colony-empty');
+      colonyText(empty, page ? 'No matching open orders' : 'Work-order source unavailable');
+      if (!message) group.append(empty);
+    }
+    const running = orders.filter(row => row.execution === 'running').length;
+    const withheld = orders.filter(row => row.order.repository_withheld).length;
+    colonyText($('#colony-work-status'), page
+      ? orders.length + ' open orders · ' + (page.attempt_evidence?.available === true ? running + (withheld ? '+ verified running (permitted repositories)' : ' verified running') : 'Running count unknown') +
+        (withheld ? ' · ' + withheld + ' repository identities withheld' : '') + ' · ' + (formatTime(page.observed_at) || 'Observation time unknown')
+      : 'Work-order source unavailable');
+    renderColonyRepos();
+    renderColonyAgents(colony.agents);
+  }
+
+  function colonySphere() {
+    const sphere = element('div', undefined, 'colony-sphere');
+    sphere.setAttribute('aria-hidden', 'true');
+    for (let i = 0; i < 54; i++) {
+      const y = 1 - 2 * (i + .5) / 54;
+      const radius = Math.sqrt(1 - y * y);
+      const angle = i * Math.PI * (3 - Math.sqrt(5));
+      const dot = element('i');
+      dot.style.transform = 'translate3d(' + (Math.cos(angle) * radius * 43) + 'px,' + (y * 43) + 'px,' + (Math.sin(angle) * radius * 43) + 'px)';
+      sphere.append(dot);
+    }
+    return sphere;
+  }
+
+  function renderColonyRepos() {
+    const list = $('#colony-repositories');
+    if (!colony.repositories) { list.replaceChildren(element('p', 'Repository source unavailable', 'meta')); return; }
+    const orders = colonyOrders();
+    const names = colony.repositories.slice(0, 6);
+    for (const [repo, card] of colony.repoCards) if (!names.includes(repo)) { card.remove(); colony.repoCards.delete(repo); }
+    for (const [index, repo] of names.entries()) {
+      let card = colony.repoCards.get(repo);
+      if (!card) {
+        card = element('article', undefined, 'colony-repo');
+        const visual = element('div', undefined, 'colony-orbit'); visual.append(colonySphere(), element('div', undefined, 'colony-satellites'));
+        card.append(visual, element('h3', repo), element('p'), element('small'));
+        colony.repoCards.set(repo, card);
+      }
+      const project = colony.projects.get(repo);
+      const running = orders.filter(row => row.order.repository === repo && row.execution === 'running');
+      card.dataset.active = String(running.length > 0);
+      const satellites = card.querySelector('.colony-satellites');
+      const namesText = [...new Set(running.map(row => row.order.assignee).filter(Boolean))].join(' · ');
+      colonyText(satellites, namesText);
+      const queued = orders.filter(row => row.order.repository === repo && row.execution === 'queued').length;
+      colonyText(card.children[2], (project ? project.pullRequests.length + (project.partial ? '+' : '') + ' open PR' : 'PR count unknown') +
+        ' · ' + (colony.workload ? queued + ' queued' : 'Queue unknown'));
+      colonyText(card.children[3], project ? (project.partial ? 'Partial · ' : '') + (formatTime(project.fetchedAt) || 'Time unknown') : 'GitHub evidence unavailable');
+      if (list.children[index] !== card) list.insertBefore(card, list.children[index] || null);
+    }
+    list.querySelectorAll(':scope > .meta').forEach(node => node.remove());
+    if (!names.length) list.append(element('p', 'No repositories configured', 'meta'));
+    if (colony.repositories.length > 6) list.append(element('p', (colony.repositories.length - 6) + ' more configured repositories in Track progress', 'meta'));
+  }
+
+  async function loadColonyProjects() {
+    if (!colony.repositories || !overviewVisible() || state.view !== 'floor' || colony.projectFlight) return;
+    if (colony.projectReadAt !== null && performance.now() - colony.projectReadAt < AUTO_REFRESH_MS) return;
+    colony.projectReadAt = performance.now();
+    colony.projectFlight = true;
+    try {
+      await Promise.all(colony.repositories.slice(0, 6).map(async repo => {
+        try {
+          const project = await fetchJSON('/api/github/project', { repo }, GITHUB_REQUEST_MS);
+          if (project.repo !== repo || !Array.isArray(project.pullRequests) || !Array.isArray(project.issues) || typeof project.partial !== 'boolean') throw new Error('unavailable');
+          colony.projects.set(repo, project);
+        } catch { colony.projects.delete(repo); }
+      }));
+      renderColonyWork();
+    } finally { colony.projectFlight = false; }
+  }
+
+  function renderColonyAgents(page) {
+    colony.agents = page;
+    const list = $('#colony-local');
+    list.replaceChildren();
+    colonyText($('#colony-agent-status'), page ? (page.complete === true ? 'Agent observations' : 'Agent observations incomplete') : 'Agent source unavailable');
+    for (const agent of page?.agents || []) {
+      const card = element('article', undefined, 'colony-agent');
+      const active = colonyOrders().find(row => row.order.order_id === agent.order_id && row.order.assignee === agent.name && row.execution === 'running');
+      card.append(element('strong', agent.name || agent.id), element('p', agent.harness || 'Harness unknown'),
+        element('small', active ? 'Running verified · ' + colonyOrderTitle(active.order) : 'Activity unknown'),
+        element('small', 'Last seen ' + (formatTime(agent.last_seen) || 'unknown')));
+      list.append(card);
+    }
+    if (!list.children.length) list.append(element('p', page?.complete === true ? 'No agents reported' : 'Agent activity unknown', 'meta'));
+  }
+
+  function renderColonyQueue(page) {
+    for (const [id, categoryId] of [['colony-approve', 'pending-approvals'], ['colony-focus', 'blocked-work']]) {
+      const list = document.getElementById(id);
+      const category = page?.categories.find(item => item.id === categoryId);
+      list.replaceChildren(element('p', category ? categoryState(category) : (categoryId === 'pending-approvals' ? 'Approval source unavailable' : 'Owner queue unavailable'), 'meta'));
+      if (category?.items.length) {
+        const items = element('ul', undefined, 'queue');
+        for (const item of category.items) items.append(queueItem(item));
+        list.append(items);
+      }
+    }
+  }
+
   function renderWorkload(page) {
     const groups = $('#workload-groups'), status = $('#workload-status');
     groups.replaceChildren();
@@ -572,6 +770,7 @@
     lane('working-orders', 'Working lane', working);
     lane('review-orders', 'Review lane', reviews);
     if (finished.length) lane('finished-orders', 'Finished orders shown', finished, true);
+    colony.workload = page; renderColonyWork(); void loadColonyProjects();
     status.textContent = 'Work orders read ' + (formatTime(page.observed_at) || 'at an unknown time') +
       '; open work first.' + (page.truncated ? ' Incomplete: some finished work is not shown. All open work is listed.' : '');
   }
@@ -585,6 +784,7 @@
       renderWorkload(page);
     } catch {
       $('#workload-groups').replaceChildren();
+      colony.workload = null; renderColonyWork(); void loadColonyProjects();
       status.textContent = 'The work-order source is unavailable. This is not an empty list.';
     } finally { workload.request = null; }
   }
@@ -668,6 +868,7 @@
         const option = element('option', repo); option.value = repo; overviewRepo.append(option);
       }
       overview.reposLoaded = true;
+      colony.repositories = scope.repositories; renderColonyRepos(); void loadColonyProjects();
       const milestoneRefresh = $('#overview-milestone-refresh');
       if (!scope.repositories.length) {
         overviewRepo.append(element('option', 'No repositories configured'));
@@ -678,6 +879,7 @@
       void loadMilestones();
     } catch {
       if (overview.repoRequest === request && overviewVisible()) {
+        colony.repositories = null; renderColonyRepos();
         overviewRepo.replaceChildren(element('option', 'Repositories unavailable'));
         overviewRepo.disabled = true; $('#overview-milestone-refresh').disabled = false;
         overviewMilestoneStatus.textContent = 'Repositories are unavailable.';
@@ -687,6 +889,7 @@
   function startOverview() {
     if (!overviewVisible()) return;
     restoreWorkOverview();
+    void loadColonyProjects();
     void loadOverviewWork();
     void loadWorkload();
     if (!overview.reposLoaded) void loadOverviewRepos();
@@ -707,14 +910,14 @@
   });
   function showView(view) {
     clearRefreshTimer();
-    if (state.view === 'floor' && view !== 'floor') stopOverview();
+    if (['floor', 'track'].includes(state.view) && !['floor', 'track'].includes(view)) stopOverview();
     state.view = view;
     document.querySelectorAll('[data-view]').forEach(node => { node.hidden = node.dataset.view !== view; });
     document.querySelectorAll('[data-go]').forEach(node => {
       const active = node.dataset.go === view || (view === 'review' && node.dataset.go === 'project');
       if (active) node.setAttribute('aria-current', 'page'); else node.removeAttribute('aria-current');
     });
-    if (view === 'floor') startOverview();
+    if (['floor', 'track'].includes(view)) startOverview();
     else if (view === 'mail') void loadMailView();
     else if (view === 'escalations') void loadEscalations();
     else if (view === 'project') {
@@ -817,6 +1020,7 @@
       const page = await response.json();
       if (agentsRequest !== request) return;
       if (!page || !Array.isArray(page.agents)) throw new Error('invalid agents response');
+      renderColonyAgents(page);
       body.replaceChildren();
       for (const agent of page.agents) {
         const row = element('tr');
@@ -849,6 +1053,7 @@
     } catch {
       if (agentsRequest !== request) return;
       body.replaceChildren();
+      renderColonyAgents(null);
       status.textContent = 'Agents are unavailable. This is not an empty agent list.';
     } finally {
       if (agentsRequest === request) agentsRequest = null;
@@ -2013,7 +2218,7 @@
   }
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'hidden') { clearRefreshTimer(); stopOverview(); return; }
-    if (state.view === 'floor') startOverview();
+    if (['floor', 'track'].includes(state.view)) startOverview();
     else if (state.view === 'escalations') void loadEscalations();
     else if (state.view === 'project') loadProject();
     else if (state.view === 'review') loadReview();
