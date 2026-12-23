@@ -10,10 +10,12 @@
 // it is never presented as a trusted empty list.
 
 import { readFileSync } from 'node:fs';
+import { agentNameFromId, fetchRegistryList } from './ghub-registry-snapshot.mjs';
 
 export const AGENT_STATES = ['working', 'waiting', 'idle', 'offline'];
 export const RUNTIME_SOURCE = 'agent-runtime';
 export const REGISTRY_SOURCE = 'agent-registry';
+export const MESH_REGISTRY_SOURCE = 'mesh-registry';
 
 const MAX_AGENTS = 200;
 const RUNTIME_TIMEOUT_MS = 3000;
@@ -74,6 +76,28 @@ export function createAgentRegistrySource({ path, now = null } = {}) {
   };
 }
 
+/** Read live reachability from the operator-selected local socket. */
+export function createAgentMeshRegistrySource({ socketPath, now = () => new Date() } = {}) {
+  return {
+    id: MESH_REGISTRY_SOURCE,
+    async read() {
+      try {
+        const list = await fetchRegistryList(socketPath);
+        if (!list || typeof list !== 'object' || Array.isArray(list)) throw new Error('invalid list');
+        const records = Object.entries(list).map(([id, entry]) => {
+          if (!id.trim() || !entry || typeof entry !== 'object' || Array.isArray(entry)
+            || !['online', 'offline'].includes(entry.status)) throw new Error('invalid registration');
+          return { id, name: agentNameFromId(id), harness: entry.harness, online: entry.status === 'online',
+            working_directory: entry.cwd, last_seen: null, source: MESH_REGISTRY_SOURCE };
+        });
+        return { observedAt: now().toISOString(), records };
+      } catch {
+        throw new Error('registry unavailable');
+      }
+    },
+  };
+}
+
 function normalise(record) {
   if (!record || typeof record !== 'object') return null;
   const id = text(record.id ?? record.agent_id, 120);
@@ -81,16 +105,15 @@ function normalise(record) {
   const online = record.online === false ? false : record.online === true ? true : null;
   let state = AGENT_STATES.includes(record.state) ? record.state : null;
   if (online === false) state = 'offline';
-  if (state === null && online === true) state = 'idle';
   return {
     id,
     // Registrations of one agent share a session; the newest online wins.
     session: text(record.session ?? record.session_id, 120) ?? id,
     name: text(record.name, 120) ?? id,
     harness: text(record.harness, 80),
-    state: state ?? 'offline',
+    state: state ?? 'unknown',
     stateKnown: state !== null,
-    online: online ?? (state !== null && state !== 'offline'),
+    online: online ?? (state === null ? null : state !== 'offline'),
     order_id: text(record.order_id ?? record.current_order, 120),
     working_directory: text(record.working_directory ?? record.cwd, 500),
     last_seen: instant(record.last_seen),
@@ -103,35 +126,40 @@ const ms = (iso) => (iso ? Date.parse(iso) : -Infinity);
 
 /** Merge records from all sources into one row per agent. Pure. */
 export function projectAgents(records) {
-  // One row per session: newest online registration wins, the rest is history.
-  const bySession = new Map();
+  // Match exact registration ids before interpreting optional session ids.
+  const byId = new Map();
   for (const raw of records) {
     const rec = normalise(raw);
     if (!rec) continue;
+    const prior = byId.get(rec.id);
+    if (!prior) { byId.set(rec.id, { ...rec, sources: [rec.source] }); continue; }
+    const runtime = rec.source === RUNTIME_SOURCE ? rec : prior;
+    const other = runtime === rec ? prior : rec;
+    const mesh = rec.source === MESH_REGISTRY_SOURCE ? rec : prior.source === MESH_REGISTRY_SOURCE ? prior : null;
+    const online = mesh?.online ?? runtime.online ?? other.online;
+    const state = runtime.stateKnown ? runtime.state : other.state;
+    byId.set(rec.id, {
+      ...other,
+      session: runtime.session !== rec.id ? runtime.session : other.session,
+      registered_at: runtime.registered_at ?? other.registered_at,
+      // Live mesh reachability takes precedence over inferred presence.
+      state: online === false ? 'offline' : mesh && state === 'offline' ? 'unknown' : state,
+      online,
+      order_id: runtime.order_id ?? other.order_id,
+      harness: other.harness ?? runtime.harness,
+      working_directory: other.working_directory ?? runtime.working_directory,
+      last_seen: ms(runtime.last_seen) >= ms(other.last_seen) ? runtime.last_seen : other.last_seen,
+      sources: [...new Set([...prior.sources, rec.source])].sort(),
+    });
+  }
+  // One row per session: newest online registration wins, the rest is history.
+  const bySession = new Map();
+  for (const rec of byId.values()) {
     (bySession.get(rec.session) ?? bySession.set(rec.session, []).get(rec.session)).push(rec);
   }
   const agents = [];
   for (const group of bySession.values()) {
-    // Same registration seen by both sources has the same id: merge those first.
-    const byId = new Map();
-    for (const rec of group) {
-      const prior = byId.get(rec.id);
-      if (!prior) { byId.set(rec.id, { ...rec, sources: [rec.source] }); continue; }
-      const runtime = rec.source === RUNTIME_SOURCE ? rec : prior;
-      const other = runtime === rec ? prior : rec;
-      byId.set(rec.id, {
-        ...other,
-        // Live state comes from the runtime, unless it only offered a guess.
-        state: runtime.stateKnown ? runtime.state : other.state,
-        online: runtime.stateKnown ? runtime.online : other.online,
-        order_id: runtime.order_id ?? other.order_id,
-        harness: other.harness ?? runtime.harness,
-        working_directory: other.working_directory ?? runtime.working_directory,
-        last_seen: ms(runtime.last_seen) >= ms(other.last_seen) ? runtime.last_seen : other.last_seen,
-        sources: [...new Set([...prior.sources, rec.source])].sort(),
-      });
-    }
-    const regs = [...byId.values()].sort((a, b) =>
+    const regs = group.sort((a, b) =>
       (Number(b.online) - Number(a.online)) || (ms(b.registered_at) - ms(a.registered_at)) || a.id.localeCompare(b.id));
     const [winner, ...older] = regs;
     agents.push({
@@ -168,7 +196,9 @@ export async function readAgents({ sources = [], now = () => new Date() } = {}) 
   const reasons = unavailable.map((u) => `source-unavailable:${u.source}`);
   if (sources.length === 0) reasons.push('no-source-configured');
   const all = projectAgents(records);
-  const agents = all.slice(0, MAX_AGENTS);
+  const agents = all.length > MAX_AGENTS
+    ? [...all.filter(row => row.online === true), ...all.filter(row => row.online !== true)].slice(0, MAX_AGENTS)
+    : all;
   if (all.length > agents.length) reasons.push('truncated');
   return {
     observed_at: now().toISOString(),
@@ -176,8 +206,8 @@ export async function readAgents({ sources = [], now = () => new Date() } = {}) 
     incomplete_reasons: reasons.sort(),
     sources: read.sort(),
     unavailable: unavailable.sort((a, b) => a.source.localeCompare(b.source)),
-    agents: agents.map(({ id, name, harness, state, order_id, working_directory, last_seen, sources: from, history }) => ({
-      id, name, harness, state, order_id, working_directory, last_seen, sources: from, history,
+    agents: agents.map(({ id, name, harness, state, online, order_id, working_directory, last_seen, sources: from, history }) => ({
+      id, name, harness, state, online, order_id, working_directory, last_seen, sources: from, history,
     })),
   };
 }

@@ -689,6 +689,7 @@
       const card = element('article', undefined, 'colony-agent');
       const active = colonyOrders().find(row => row.order.order_id === agent.order_id && row.order.assignee === agent.name && row.execution === 'running');
       card.append(element('strong', agent.name || agent.id), element('p', agent.harness || 'Harness unknown'),
+        element('small', agent.online === true ? 'Online' : agent.online === false ? 'Offline' : 'Presence unknown'),
         element('small', active ? 'Running verified · ' + colonyOrderTitle(active.order) : 'Activity unknown'),
         element('small', 'Last seen ' + (formatTime(agent.last_seen) || 'unknown')));
       list.append(card);

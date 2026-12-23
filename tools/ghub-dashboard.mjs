@@ -31,7 +31,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { readWorkOrderStatus } from './ghub-work-order-status.mjs';
 import { pageEvents, storeDir } from './ghub-log.mjs';
 import {
-  createAgentRegistrySource, createAgentRuntimeSource, readAgents,
+  createAgentRegistrySource, createAgentRuntimeSource, createAgentMeshRegistrySource, readAgents,
 } from './ghub-agents.mjs';
 import {
   createEscalationFileSource, createEscalationHttpSource, readEscalations,
@@ -1039,6 +1039,7 @@ export function createDashboardServer(options = {}) {
     agentSources: injectedAgentSources,
     agentRuntimeUrl,
     agentRegistryPath,
+    agentRegistrySocket,
     escalationSources: injectedEscalationSources,
     escalationSourceUrl,
     escalationFilePath,
@@ -1169,7 +1170,8 @@ export function createDashboardServer(options = {}) {
   // source is not asked, and the page then says no source is configured.
   const agentSources = injectedAgentSources ?? [
     ...(agentRuntimeUrl ? [createAgentRuntimeSource({ baseUrl: agentRuntimeUrl, now: clock })] : []),
-    ...(agentRegistryPath ? [createAgentRegistrySource({ path: agentRegistryPath, now: clock })] : []),
+    ...(agentRegistrySocket ? [createAgentMeshRegistrySource({ socketPath: agentRegistrySocket, now: clock })]
+      : agentRegistryPath ? [createAgentRegistrySource({ path: agentRegistryPath, now: clock })] : []),
   ];
   const escalationSources = injectedEscalationSources ?? [
     ...(escalationSourceUrl ? [createEscalationHttpSource({ url: escalationSourceUrl })] : []),
@@ -2042,6 +2044,7 @@ if (main) {
         ...(changesWorkspace ? { changesWorkspace } : {}),
         ...(process.env.GHUB_AGENT_RUNTIME_URL ? { agentRuntimeUrl: process.env.GHUB_AGENT_RUNTIME_URL } : {}),
         ...(process.env.GHUB_AGENT_REGISTRY ? { agentRegistryPath: process.env.GHUB_AGENT_REGISTRY } : {}),
+        ...(process.env.GHUB_AGENT_REGISTRY_SOCKET ? { agentRegistrySocket: process.env.GHUB_AGENT_REGISTRY_SOCKET } : {}),
         ...(process.env.GHUB_ESCALATION_URL ? { escalationSourceUrl: process.env.GHUB_ESCALATION_URL } : {}),
         ...(process.env.GHUB_ESCALATION_FILE ? { escalationFilePath: process.env.GHUB_ESCALATION_FILE } : {}),
         ...(transport ? { transportAdapter: transport.adapter } : {}),

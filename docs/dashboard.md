@@ -19,6 +19,16 @@ non-loopback `bindHost` exposes the dashboard beyond loopback (see
 
 Then open `http://127.0.0.1:47820/`. `GHUB_DASHBOARD_PORT` and `GHUB_DASHBOARD_CONFIG` are optional; the configuration file is optional too. There is **no default database path**: without `GHUB_WORK_DB`, `/api/works` reports `source: "unavailable"` and no error text, exactly as it does for a database it cannot read.
 
+### Agent registry presence
+
+Set `GHUB_AGENT_REGISTRY_SOCKET` to the absolute path of an authorized local
+mesh registry Unix socket. The dashboard reads `GET /list` on demand, using no
+additional timer or model calls. The socket takes precedence over the optional
+`GHUB_AGENT_REGISTRY` snapshot file. Reachability is shown separately from
+activity; missing activity and heartbeat timestamps remain unknown. An unreadable
+socket reports incomplete coverage. Agent views retain their authentication
+requirement.
+
 ### First run on a clean install
 
 This is the shortest path from a permanent checkout to the dashboard open in a
