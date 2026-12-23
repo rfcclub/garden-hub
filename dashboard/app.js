@@ -6,6 +6,7 @@
   const queueStatus = document.getElementById('queue-status');
   const queueCategories = document.getElementById('queue-categories');
   const $ = (selector) => document.querySelector(selector);
+  const ORBIT_SECONDS = 24; // keep equal to colony-orbit in styles.css
   const AUTO_REFRESH_MS = 600_000;
   const MANUAL_REFRESH_MS = 60_000;
   const GITHUB_REQUEST_MS = 70_000;
@@ -617,6 +618,18 @@
     renderColonyAgents(colony.agents);
   }
 
+  // Satellites are keyed by agent name so a refresh never restarts their orbit.
+  function colonyOrbit(ring, names) {
+    const nodes = new Map([...ring.children].map(node => [node.textContent, node]));
+    for (const [name, node] of nodes) if (!names.includes(name)) node.remove();
+    names.forEach((name, index) => {
+      let node = nodes.get(name);
+      if (!node) { node = element('span', name); ring.append(node); }
+      const delay = -(ORBIT_SECONDS * index / names.length) + 's';
+      if (node.style.animationDelay !== delay) node.style.animationDelay = delay;
+    });
+  }
+
   function colonySphere() {
     const sphere = element('div', undefined, 'colony-sphere');
     sphere.setAttribute('aria-hidden', 'true');
@@ -641,7 +654,8 @@
       let card = colony.repoCards.get(repo);
       if (!card) {
         card = element('article', undefined, 'colony-repo');
-        const visual = element('div', undefined, 'colony-orbit'); visual.append(colonySphere(), element('div', undefined, 'colony-satellites'));
+        const visual = element('div', undefined, 'colony-orbit'); const tilt = element('div', undefined, 'colony-tilt'); tilt.append(colonySphere());
+        visual.append(tilt, element('div', undefined, 'colony-satellites'));
         card.append(visual, element('h3', repo), element('p'), element('small'));
         colony.repoCards.set(repo, card);
       }
@@ -649,8 +663,7 @@
       const running = orders.filter(row => row.order.repository === repo && row.execution === 'running');
       card.dataset.active = String(running.length > 0);
       const satellites = card.querySelector('.colony-satellites');
-      const namesText = [...new Set(running.map(row => row.order.assignee).filter(Boolean))].join(' · ');
-      colonyText(satellites, namesText);
+      colonyOrbit(satellites, [...new Set(running.map(row => row.order.assignee).filter(Boolean))]);
       const queued = orders.filter(row => row.order.repository === repo && row.execution === 'queued').length;
       const waiting = orders.filter(row => row.order.repository === repo && row.execution === 'waiting').length;
       colonyText(card.children[2], (project ? project.pullRequests.length + (project.partial ? '+' : '') + ' open PR' : 'PR count unknown') +

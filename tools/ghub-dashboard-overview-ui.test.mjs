@@ -365,10 +365,13 @@ test('COLONY-201-2: verified execution and stable cards', async () => {
     assert.equal(doc.querySelector('[data-order="job-1"]').dataset.execution, 'reserved');
     assert.equal(doc.querySelector('[data-order="job-2"]').dataset.execution, 'stale');
     assert.equal(doc.querySelector('[data-order="job-3"]'), null);
+    const satellite = () => doc.querySelector('#colony-repositories .colony-satellites span');
+    await waitFor(() => satellite()?.textContent === 'agent-0', 'orbiting agent');
     rows[0].liveness = 'stale';
     advance(60_001);
     await waitFor(() => card.dataset.execution === 'stale', 'stale refreshed card');
     assert.equal(doc.querySelector('[data-order="job-0"]'), card);
+    assert.equal(satellite(), null);
   } finally { dom.window.close(); }
 });
 
