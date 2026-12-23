@@ -596,3 +596,34 @@ test('ARTBOARD-8: motion is on by default and the button turns it off', async ()
     assert.equal(floor.dataset.motion, 'on');
   } finally { dom.window.close(); }
 });
+
+test('ARTBOARD-9: a repository without attempt evidence reads as unknown, not idle', async () => {
+  for (const available of [false, true]) {
+    const { dom, doc } = openDom(url => new URL(String(url)).pathname === '/api/work-orders'
+      ? reply({ source: 'available', observed_at: time, orders: [], truncated: false, attempt_evidence: { available, rows: [] } })
+      : defaults(url));
+    try {
+      await waitFor(() => doc.querySelector('.colony-repo') && text(doc, 'colony-work-status').includes('open orders'), 'repositories');
+      const card = doc.querySelector('.colony-repo');
+      assert.equal(card.dataset.active, available ? 'false' : 'unknown');
+      assert.equal(card.querySelector('.colony-none').textContent, available ? 'no agent on it' : 'agent activity unknown');
+    } finally { dom.window.close(); }
+  }
+});
+
+test('ARTBOARD-10: a pull request without a fresh review verdict is shown as unknown', async () => {
+  const order = { kind: 'implement', state: 'claimed', open: true, order_id: 'pr-job', repository: repo, issue: 5, pull_request: 9, assignee: 'worker' };
+  const row = { order_id: order.order_id, is_current: 1, state: 'running', liveness: 'active', execution_started_at: time };
+  const { dom, doc } = openDom(url => {
+    const path = new URL(String(url)).pathname;
+    if (path === '/api/work-orders') return reply({ source: 'available', observed_at: time, orders: [order], truncated: false, attempt_evidence: { available: true, rows: [row] } });
+    if (path === '/api/github/review-state') return reply({}, false);
+    return defaults(url);
+  });
+  try {
+    await waitFor(() => doc.querySelector('#colony-workers [data-order="pr-job"]'), 'held order');
+    const card = doc.querySelector('#colony-workers [data-order="pr-job"]');
+    assert.equal(card.dataset.k, 'unverified');
+    assert.match(card.textContent, /review unknown/);
+  } finally { dom.window.close(); }
+});

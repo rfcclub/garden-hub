@@ -553,6 +553,9 @@
 
   const COLONY_EXECUTION_LABEL = { running: 'Running verified', reserved: 'Reserved', stale: 'Stale', queued: 'Queued', waiting: 'Waiting', unknown: 'Execution unknown' };
   const COLONY_VERDICT_WORD = { open: 'PR open', changes: 'CR', approved: 'approved', ready: 'merge-ready' };
+  // A verdict outlives one GitHub refresh and its reads, no longer.
+  const COLONY_VERDICT_TTL_MS = 150_000;
+  const COLONY_VERDICT_READS = 40;
   const COLONY_SLOTS = 8;
   const COLONY_QUEUE_SHOWN = 6;
 
@@ -570,12 +573,14 @@
   }
 
   function colonyVerdict(order) {
-    return order.pull_request ? colony.reviews.get(order.repository + '#' + order.pull_request) : undefined;
+    const read = order.pull_request ? colony.reviews.get(order.repository + '#' + order.pull_request) : undefined;
+    return read && performance.now() - read.at < COLONY_VERDICT_TTL_MS ? read.state : undefined;
   }
 
   function colonyStateKey(order, execution) {
     if (execution === 'stale' || execution === 'unknown') return execution;
-    return colonyVerdict(order) || (execution === 'running' ? 'working' : execution);
+    if (order.pull_request) return colonyVerdict(order) || 'unverified';
+    return execution === 'running' ? 'working' : execution;
   }
 
   // One node per order: it keeps its identity while it moves, so a move can be animated.
@@ -598,7 +603,7 @@
     if (href) { link.href = href; link.rel = 'noopener noreferrer'; } else link.removeAttribute('href');
     colonyText(title, colonyOrderTitle(order));
     colonyText(holder, order.assignee || 'Unassigned');
-    colonyText(word, COLONY_VERDICT_WORD[card.dataset.k] || card.dataset.k);
+    colonyText(word, card.dataset.k === 'unverified' ? 'review unknown' : COLONY_VERDICT_WORD[card.dataset.k] || card.dataset.k);
     load.hidden = execution !== 'running';
     const detail = [COLONY_EXECUTION_LABEL[execution] || execution, order.repository || 'Repository withheld',
       order.updated_at ? formatTime(order.updated_at) : 'Update time unknown'].join(' · ');
@@ -873,11 +878,16 @@
       }
       const project = colony.projects.get(repo);
       const running = orders.filter(row => row.order.repository === repo && row.execution === 'running');
-      card.dataset.active = String(running.length > 0);
+      // Idle is a claim: it needs complete evidence. Otherwise the repository reads as unknown.
+      const known = colony.workload?.attempt_evidence?.available === true && colony.workload.truncated !== true
+        && !orders.some(row => (row.order.repository === repo || row.order.repository_withheld) && (row.execution === 'unknown' || row.execution === 'stale'));
+      card.dataset.active = running.length ? 'true' : known ? 'false' : 'unknown';
       const agents = new Map();
       for (const { order } of running) if (order.assignee && !agents.has(order.assignee)) agents.set(order.assignee, colonyVerdict(order));
       colonyOrbit(card.querySelector('.colony-satellites'), agents);
-      card.querySelector('.colony-none').hidden = agents.size > 0;
+      const none = card.querySelector('.colony-none');
+      none.hidden = agents.size > 0;
+      colonyText(none, known ? 'no agent on it' : 'agent activity unknown');
       const queuedCount = orders.filter(row => row.order.repository === repo && row.execution === 'queued').length;
       const waitingCount = orders.filter(row => row.order.repository === repo && row.execution === 'waiting').length;
       colonyText(card.children[2], (project ? project.pullRequests.length + (project.partial ? '+' : '') + ' open PR' : 'PR count unknown') +
@@ -910,11 +920,11 @@
       const wanted = new Map(colonyOrders()
         .filter(({ order }) => order.pull_request && colony.repositories.includes(order.repository))
         .map(({ order }) => [order.repository + '#' + order.pull_request, order]));
-      for (const [key, order] of [...wanted].slice(0, 12)) {
+      for (const [key, order] of [...wanted].slice(0, COLONY_VERDICT_READS)) {
         try {
           const result = await fetchJSON('/api/github/review-state', { repo: order.repository, number: order.pull_request }, GITHUB_REQUEST_MS);
           if (!COLONY_VERDICT_WORD[result.state]) throw new Error('unavailable');
-          colony.reviews.set(key, result.state);
+          colony.reviews.set(key, { state: result.state, at: performance.now() });
         } catch { colony.reviews.delete(key); }
       }
       if (wanted.size) { renderColonyWork(); renderColonyQueue(colony.ownerQueue); }
