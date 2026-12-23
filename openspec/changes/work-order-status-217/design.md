@@ -1,0 +1,3 @@
+# Design
+
+The caller supplies a database path, a repository allowlist, and optionally a clock. The reader opens its own node:sqlite connection with `readOnly: true`, issues only the ANIMA view SELECT, and closes the connection. It returns an explicit projection, never the database or query error. A current running attempt counts only with an execution start and an unexpired lease. Claimed is reserved, not executing. `liveness: active` indicates only that the lease remains valid, including for claimed attempts without an execution start; consumers must also require `is_current`, `state: running`, and `execution_started_at` before displaying running. Expiry equality is stale; absent or invalid expiry is unknown. Other sources and sessions remain outside this projection.
