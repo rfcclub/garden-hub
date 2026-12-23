@@ -408,6 +408,7 @@ test('COLONY-201-4: conflicting attempt and missing agent evidence stay unknown'
     await waitFor(() => doc.querySelector('[data-order="job-identity"]') && text(doc, 'colony-local').includes('worker'), 'observations');
     assert.equal(doc.querySelector('[data-order="job-identity"]').dataset.execution, 'unknown');
     assert.match(text(doc, 'colony-local'), /Activity unknown/);
+    assert.notEqual(doc.querySelector('#colony-local .colony-agent').dataset.activity, 'running');
     assert.doesNotMatch(text(doc, 'colony-local'), /Running verified|idle/);
   } finally { dom.window.close(); }
 });

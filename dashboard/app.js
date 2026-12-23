@@ -594,7 +594,7 @@
       if (before && card.animate) {
         const after = card.getBoundingClientRect();
         if (before.width && after.width && (before.left !== after.left || before.top !== after.top)) {
-          card.animate([{ transform: 'translate(' + (before.left - after.left) + 'px,' + (before.top - after.top) + 'px)' }, { transform: 'none' }], { duration: 350, easing: 'ease-out' });
+          card.animate([{ transform: 'translate(' + (before.left - after.left) + 'px,' + (before.top - after.top) + 'px)' }, { transform: 'none' }], { duration: 700, easing: 'ease-in-out' });
         }
       }
       seen.add(order.order_id);
@@ -701,6 +701,9 @@
     for (const agent of page?.agents || []) {
       const card = element('article', undefined, 'colony-agent');
       const active = colonyOrders().find(row => row.order.order_id === agent.order_id && row.order.assignee === agent.name && row.execution === 'running');
+      card.dataset.activity = active ? 'running' : agent.online === true ? 'online' : 'unknown';
+      // The list is rebuilt on refresh; a clock-based delay keeps the border in phase.
+      card.style.animationDelay = -(performance.now() % 12_000) / 1000 + 's';
       card.append(element('strong', agent.name || agent.id), element('p', agent.harness || 'Harness unknown'),
         element('small', agent.online === true ? 'Online' : agent.online === false ? 'Offline' : 'Presence unknown'),
         element('small', active ? 'Running verified · ' + colonyOrderTitle(active.order) : 'Activity unknown'),
