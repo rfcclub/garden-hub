@@ -429,3 +429,21 @@ test('LANE-222: Track counts only open verified orders and discloses withheld co
     assert.match(text(doc, 'colony-work-status'), /1\+ verified running/);
   } finally { dom.window.close(); }
 });
+
+
+test('AGENTS-217-4: Colony shows presence separately from activity', async () => {
+  const { dom, doc } = openDom(url => {
+    if (new URL(String(url)).pathname === '/api/agents') return reply({ complete: true, agents: [
+      { id: 'one', name: 'first', online: true, state: 'unknown' },
+      { id: 'two', name: 'second', online: false, state: 'offline' },
+    ] });
+    return defaults(url);
+  });
+  try {
+    await waitFor(() => text(doc, 'colony-local').includes('first'), 'agent presence');
+    const cards = [...doc.querySelectorAll('#colony-local .colony-agent')];
+    assert.match(cards[0].textContent, /Online/);
+    assert.match(cards[0].textContent, /Activity unknown/);
+    assert.match(cards[1].textContent, /Offline/);
+  } finally { dom.window.close(); }
+});
