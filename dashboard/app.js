@@ -644,7 +644,7 @@
 
   // Motion only follows a real change: nothing moves on the first load.
   function colonyFlip(before) {
-    if (!colony.rendered || state.view !== 'floor' || window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) return;
+    if (!colony.rendered || state.view !== 'floor' || $('[data-view="floor"]').dataset.motion === 'off') return;
     const moves = new Map();
     for (const [node, from] of before) {
       if (!node.isConnected || !node.animate || !from.width) continue;
@@ -660,6 +660,25 @@
         { duration: 1100, easing: 'cubic-bezier(.4,0,.2,1)' });
     }
   }
+
+  // The owner asked for a moving floor, so motion does not follow the system setting by default.
+  function colonyMotion(on) {
+    const button = $('#colony-motion');
+    $('[data-view="floor"]').dataset.motion = on ? 'on' : 'off';
+    button.setAttribute('aria-pressed', String(on));
+    button.textContent = 'Motion: ' + (on ? 'on' : 'off');
+  }
+  function colonyMotionSetup() {
+    let stored = null;
+    try { stored = window.localStorage.getItem('colony-motion'); } catch { /* storage may be blocked */ }
+    colonyMotion(stored !== 'off');
+    $('#colony-motion').addEventListener('click', () => {
+      const on = $('[data-view="floor"]').dataset.motion === 'off';
+      colonyMotion(on);
+      try { window.localStorage.setItem('colony-motion', on ? 'on' : 'off'); } catch { /* storage may be blocked */ }
+    });
+  }
+  colonyMotionSetup();
 
   function renderColonyWork() {
     const page = colony.workload;

@@ -569,4 +569,5 @@ td:first-child { color: var(--muted); }
   .colony-squares { width: 100%; margin-top: 0; grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .colony-box { grid-template-columns: 1fr 1fr; width: 100%; }
 }
-@media (prefers-reduced-motion: reduce) { .colony-floor * { animation: none !important; transition: none !important; } .colony-floor .colony-rail .queue-item::before { animation: none !important; } }
+/* Motion is on unless the viewer turns it off with the button in the heading. */
+.colony-floor[data-motion="off"] *, .colony-floor[data-motion="off"] *::before, .colony-floor[data-motion="off"] *::after { animation: none !important; transition: none !important; }

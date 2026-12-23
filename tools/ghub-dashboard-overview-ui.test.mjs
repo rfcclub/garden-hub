@@ -582,3 +582,17 @@ test('ARTBOARD-7: a refresh keeps the globe, satellite and reviewer nodes', asyn
     nodes.forEach((selector, i) => assert.equal(doc.querySelector(selector), before[i], selector));
   } finally { dom.window.close(); }
 });
+
+test('ARTBOARD-8: motion is on by default and the button turns it off', async () => {
+  const { dom, doc } = openDom();
+  try {
+    const floor = doc.querySelector('[data-view="floor"]');
+    const button = doc.getElementById('colony-motion');
+    assert.equal(floor.dataset.motion, 'on');
+    button.click();
+    assert.equal(floor.dataset.motion, 'off');
+    assert.equal(button.getAttribute('aria-pressed'), 'false');
+    button.click();
+    assert.equal(floor.dataset.motion, 'on');
+  } finally { dom.window.close(); }
+});
