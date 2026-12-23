@@ -188,7 +188,14 @@ export function createGithubReader({ repositories, run }) {
             state: boundedText(row.state, 30),
           };
           if (item.titleTruncated || (typeof row.state === 'string' && row.state.length > 30)) partial = true;
-          if (row.pull_request) pullRequests.push(item); else issues.push(item);
+          if (row.pull_request) pullRequests.push(item);
+          else {
+            const labels = Array.isArray(row.labels) && row.labels.every(label => typeof label?.name === 'string')
+              ? row.labels.map(label => label.name) : null;
+            item.intentApprovalRequested = labels ? labels.includes('orca:intent') && !labels.includes('orca:approved') : null;
+            if (typeof row.created_at === 'string') item.createdAt = boundedText(row.created_at, 40);
+            issues.push(item);
+          }
         }
         return { repo, fetchedAt: new Date().toISOString(), partial, issues, pullRequests };
       });

@@ -38,39 +38,41 @@
 
       <div class="surface-stack">
         <section class="surface colony-floor" data-view="floor" aria-labelledby="colony-title">
-          <header class="colony-heading"><div><h1 id="colony-title">Colony</h1><p id="colony-work-status" class="meta" role="status">Loading work lanes…</p></div><button type="button" class="secondary-button" data-go="track">Track progress ↗</button></header>
+          <header class="colony-heading"><h1 id="colony-title">Colony</h1><p id="colony-work-status" class="colony-mono" role="status">Loading work lanes…</p><button type="button" class="secondary-button" data-go="track">Track progress ↗</button></header>
           <div class="colony-layout">
             <div class="colony-main">
               <section class="colony-panel" aria-labelledby="colony-repo-title">
-                <h2 id="colony-repo-title">Repositories</h2>
+                <div class="colony-section-heading"><h2 id="colony-repo-title">Repositories</h2><span>6 max · satellites = agents on the repo</span></div>
                 <div id="colony-repositories" class="colony-repos"><p class="meta">Loading repositories…</p></div>
               </section>
               <section class="colony-panel" aria-labelledby="colony-work-title">
-                <h2 id="colony-work-title">Worklane <span class="colony-tag">CORE</span></h2>
-                <p class="colony-legend"><span data-k="working">working</span><span data-k="open">PR open</span><span data-k="changes">CR</span><span data-k="ready">merge-ready</span></p>
+                <div class="colony-section-heading"><h2 id="colony-work-title">Worklane</h2><span>squares = work orders</span></div>
+                <div class="colony-lane-head"><span>CORE · <span id="colony-worker-roster-status">Worker roster unavailable</span></span><p class="colony-legend"><span data-k="working">working</span><span data-k="open">PR open</span><span data-k="changes">CR</span><span data-k="approved">approved</span><span data-k="ready">merge-ready</span></p></div>
                 <div class="colony-work-grid">
-                  <div><h3>Queue <small>Source order, execution order unavailable</small></h3><div id="colony-queue" class="colony-stack"></div></div>
-                  <div><h3>Workers</h3><div id="colony-workers" class="colony-workers"></div></div>
+                  <div class="colony-queue-column"><p class="colony-mono">QUEUE · <span id="colony-work-queue-count">Queue unknown</span></p><div id="colony-queue" class="colony-queue"></div></div>
+                  <svg class="colony-flow" width="34" height="100" viewBox="0 0 34 100" aria-hidden="true"><path d="M3 30H34 M3 50H34 M3 70H34"/></svg>
+                  <div id="colony-workers" class="colony-squares"></div>
                 </div>
-                <p id="colony-agent-status" class="meta">Loading agent observations…</p>
+                <div class="colony-free"><span class="colony-mono">NO CLAIM</span><div id="colony-worker-roster"></div></div>
+                <p id="colony-agent-status" class="colony-sr">Loading agent observations…</p>
                 <div class="colony-cli">
-                  <div><h3>CLI · local / host unreported</h3><div id="colony-local" class="colony-box"></div></div>
-                  <div class="colony-link" aria-hidden="true"></div>
-                  <div><h3>CLI · remote</h3><div id="colony-remote" class="colony-box"><p class="meta">Remote host evidence unavailable</p></div></div>
-                  <div><h3>Forge Queen</h3><div class="colony-reserved">reserved</div></div>
+                  <div><h3>CLI · local</h3><div id="colony-local" class="colony-box colony-box-local"></div></div>
+                  <svg class="colony-flow" width="70" height="180" viewBox="0 0 70 180" aria-hidden="true"><path d="M2 60H68 M2 90H68 M2 120H68"/></svg>
+                  <div><h3>CLI · remote (VPS)</h3><div id="colony-remote" class="colony-box"><p class="meta">Remote host evidence unavailable</p></div></div>
+                  <div class="colony-queen"><h3>Forge Queen</h3><div class="colony-reserved" id="colony-forge-queue">reserved</div></div>
                 </div>
               </section>
               <section class="colony-panel" aria-labelledby="colony-review-title">
-                <h2 id="colony-review-title">Review lane</h2>
-                <div class="colony-pair colony-review">
-                  <div><h3>Waiting for work <small>Reviewer availability unknown</small></h3><div id="colony-review-queue" class="colony-stack"></div></div>
-                  <div><h3>Review assignments</h3><div id="colony-reviewers" class="colony-workers"></div></div>
+                <div class="colony-section-heading"><h2 id="colony-review-title">Review lane</h2><span><span id="colony-review-roster-status">Reviewer roster unavailable</span> · crossing the line = took a PR</span></div>
+                <div class="colony-review">
+                  <div><h3>Waiting for work</h3><div id="colony-review-roster" class="colony-bench"></div><p class="colony-mono">QUEUED · <span id="colony-review-queue-count">Queue unknown</span></p><div id="colony-review-queue" class="colony-chips"></div></div>
+                  <div><h3 class="colony-working">Working</h3><div id="colony-reviewers" class="colony-bench"></div></div>
                 </div>
               </section>
             </div>
-            <aside class="colony-rail">
-              <section class="colony-panel"><h2>Approve</h2><div id="colony-approve"><p class="meta">Approval source unavailable</p></div></section>
-              <section class="colony-panel"><h2>Focus</h2><div id="colony-focus"><p class="meta">Loading owner queue…</p></div></section>
+            <aside class="colony-rail colony-panel">
+              <h2 class="colony-approve-title">Approve<span id="colony-approve-count"></span></h2><div id="colony-approve"><p class="meta">Approval source unavailable</p></div>
+              <h2>Focus</h2><div id="colony-focus"><p class="meta">Loading owner queue…</p></div>
             </aside>
           </div>
         </section>

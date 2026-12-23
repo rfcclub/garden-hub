@@ -164,3 +164,12 @@ test('WORKLOAD-7: absent attempt view retains legacy orders without execution co
     assert.deepEqual(body.attempt_evidence, { available: false, rows: [], activeCounts: null });
   });
 });
+
+test('WORKLOAD-ROSTER: explicit reviewer roster is separate from order assignments', async () => {
+  const dbPath = fixture([{ state: 'claimed', assignee: 'other' }]);
+  await withServer({ dbPath, config: { repositories: [allowed], reviewers: ['one', 'two', 'one'], reviewersObservedAt: '2026-12-06T12:00:00.000Z', workers: ['worker', 'worker'], workersObservedAt: '2026-12-06T12:00:00.000Z' } }, async base => {
+    const body = await get(base);
+    assert.deepEqual(body.reviewer_roster, { agents: ['one', 'two'], observed_at: '2026-12-06T12:00:00.000Z' });
+    assert.deepEqual(body.worker_roster, { agents: ['worker'], observed_at: '2026-12-06T12:00:00.000Z' });
+  });
+});

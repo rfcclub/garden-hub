@@ -61,6 +61,7 @@ function setup(queueResponses, config = {}) {
   };
   window.eval(script);
   return { window, document: window.document, timers, timeouts, signals, agentSignals,
+    queueTimers: () => [...timers.values()].filter(timer => timer.fn.name === 'refreshOwnerQueue'),
     calls: () => calls, agentCalls: () => agentCalls,
     tick: async () => { for (const timer of [...timers.values()]) timer.fn(); await flush(); },
     expireTimeouts: async () => {
@@ -81,7 +82,7 @@ test('QUEUE-UI-1: refresh_seconds reloads and replaces prior results', async () 
     await flush();
     assert.equal(app.calls(), 1);
     assert.match(app.document.getElementById('queue-list').textContent, /Needs a decision/);
-    assert.deepEqual([...app.timers.values()].map((timer) => timer.ms), [5000]);
+    assert.deepEqual(app.queueTimers().map((timer) => timer.ms), [5000]);
     await app.tick();
     assert.equal(app.calls(), 2);
     assert.doesNotMatch(app.document.getElementById('queue-list').textContent, /Needs a decision/);
@@ -92,7 +93,7 @@ test('QUEUE-UI-2: the refresh timer is cleared when the page unmounts', async ()
   const app = setup([queue([first])]);
   try {
     await flush();
-    assert.equal(app.timers.size, 1);
+    assert.equal(app.queueTimers().length, 1);
     app.window.dispatchEvent(new app.window.Event('pagehide'));
     assert.equal(app.timers.size, 0);
     await app.tick();
@@ -131,7 +132,7 @@ test('QUEUE-UI-5: a refresh failure is shown as unavailable, not an empty succes
     assert.match(app.document.getElementById('queue-status').textContent, /unavailable/i);
     assert.doesNotMatch(app.document.getElementById('queue-status').textContent, /empty|current/i);
     assert.doesNotMatch(app.document.getElementById('queue-list').textContent, /no active items|no matching items|current/i);
-    assert.deepEqual([...app.timers.values()].map((timer) => timer.ms), [5000]);
+    assert.deepEqual(app.queueTimers().map((timer) => timer.ms), [5000]);
   } finally { app.close(); }
 });
 
@@ -142,7 +143,7 @@ test('QUEUE-UI-9: refresh updates ages and replaces a changed interval', async (
     assert.match(app.document.getElementById('queue-list').textContent, /source updated less than two minutes ago/i);
     await app.tick();
     assert.match(app.document.getElementById('queue-list').textContent, /source updated 10 minutes ago/i);
-    assert.deepEqual([...app.timers.values()].map((timer) => timer.ms), [10000]);
+    assert.deepEqual(app.queueTimers().map((timer) => timer.ms), [10000]);
   } finally { app.close(); }
 });
 
@@ -190,7 +191,7 @@ test('QUEUE-UI-7: reopening from pagehide resumes refreshing', async () => {
     app.window.dispatchEvent(new app.window.PageTransitionEvent('pageshow', { persisted: true }));
     await flush();
     assert.equal(app.calls(), 2);
-    assert.equal(app.timers.size, 1);
+    assert.equal(app.queueTimers().length, 1);
     assert.doesNotMatch(app.document.getElementById('queue-list').textContent, /Needs a decision/);
   } finally { app.close(); }
 });
@@ -200,7 +201,7 @@ test('QUEUE-UI-8: an initial failure is retried while mounted', async () => {
   try {
     await flush();
     assert.match(app.document.getElementById('queue-status').textContent, /unavailable/i);
-    assert.equal(app.timers.size, 1);
+    assert.equal(app.queueTimers().length, 1);
     await app.tick();
     assert.equal(app.calls(), 2);
     assert.match(app.document.getElementById('queue-list').textContent, /Needs a decision/);
@@ -253,7 +254,7 @@ test('QUEUE-TIMEOUT-1: a hung initial request becomes unavailable, retries, and 
     await app.expireTimeouts();
     assert.match(app.document.getElementById('queue-status').textContent, /unavailable/i);
     assert.equal(app.signals[0].aborted, true);
-    assert.deepEqual([...app.timers.values()].map((timer) => timer.ms), [60000]);
+    assert.deepEqual(app.queueTimers().map((timer) => timer.ms), [60000]);
     await app.tick();
     assert.equal(app.calls(), 2);
     assert.match(app.document.getElementById('queue-list').textContent, /Needs a decision/);
@@ -478,7 +479,7 @@ function agentsPage(agents = [], overrides = {}) {
 
 const agentRow = (state) => ({ id: 'a1', name: 'aura', harness: 'omp', state, sources: ['agent-runtime'] });
 
-test('AGENTS-UI-1: the queue refresh also reloads the agent view (#176)', async () => {
+test('AGENTS-UI-1: independent refresh reloads the agent view (#176)', async () => {
   const app = setup([queue([])], { agents: [agentsPage([agentRow('working')]), agentsPage([agentRow('idle')])] });
   try {
     await flush();
