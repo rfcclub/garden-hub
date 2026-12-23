@@ -13,7 +13,9 @@
     "test:wake:live-omp": "GHUB_TEST_LIVE_OMP=1 node --test tests/common-mcp-channel-wake/omp-native-smoke.mjs"
   },
   "devDependencies": {
+    "gdp-wired": "0.73.0",
     "jsdom": "^31.0.0",
+    "typescript": "5.9.3",
     "vitest": "^5.0.4"
   },
   "dependencies": {

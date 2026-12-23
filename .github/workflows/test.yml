@@ -18,6 +18,7 @@ jobs:
           node-version: "24"
           cache: npm
       - run: npm ci
+      - run: bash scripts/test-gdp-wired.sh
       - run: npm test
       - run: npm run test:orca
       - run: npm run test:wake
