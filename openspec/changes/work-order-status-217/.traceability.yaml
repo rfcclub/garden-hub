@@ -1,0 +1,10 @@
+scenarios:
+  - scenario: read-only-lane-evidence-missing-and-empty-views
+    test: tests/work-order-status-217/orca.test.ts
+    assertion: missing and failed query are unavailable, empty is zero
+  - scenario: read-only-lane-evidence-current-execution-and-expiry
+    test: tests/work-order-status-217/orca.test.ts
+    assertion: current attempts require an execution start and a strictly unexpired lease
+  - scenario: read-only-lane-evidence-invalid-lease-deadline
+    test: tests/work-order-status-217/orca.test.ts
+    assertion: invalid lease expiry is redacted and yields unknown liveness without hiding other rows
