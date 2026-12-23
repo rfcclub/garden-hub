@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -113,5 +113,54 @@ test('WORKLOAD-5: GET-only and the database is not modified', async () => {
   await withServer({ dbPath, config: { repositories: [allowed] } }, async base => {
     assert.equal((await fetch(`${base}/api/work-orders`, { method: 'POST' })).status, 405);
     assert.equal((await fetch(`${base}/api/work-orders`, { headers: { origin: 'https://outside.example' } })).status, 403);
+  });
+});
+
+
+test('WORKLOAD-6: current attempts expose separate work and review execution counts', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'ghub-attempts-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const dbPath = join(dir, 'work.sqlite');
+  const db = new DatabaseSync(dbPath);
+  db.exec(readFileSync(new URL('../tests/work-order-status-217/anima-schema.sql', import.meta.url), 'utf8'));
+  const insert = db.prepare('INSERT INTO work_orders (order_id, unique_key, kind, repo, state, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)');
+  const attempt = db.prepare('INSERT INTO work_order_attempts (order_id, attempt, lane, kind, state, execution_started_at, lease_expires_at) VALUES (?, 1, ?, ?, ?, ?, ?)');
+  for (const [i, kind, repo, state, lease] of [
+    [1, 'implement', allowed, 'claimed', '2099-01-01T00:00:00Z'],
+    [2, 'review', allowed, 'claimed', '2099-01-01T00:00:00Z'],
+    [3, 'review', allowed, 'open', '2099-01-01T00:00:00Z'],
+    [4, 'review', allowed, 'claimed', '2000-01-01T00:00:00Z'],
+    [5, 'review', outside, 'claimed', '2099-01-01T00:00:00Z'],
+  ]) {
+    const id = 'ord_' + String(i).padStart(10, '0');
+    insert.run(id, id, kind, repo, state, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+    attempt.run(id, kind === 'review' ? 'review' : 'work', kind, 'running', '2026-01-01T00:00:00Z', lease);
+  }
+  db.close();
+  await withServer({ dbPath, config: { repositories: [allowed] } }, async base => {
+    const body = await get(base);
+    assert.equal(body.attempt_evidence.available, true);
+    assert.deepEqual(body.attempt_evidence.activeCounts, { work: 1, review: 1, total: 2 });
+    assert.deepEqual(body.attempt_evidence.rows.map(r => [r.order_id, r.attempt, r.state, r.liveness]), [
+      ['ord_0000000001', 1, 'running', 'active'],
+      ['ord_0000000002', 1, 'running', 'active'],
+      ['ord_0000000003', null, 'queued', 'queued'],
+      ['ord_0000000004', 1, 'running', 'stale'],
+    ]);
+    assert.doesNotMatch(JSON.stringify(body.attempt_evidence), /outside-org/);
+  });
+  await withServer({ dbPath }, async base => {
+    const body = await get(base);
+    assert.equal(body.source, 'available');
+    assert.deepEqual(body.attempt_evidence, { available: false, rows: [], activeCounts: null });
+  });
+});
+
+test('WORKLOAD-7: absent attempt view retains legacy orders without execution counts', async () => {
+  await withServer({ dbPath: fixture([{ state: 'claimed' }]), config: { repositories: [allowed] } }, async base => {
+    const body = await get(base);
+    assert.equal(body.source, 'available');
+    assert.equal(body.orders.length, 1);
+    assert.deepEqual(body.attempt_evidence, { available: false, rows: [], activeCounts: null });
   });
 });

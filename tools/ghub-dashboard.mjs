@@ -28,6 +28,7 @@ import { isIP } from 'node:net';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
+import { readWorkOrderStatus } from './ghub-work-order-status.mjs';
 import { pageEvents, storeDir } from './ghub-log.mjs';
 import {
   createAgentRegistrySource, createAgentRuntimeSource, readAgents,
@@ -1941,7 +1942,14 @@ export function createDashboardServer(options = {}) {
       const unavailable = { source: 'unavailable', observed_at: observedAt, orders: [], truncated: null };
       if (!dbPath) return json(res, 200, unavailable);
       try {
-        return json(res, 200, { source: 'available', observed_at: observedAt, ...readWorkOrders(dbPath, config) });
+        const page = readWorkOrders(dbPath, config);
+        const repositories = [...config.repositoryLabels.keys()];
+        const attemptEvidence = repositories.length ? readWorkOrderStatus(dbPath, {
+          repositories, nowMs: Date.parse(observedAt), liveOnly: true,
+        }) : { available: false, rows: [], activeCounts: null };
+        return json(res, 200, { source: 'available', observed_at: observedAt, ...page,
+          attempt_evidence: attemptEvidence,
+        });
       } catch {
         return json(res, 200, unavailable);
       }

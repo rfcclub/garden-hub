@@ -520,10 +520,24 @@
       else working.push(order);
     }
     const nowMs = Date.parse(page.observed_at) || Date.now();
+    const evidence = page.attempt_evidence;
+    const attempts = new Map(evidence?.available === true && Array.isArray(evidence.rows)
+      ? evidence.rows.map(row => [row.order_id, row]) : []);
+    function executionLabel(attempt) {
+      if (!attempt) return 'execution unknown';
+      if (attempt.state === 'queued') return 'queued';
+      if (attempt.liveness === 'stale') return 'stale';
+      if (attempt.liveness !== 'active') return 'execution unknown';
+      if (attempt.state === 'claimed') return 'reserved';
+      if (attempt.state === 'running' && attempt.execution_started_at) return 'running verified';
+      return 'execution unknown';
+    }
     function lane(id, title, orders, history = false) {
       const section = element(history ? 'details' : 'section');
       section.id = id;
-      section.append(element(history ? 'summary' : 'h3', `${title} (${orders.length})`));
+      const laneCount = evidence?.available === true ? evidence.activeCounts?.[id === 'working-orders' ? 'work' : 'review'] : null;
+      const executionCount = Number.isSafeInteger(laneCount) && laneCount >= 0 ? `${laneCount} running` : 'running unknown';
+      section.append(element(history ? 'summary' : 'h3', `${title} (${orders.length})${history ? '' : ` · ${executionCount}`}`));
       if (!orders.length) section.append(element('p', 'No open orders', 'meta'));
       const list = element('div', undefined, 'overview-work-list');
       const overflow = element('div', undefined, 'overview-work-list');
@@ -535,6 +549,7 @@
         row.append(element('span', `${order.state} · ${order.kind || 'order'} · ${where}${target} · ${order.order_id}`));
         const bits = [];
         bits.push(order.assignee || 'no assignee');
+        if (!history) bits.push(executionLabel(attempts.get(order.order_id)));
         if (order.review_round !== null) bits.push(`review round ${order.review_round}`);
         if (order.pull_request === null) bits.push('no pull request');
         else bits.push(`pull request #${order.pull_request}`);
