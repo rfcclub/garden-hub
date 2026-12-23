@@ -47,17 +47,17 @@
               </section>
               <section class="colony-panel" aria-labelledby="colony-work-title">
                 <h2 id="colony-work-title">Worklane <span class="colony-tag">CORE</span></h2>
+                <p class="colony-legend"><span data-k="working">working</span><span data-k="open">PR open</span><span data-k="changes">CR</span><span data-k="ready">merge-ready</span></p>
                 <div class="colony-work-grid">
-                  <div><h3>Queue <small>Execution order unavailable</small></h3><div id="colony-queue" class="colony-stack"></div></div>
+                  <div><h3>Queue <small>Source order, execution order unavailable</small></h3><div id="colony-queue" class="colony-stack"></div></div>
                   <div><h3>Workers</h3><div id="colony-workers" class="colony-workers"></div></div>
                 </div>
-              </section>
-              <section class="colony-panel" aria-labelledby="colony-cli-title">
-                <h2 id="colony-cli-title">CLI agents</h2>
                 <p id="colony-agent-status" class="meta">Loading agent observations…</p>
-                <div class="colony-pair">
-                  <div><h3>Local / host unreported</h3><div id="colony-local" class="colony-stack"></div></div>
-                  <div><h3>Remote</h3><div id="colony-remote" class="colony-stack"><p class="meta">Remote host evidence unavailable</p></div></div>
+                <div class="colony-cli">
+                  <div><h3>CLI · local / host unreported</h3><div id="colony-local" class="colony-box"></div></div>
+                  <div class="colony-link" aria-hidden="true"></div>
+                  <div><h3>CLI · remote</h3><div id="colony-remote" class="colony-box"><p class="meta">Remote host evidence unavailable</p></div></div>
+                  <div><h3>Forge Queen</h3><div class="colony-reserved">reserved</div></div>
                 </div>
               </section>
               <section class="colony-panel" aria-labelledby="colony-review-title">

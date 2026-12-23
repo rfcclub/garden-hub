@@ -6,6 +6,8 @@
   const queueStatus = document.getElementById('queue-status');
   const queueCategories = document.getElementById('queue-categories');
   const $ = (selector) => document.querySelector(selector);
+  const WORK_LANES = 8;
+  const QUEUE_SHOWN = 6;
   const ORBIT_SECONDS = 24; // keep equal to colony-orbit in styles.css
   const AUTO_REFRESH_MS = 600_000;
   const MANUAL_REFRESH_MS = 60_000;
@@ -514,7 +516,7 @@
   }
   // The overview is a projection of observations. Cards keep their identity
   // when an order changes lanes; missing evidence never becomes a running job.
-  const colony = { workload: null, repositories: null, projects: new Map(), agents: null, cards: new Map(), repoCards: new Map(), projectReadAt: null, projectFlight: false };
+  const colony = { workload: null, repositories: null, projects: new Map(), agents: null, cards: new Map(), repoCards: new Map(), reviews: new Map(), projectReadAt: null, projectFlight: false };
   const colonyGroups = ['colony-queue', 'colony-workers', 'colony-review-queue', 'colony-reviewers'];
 
   function colonyText(node, value) {
@@ -577,16 +579,22 @@
       const before = animate ? card.getBoundingClientRect() : null;
       card.dataset.execution = execution;
       card.dataset.hasPr = String(Boolean(order.pull_request));
+      const prState = order.pull_request ? colony.reviews.get(order.repository + '#' + order.pull_request) || 'open' : '';
+      card.dataset.pr = prState;
       const [holder, title, detail, link] = card.children;
       colonyText(holder, order.assignee || 'Unassigned');
       colonyText(title, colonyOrderTitle(order));
       const label = execution === 'running' ? 'Running verified' : execution === 'reserved' ? 'Reserved' : execution === 'stale' ? 'Stale' : execution === 'queued' ? 'Queued' : execution === 'waiting' ? 'Waiting' : 'Execution unknown';
-      colonyText(detail, [label, order.repository || 'Repository withheld', order.updated_at ? formatTime(order.updated_at) : 'Update time unknown'].join(' · '));
+      const full = [label, order.repository || 'Repository withheld', order.updated_at ? formatTime(order.updated_at) : 'Update time unknown'].join(' · ');
+      const verdict = { open: 'PR open', changes: 'CR', approved: 'approved', ready: 'merge-ready' }[prState];
+      const short = execution === 'stale' ? 'stale' : execution === 'unknown' ? 'unknown' : verdict || (execution === 'running' ? 'working' : execution);
+      colonyText(detail, group.id === 'colony-workers' ? short : full);
+      card.title = [holder.textContent, title.textContent, full].join(' · ');
       const ref = order.pull_request ? 'pull' : 'issues';
       const number = order.pull_request || order.issue;
       const href = number && order.repository ? safeQueueHref('https://github.com/' + order.repository + '/' + ref + '/' + number) : null;
       link.hidden = !href;
-      if (href) { link.href = href; link.rel = 'noopener noreferrer'; colonyText(link, (order.pull_request ? 'PR #' : 'Issue #') + number); }
+      if (href) { link.href = href; link.rel = 'noopener noreferrer'; colonyText(link, (order.pull_request ? 'PR#' : 'I#') + number); }
       else link.removeAttribute('href');
       const index = counts.get(group.id);
       if (group.children[index] !== card) group.insertBefore(card, group.children[index] || null);
@@ -602,6 +610,11 @@
     for (const [id, card] of colony.cards) if (!seen.has(id)) { card.remove(); colony.cards.delete(id); }
     for (const id of colonyGroups) {
       const group = document.getElementById(id);
+      if (id === 'colony-queue') {
+        group.querySelector('.colony-more')?.remove();
+        if (counts.get(id) > QUEUE_SHOWN) group.append(element('p', '··· +' + (counts.get(id) - QUEUE_SHOWN) + ' more', 'meta colony-more'));
+      }
+      if (id === 'colony-workers') { colonyLanes(group, counts.get(id), Boolean(page)); continue; }
       const message = group.querySelector('.colony-empty');
       if (counts.get(id)) { message?.remove(); continue; }
       const empty = message || element('p', undefined, 'meta colony-empty');
@@ -616,6 +629,16 @@
       : 'Work-order source unavailable');
     renderColonyRepos();
     renderColonyAgents(colony.agents);
+  }
+
+  // The work lane always shows its lanes, so free capacity is visible; more orders add more.
+  function colonyLanes(group, used, sourced) {
+    group.querySelectorAll('.colony-lane').forEach(node => node.remove());
+    for (let lane = used + 1; lane <= WORK_LANES; lane++) {
+      const slot = element('div', undefined, 'colony-lane');
+      slot.append(element('strong', 'Lane ' + lane), element('small', sourced ? 'No open order' : 'Source unavailable'));
+      group.append(slot);
+    }
   }
 
   // Satellites are keyed by agent name so a refresh never restarts their orbit.
@@ -689,6 +712,17 @@
           colony.projects.set(repo, project);
         } catch { colony.projects.delete(repo); }
       }));
+      const wanted = new Map(colonyOrders()
+        .filter(({ order }) => order.pull_request && colony.repositories.includes(order.repository))
+        .map(({ order }) => [order.repository + '#' + order.pull_request, order]));
+      // One at a time: the server refuses reads beyond its in-flight limit.
+      for (const [key, order] of [...wanted].slice(0, 12)) {
+        try {
+          const result = await fetchJSON('/api/github/review-state', { repo: order.repository, number: order.pull_request }, GITHUB_REQUEST_MS);
+          if (!['open', 'changes', 'approved', 'ready'].includes(result.state)) throw new Error('unavailable');
+          colony.reviews.set(key, result.state);
+        } catch { colony.reviews.delete(key); }
+      }
       renderColonyWork();
     } finally { colony.projectFlight = false; }
   }

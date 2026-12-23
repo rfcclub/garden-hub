@@ -338,6 +338,7 @@ test('COLONY-201-1: default floor and separate progress', async () => {
     await waitFor(() => /unavailable/i.test(text(doc, 'colony-work-status')), 'missing workload');
     assert.match(text(doc, 'colony-approve'), /unavailable/i);
     assert.equal(doc.querySelectorAll('#colony-workers [data-order]').length, 0);
+    assert.equal(doc.querySelectorAll('#colony-workers .colony-lane').length, 8);
     doc.querySelector('[data-go="track"]').click();
     assert.equal(doc.querySelector('[data-view="track"]').hidden, false);
     assert.equal(doc.querySelector('[data-view="floor"]').hidden, true);
@@ -365,6 +366,7 @@ test('COLONY-201-2: verified execution and stable cards', async () => {
     assert.equal(doc.querySelector('[data-order="job-1"]').dataset.execution, 'reserved');
     assert.equal(doc.querySelector('[data-order="job-2"]').dataset.execution, 'stale');
     assert.equal(doc.querySelector('[data-order="job-3"]'), null);
+    assert.equal(doc.querySelector('#colony-workers').children.length, 8);
     const satellite = () => doc.querySelector('#colony-repositories .colony-satellites span');
     await waitFor(() => satellite()?.textContent === 'agent-0', 'orbiting agent');
     rows[0].liveness = 'stale';

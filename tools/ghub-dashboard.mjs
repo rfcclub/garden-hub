@@ -1744,6 +1744,17 @@ export function createDashboardServer(options = {}) {
       );
     }
 
+    if (url.pathname === '/api/github/review-state') {
+      const names = url.searchParams.getAll('repo');
+      const numbers = url.searchParams.getAll('number');
+      if (names.length !== 1 || numbers.length !== 1) return json(res, 400, { error: 'Invalid request' });
+      return void github.reviewState(names[0], numbers[0]).then(
+        result => json(res, 200, result),
+        error => json(res, error instanceof GithubInputError ? error.status : 503,
+          githubErrorPayload(error, 'Invalid request')),
+      );
+    }
+
     if (url.pathname === '/api/github/review') {
       const names = url.searchParams.getAll('repo');
       const numbers = url.searchParams.getAll('number');

@@ -193,6 +193,30 @@ export function createGithubReader({ repositories, run }) {
         return { repo, fetchedAt: new Date().toISOString(), partial, issues, pullRequests };
       });
     },
+    // Two reads only: enough to colour a work order without fetching the diff.
+    async reviewState(value, inputNumber) {
+      const repo = repoName(value);
+      const number = numberOf(inputNumber);
+      return withinLimit(async () => {
+        const path = `repos/${repo}/pulls/${number}`;
+        const { value: pr } = await readJson(api(path));
+        const { value: rows, linkPresent } = await readJson(api(`${path}/reviews?per_page=100`));
+        if (!pr || !isSha(pr.head?.sha) || !Array.isArray(rows)) throw new Error('unavailable');
+        const latest = new Map();
+        for (const row of rows) {
+          if (['APPROVED', 'CHANGES_REQUESTED', 'DISMISSED'].includes(row?.state) && row.user?.login) latest.set(row.user.login, row);
+        }
+        const verdicts = [...latest.values()];
+        const partial = linkPresent || rows.length >= MAX_ROWS;
+        let state = 'open';
+        if (verdicts.some(row => row.state === 'CHANGES_REQUESTED')) state = 'changes';
+        else if (!partial && verdicts.some(row => row.state === 'APPROVED' && row.commit_id === pr.head.sha)) {
+          // "clean" is GitHub's own verdict: no conflict, required and reported checks pass.
+          state = pr.mergeable_state === 'clean' && pr.draft !== true ? 'ready' : 'approved';
+        }
+        return { repo, number, state, fetchedAt: new Date().toISOString() };
+      });
+    },
     async review(value, inputNumber) {
       const repo = repoName(value);
       const number = numberOf(inputNumber);
