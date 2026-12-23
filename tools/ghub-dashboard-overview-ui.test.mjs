@@ -309,3 +309,23 @@ test('Floor keeps long lanes compact without losing orders', async () => {
     assert.match(text(doc, 'review-orders'), /Review lane \(0\)/);
   } finally { dom.window.close(); }
 });
+
+
+test('Floor displays verified execution separately from reservations and stale attempts', async () => {
+  const orders = ['implement', 'review', 'review', 'review'].map((kind, i) => ({
+    kind, state: 'claimed', open: true, order_id: 'job-' + i, repository: repo,
+    issue: i + 1, assignee: 'agent-' + i, review_round: null, pull_request: null,
+  }));
+  const rows = [
+    { order_id: 'job-0', attempt: 1, state: 'running', liveness: 'active', execution_started_at: time },
+    { order_id: 'job-1', attempt: 1, state: 'claimed', liveness: 'active', execution_started_at: null },
+    { order_id: 'job-2', attempt: 1, state: 'running', liveness: 'stale', execution_started_at: time },
+  ];
+  const { dom, doc } = openOrders({ source: 'available', observed_at: time, orders, truncated: false,
+    attempt_evidence: { available: true, rows, activeCounts: { work: 1, review: 0, total: 1 } } });
+  try {
+    await waitFor(() => text(doc, 'workload-groups').includes('agent-3'), 'execution evidence');
+    assert.match(text(doc, 'working-orders'), /Working lane.*1 running.*running verified/s);
+    assert.match(text(doc, 'review-orders'), /Review lane.*0 running.*reserved.*stale.*execution unknown/s);
+  } finally { dom.window.close(); }
+});

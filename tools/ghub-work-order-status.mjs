@@ -15,7 +15,7 @@ const timestamp = value => {
 };
 
 // Open the caller's database read-only; never accept an arbitrary connection.
-export function readWorkOrderStatus(path, { repositories, nowMs = Date.now() } = {}) {
+export function readWorkOrderStatus(path, { repositories, nowMs = Date.now(), liveOnly = false } = {}) {
   const unavailable = { available: false, rows: [], activeCounts: null };
   if (typeof path !== 'string' || !path || path === ':memory:' || !Array.isArray(repositories) || !repositories.every(repo => typeof repo === 'string' && REPO.test(repo)) || !Number.isFinite(nowMs)) return unavailable;
   let db;
@@ -24,6 +24,7 @@ export function readWorkOrderStatus(path, { repositories, nowMs = Date.now() } =
     const rawRows = db.prepare(`SELECT order_id, attempt, is_current, lane, kind, assignee, repo, issue, pr_number, pr_head,
       review_round, state, reason_code, state_since, execution_started_at, lease_renewed_at,
       lease_expires_at, observed_at, finished_at FROM work_order_status_v1
+      ${liveOnly ? "WHERE is_current = 1 AND state IN ('queued', 'claimed', 'running')" : ''}
       ORDER BY order_id ASC, is_current DESC, COALESCE(attempt, 0) DESC`).all();
     const allowed = new Set(repositories.map(repo => repo.toLowerCase()));
     const activeCounts = { work: 0, review: 0, total: 0 };

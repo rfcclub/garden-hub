@@ -1,0 +1,10 @@
+scenarios:
+  - scenario: current-lane-attempt-evidence-available-attempt-evidence
+    test: tests/floor-attempt-evidence/orca.test.ts
+    assertion: 'WORKLOAD-6: current attempts expose separate work and review execution counts'
+  - scenario: current-lane-attempt-evidence-unavailable-evidence
+    test: tests/floor-attempt-evidence/orca.test.ts
+    assertion: 'WORKLOAD-7: absent attempt view retains legacy orders without execution counts'
+  - scenario: current-lane-attempt-evidence-floor-execution-labels
+    test: tests/floor-attempt-evidence/orca.test.ts
+    assertion: Floor displays verified execution separately from reservations and stale attempts
