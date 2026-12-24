@@ -22,8 +22,6 @@ document.addEventListener('click', event => {
   const link = event.target?.closest?.('a[href]');
   if (link && /^https?:/i.test(link.getAttribute('href'))) { link.target = '_blank'; link.rel = 'noopener noreferrer'; }
 }, true);
-// ?beta shows the compact trial layout of the colony view; the default view is unchanged.
-if (new URLSearchParams(location.search).has('beta')) document.body.classList.add('beta');
 const eventsBody = $('#events-body'), eventsStatus = $('#events-status'), eventsMore = $('#events-more');
   const worksBody = $('#works-body'), worksStatus = $('#works-status'), worksMore = $('#works-more');
   const sessionsBody = $('#sessions-body'), sessionsStatus = $('#sessions-status'), sessionsUnsupported = $('#sessions-unsupported');
@@ -696,6 +694,24 @@ const eventsBody = $('#events-body'), eventsStatus = $('#events-status'), events
     });
   }
   colonyMotionSetup();
+
+  // Two layouts of the floor: compact (the default) and full. The choice stays on this device.
+  function colonyViewSetup() {
+    const button = $('#colony-view');
+    const show = view => {
+      document.body.classList.toggle('compact', view === 'compact');
+      button.textContent = 'View: ' + view;
+    };
+    let view = 'compact';
+    try { if (window.localStorage.getItem('colony-view') === 'full') view = 'full'; } catch { /* storage may be blocked */ }
+    show(view);
+    button.addEventListener('click', () => {
+      view = view === 'compact' ? 'full' : 'compact';
+      show(view);
+      try { window.localStorage.setItem('colony-view', view); } catch { /* storage may be blocked */ }
+    });
+  }
+  colonyViewSetup();
 
   function renderColonyWork() {
     const page = colony.workload;

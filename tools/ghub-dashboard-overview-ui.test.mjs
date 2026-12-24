@@ -29,11 +29,11 @@ function defaults(url) {
   if (parsed.pathname === '/api/queue') return reply({ source: 'available', categories: [{ label: 'Owner', status: 'ok', complete: true, items: [] }], refresh_seconds: 60 });
   throw new Error(`unexpected request ${parsed.pathname}`);
 }
-function openDom(handler = defaults, fakeTime = false, pageUrl = 'http://127.0.0.1:4567/') {
+function openDom(handler = defaults, fakeTime = false) {
   const errors = [];
   const console = new VirtualConsole();
   console.on('jsdomError', error => errors.push(error));
-  const dom = new JSDOM(html, { url: pageUrl, runScripts: 'outside-only', virtualConsole: console });
+  const dom = new JSDOM(html, { url: 'http://127.0.0.1:4567/', runScripts: 'outside-only', virtualConsole: console });
   let now = 1000, id = 0;
   const timers = new Map();
   if (fakeTime) {
@@ -717,13 +717,6 @@ test('ARTBOARD-15: a link that leaves the dashboard opens a new tab, a page anch
   } finally { dom.window.close(); }
 });
 
-test('ARTBOARD-16: the compact layout is opt-in through ?beta', () => {
-  for (const [url, expected] of [['http://127.0.0.1:4567/', false], ['http://127.0.0.1:4567/?beta', true]]) {
-    const { dom, doc } = openDom(defaults, false, url);
-    try { assert.equal(doc.body.classList.contains('beta'), expected, url); } finally { dom.window.close(); }
-  }
-});
-
 test('ARTBOARD-17: the worklane draws one square per configured slot, eight when the layout is unknown', async () => {
   for (const [extra, expected] of [[{ lane_slots: 10 }, 10], [{}, 8]]) {
     const body = { source: 'available', observed_at: new Date().toISOString(), orders: [], truncated: false, ...extra };
@@ -732,4 +725,20 @@ test('ARTBOARD-17: the worklane draws one square per configured slot, eight when
       await waitFor(() => doc.querySelectorAll('#colony-workers .colony-slot').length === expected, 'slots ' + expected);
     } finally { dom.window.close(); }
   }
+});
+
+test('ARTBOARD-16: the floor is compact by default and the view button switches and remembers it', async () => {
+  const { dom, doc } = openDom();
+  try {
+    const button = doc.getElementById('colony-view');
+    assert.equal(doc.body.classList.contains('compact'), true);
+    assert.equal(button.textContent, 'View: compact');
+    button.click();
+    assert.equal(doc.body.classList.contains('compact'), false);
+    assert.equal(button.textContent, 'View: full');
+    assert.equal(dom.window.localStorage.getItem('colony-view'), 'full');
+    button.click();
+    assert.equal(doc.body.classList.contains('compact'), true);
+    assert.equal(dom.window.localStorage.getItem('colony-view'), 'compact');
+  } finally { dom.window.close(); }
 });
