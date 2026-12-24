@@ -493,3 +493,46 @@ fingerprint re-verification, but not closed. The state can also change between
 the second read after a failed `bootout` and the removal. `status` takes no
 lock and reports `job: unknown` if launchctl cannot establish whether the job
 is loaded.
+
+### Standalone GitHub projects
+
+A project needs no companion agent framework. Install Garden Hub's own
+dependencies and run the dashboard with a read-only GitHub token in
+`GH_TOKEN` (or `GITHUB_TOKEN`) and a dashboard JSON file, for example:
+
+```json
+{
+  "repositories": ["example-org/example-repo"],
+  "approvalLabels": null,
+  "intentPath": null
+}
+```
+
+Leave `GHUB_WORK_DB` unset to hide the work and review lane panels.
+A configured but unreadable database still reports unavailable evidence.
+The Project view lists issues and pull requests independently of these sources.
+Omitting `approvalLabels` retains the defaults
+`{"requested":"orca:intent","approved":"orca:approved"}`; an object with two
+distinct label names selects another convention. Set it to null to hide
+approvals. Omitting `intentPath` retains
+`openspec/changes/{change}/intent.md`. Use a repository-relative literal path
+or one whole `{change}` segment to match another layout; null disables the
+intent lookup. Review context is still bound to the selected pull request head.
+
+External producers can report agent activity using the existing event log.
+Configure `GHUB_EVENTS_DIR` and register each CLI identity in dashboard JSON,
+for example `"cliAgents": [{"name":"worker","registration":"worker-1","group":"local"}]`.
+Append observations through the event CLI:
+
+```sh
+node tools/ghub-log.mjs emit --type HEARTBEAT --agent worker --runtime external \
+  --instance-id worker-1 --payload '{"state":"working","activity":"Checking tests","repo":"example-org/example-repo","issue":7,"pr":0}'
+```
+
+The registration must match the event's instance ID (remote registrations require
+the full ID). Valid states are working, waiting, idle and blocked. Activity is
+a short non-sensitive description; issue and PR are positive integers or zero
+when absent. Use actual observation timestamps and report on changes and at
+the producer's regular heartbeat; the UI distinguishes old reports from fresh
+ones. Give only authorized producers write access to the event directory; this
+local reporting source is not an identity authentication protocol.

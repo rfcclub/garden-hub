@@ -742,3 +742,18 @@ test('ARTBOARD-16: the floor is compact by default and the view button switches 
     assert.equal(dom.window.localStorage.getItem('colony-view'), 'compact');
   } finally { dom.window.close(); }
 });
+
+test('STANDALONE-240-3 absent integrations hide lanes and approvals but retain repositories and agents', async () => {
+  const { dom, doc } = openDom(url => {
+    if (new URL(String(url)).pathname === '/api/github/repos') return reply({ repositories: [repo], integrations: { approvals: false, lanes: false } });
+    return defaults(url);
+  });
+  try {
+    await waitFor(() => doc.querySelector('#colony-repositories a')?.getAttribute('href') === 'https://github.com/' + repo, 'repository');
+    assert.equal(doc.querySelector('[aria-labelledby="colony-review-title"]').hidden, true);
+    assert.equal(doc.querySelector('#colony-queue').closest('[data-lane-source]').hidden, true);
+    assert.equal(doc.querySelector('#colony-approve').closest('[data-approval-source]').hidden, true);
+    assert.equal(doc.querySelector('.colony-cli').closest('[hidden]'), null);
+    assert.equal(doc.querySelector('[aria-labelledby="workload-heading"]').hidden, true);
+  } finally { dom.window.close(); }
+});

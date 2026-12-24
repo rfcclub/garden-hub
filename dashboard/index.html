@@ -38,7 +38,7 @@
 
       <div class="surface-stack">
         <section class="surface colony-floor" data-view="floor" aria-labelledby="colony-title">
-          <header class="colony-heading"><h1 id="colony-title">Colony</h1><p id="colony-work-status" class="colony-mono" role="status">Loading work lanes…</p><button type="button" class="secondary-button" id="colony-view">View: compact</button><button type="button" class="secondary-button" id="colony-motion" aria-pressed="true">Motion: on</button><button type="button" class="secondary-button" data-go="track">Track progress ↗</button></header>
+          <header class="colony-heading"><h1 id="colony-title">Colony</h1><p data-lane-source id="colony-work-status" class="colony-mono" role="status">Loading work lanes…</p><button type="button" class="secondary-button" id="colony-view">View: compact</button><button type="button" class="secondary-button" id="colony-motion" aria-pressed="true">Motion: on</button><button type="button" class="secondary-button" data-go="track">Track progress ↗</button></header>
           <div class="colony-layout">
             <div class="colony-main">
               <section class="colony-panel" aria-labelledby="colony-repo-title">
@@ -46,7 +46,7 @@
                 <div id="colony-repositories" class="colony-repos"><p class="meta">Loading repositories…</p></div>
               </section>
               <section class="colony-panel" aria-labelledby="colony-work-title">
-                <div class="colony-section-heading"><h2 id="colony-work-title">Worklane</h2><span>squares = work orders</span></div>
+                <div data-lane-source><div class="colony-section-heading"><h2 id="colony-work-title">Worklane</h2><span>squares = work orders</span></div>
                 <div class="colony-lane-head"><span>CORE · <span id="colony-worker-roster-status">Worker roster unavailable</span></span><p class="colony-legend"><span data-k="working">working</span><span data-k="open">PR open</span><span data-k="changes">CR</span><span data-k="approved">approved</span><span data-k="ready">merge-ready</span></p></div>
                 <div class="colony-work-grid">
                   <div class="colony-queue-column"><p class="colony-mono">QUEUE · <span id="colony-work-queue-count">Queue unknown</span></p><div id="colony-queue" class="colony-queue"></div></div>
@@ -54,6 +54,7 @@
                   <div id="colony-workers" class="colony-squares"></div>
                 </div>
                 <div class="colony-free"><span class="colony-mono">NO CLAIM</span><div id="colony-worker-roster"></div></div>
+                </div>
                 <p id="colony-agent-status" class="colony-sr">Loading agent observations…</p>
                 <div class="colony-cli">
                   <div><h3>CLI · local</h3><div id="colony-local" class="colony-box colony-box-local"></div></div>
@@ -62,7 +63,7 @@
                   <div class="colony-queen"><h3>Forge Queen</h3><div class="colony-reserved" id="colony-forge-queue">reserved</div></div>
                 </div>
               </section>
-              <section class="colony-panel" aria-labelledby="colony-review-title">
+              <section class="colony-panel" data-lane-source aria-labelledby="colony-review-title">
                 <div class="colony-section-heading"><h2 id="colony-review-title">Review lane</h2><span><span id="colony-review-roster-status">Reviewer roster unavailable</span> · crossing the line = took a PR</span></div>
                 <div class="colony-review">
                   <div><h3>Waiting for work</h3><div id="colony-review-roster" class="colony-bench"></div><p class="colony-mono">QUEUED · <span id="colony-review-queue-count">Queue unknown</span></p><div id="colony-review-queue" class="colony-chips"></div></div>
@@ -71,20 +72,20 @@
               </section>
             </div>
             <aside class="colony-rail colony-panel">
-              <h2 class="colony-approve-title">Approve<span id="colony-approve-count"></span></h2><div id="colony-approve"><p class="meta">Approval source unavailable</p></div>
-              <h2>Focus</h2><div id="colony-focus"><p class="meta">Loading owner queue…</p></div>
+              <div data-approval-source><h2 class="colony-approve-title">Approve<span id="colony-approve-count"></span></h2><div id="colony-approve"><p class="meta">Approval source unavailable</p></div>
+              </div><h2>Focus</h2><div id="colony-focus"><p class="meta">Loading owner queue…</p></div>
             </aside>
           </div>
         </section>
 
         <section class="surface" data-view="track" aria-labelledby="floorTitle" hidden>
           <header class="page-heading"><div><p class="overline">WORK OVERVIEW · READ-ONLY</p><h1 id="floorTitle">Track progress</h1><p class="subhead">Work, reviews and milestones in the configured scope.</p></div><button class="secondary-button" type="button" data-go="project">Explore projects <span aria-hidden="true">↗</span></button></header>
-          <section class="panel" aria-labelledby="workload-heading">
+          <section class="panel" data-lane-source aria-labelledby="workload-heading">
             <div class="panel-heading"><div><p class="overline">WORK ORDERS</p><h2 id="workload-heading">Current orders</h2></div><span class="quiet-badge">Read-only</span></div>
             <p id="workload-status" class="meta" role="status">Loading work orders.</p>
             <div id="workload-groups"></div>
           </section>
-          <section class="panel overview" aria-labelledby="overview-heading">
+          <section class="panel overview" data-lane-source aria-labelledby="overview-heading">
             <div class="panel-heading"><div><p class="overline">RECORDED WORK</p><h2 id="overview-heading">Recorded work</h2></div><span class="quiet-badge">Read-only</span></div>
             <p id="overview-work-status" class="meta" role="status">Loading recorded work.</p>
             <div class="overview-grid">
@@ -128,7 +129,7 @@
               <div class="table-wrap"><table><thead><tr><th scope="col">Time</th><th scope="col">Type</th><th scope="col">Agent</th><th scope="col">Project</th></tr></thead><tbody id="events-body"></tbody></table></div>
               <p class="more"><button type="button" id="events-more" hidden>More events <span aria-hidden="true">↓</span></button></p>
             </section>
-            <aside class="panel attention-panel" aria-labelledby="works-heading">
+            <aside class="panel attention-panel" data-lane-source aria-labelledby="works-heading">
               <div class="panel-heading"><div><p class="overline">NEEDS ATTENTION</p><h2 id="works-heading">Blocked work</h2></div><span class="quiet-badge">Observed</span></div>
               <p class="meta" id="works-status" role="status">Loading work.</p>
               <div class="table-wrap"><table><thead><tr><th scope="col">Repository</th><th scope="col">Issue</th><th scope="col">Reason</th><th scope="col">Pull request</th><th scope="col">Updated</th></tr></thead><tbody id="works-body"></tbody></table></div>

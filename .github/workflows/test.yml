@@ -23,3 +23,44 @@ jobs:
       - run: npm run test:orca
       - run: npm run test:wake
       - run: npx vitest run tests/client-auto-wake/specs tests/github-issue-approval-action --maxWorkers=1 --no-file-parallelism
+
+  standalone-dashboard:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: read
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - run: npm ci
+      - name: Start and read GitHub project without companion tools
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GHUB_DASHBOARD_PORT: "47820"
+        run: |
+          node -e 'require("node:fs").writeFileSync(process.env.RUNNER_TEMP + "/dashboard.json", JSON.stringify({repositories:[process.env.GITHUB_REPOSITORY],approvalLabels:null,intentPath:null}))'
+          export GHUB_DASHBOARD_CONFIG="$RUNNER_TEMP/dashboard.json"
+          node tools/ghub-dashboard.mjs &
+          server_pid=$!
+          trap 'kill "$server_pid" 2>/dev/null || true' EXIT
+          node --input-type=module <<'JS'
+          import assert from 'node:assert/strict';
+          const origin = 'http://127.0.0.1:47820';
+          let response;
+          for (let i = 0; i < 50; i++) {
+            try { response = await fetch(origin); if (response.ok) break; } catch {}
+            await new Promise(resolve => setTimeout(resolve, 200));
+          }
+          assert.ok(response?.ok, 'dashboard starts');
+          assert.match(await response.text(), /Garden Hub/);
+          const scope = await fetch(origin + '/api/github/repos').then(r => r.json());
+          assert.deepEqual(scope.integrations, { approvals: false, lanes: false });
+          const project = await fetch(origin + '/api/github/project?repo=' + encodeURIComponent(process.env.GITHUB_REPOSITORY));
+          assert.equal(project.status, 200);
+          const data = await project.json();
+          assert.ok(Array.isArray(data.issues));
+          assert.ok(Array.isArray(data.pullRequests));
+          JS

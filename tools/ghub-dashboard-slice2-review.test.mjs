@@ -579,3 +579,42 @@ test('Review does not recognize a bare file-mode header without an empty-blob in
     assert.equal(result.complete, false);
   } finally { await server.close(); }
 });
+
+test('STANDALONE-240-2 custom intent path and disabled lookup preserve review context', async () => {
+  const source = 'design/example/intent.md';
+  for (const intentPath of ['design/{change}/intent.md', null]) {
+    const fixture = reviewFixture({ files: [{ filename: source, status: 'modified' }] });
+    const runner = async args => {
+      const result = await fixture.runner(args);
+      if (args[1].includes('/contents/')) {
+        const body = JSON.parse(result.text);
+        return { text: JSON.stringify({ ...body, path: source }) };
+      }
+      return result;
+    };
+    const server = await startServer({ config: { repositories: [REPOSITORY], intentPath }, githubRunner: runner });
+    try {
+      const response = await requestReview(server);
+      assert.equal(response.status, 200);
+      const data = JSON.parse(response.body);
+      assert.equal(data.intent.status, intentPath === null ? 'disabled' : 'available');
+      assert.equal(fixture.calls.some(args => args[1].includes('/files')), intentPath !== null);
+      if (intentPath !== null) assert.equal(data.intent.sourcePath, source);
+    } finally { await server.close(); }
+  }
+  for (const intentPath of ['../intent.md', '/intent.md', 'design/{change}/{change}.md', 'design/a?b.md']) {
+    assert.throws(() => createDashboardServer({ config: { intentPath } }), /intentPath/);
+  }
+});
+
+test('STANDALONE-240-5 disabled intent stays disabled when the PR base is unknown', async () => {
+  const fixture = reviewFixture({ baseSha: null });
+  const server = await startServer({ config: { repositories: [REPOSITORY], intentPath: null }, githubRunner: fixture.runner });
+  try {
+    const data = JSON.parse((await requestReview(server)).body);
+    assert.equal(data.intent.status, 'disabled');
+    assert.ok(data.incompleteReasons.includes('base-unverified'));
+    assert.ok(!data.incompleteReasons.includes('intent-unavailable'));
+    assert.equal(fixture.calls.some(args => args[1].includes('/files')), false);
+  } finally { await server.close(); }
+});
