@@ -25,3 +25,7 @@
 #### Scenario: Heartbeat activity from the mesh
 - WHEN a registration's mesh list entry carries activity
 - THEN fresh activity is shown ahead of a written report, a malformed entry is ignored, stale activity reads "No report for" unless a fresh written report exists, and no activity is labelled as verified running work.
+
+#### Scenario: A card at work moves
+- WHEN a CLI or remote card is reported working or has verified running work
+- THEN it shows a spinner, a sweeping bar and a breathing border, and the motion switch stops all three while the card stays marked.

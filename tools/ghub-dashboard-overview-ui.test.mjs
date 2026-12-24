@@ -667,3 +667,19 @@ test('ARTBOARD-10: a pull request without a fresh review verdict is shown as unk
     assert.match(card.textContent, /review unknown/);
   } finally { dom.window.close(); }
 });
+
+test('ARTBOARD-13: a card at work is animated and the motion switch still stops it', () => {
+  const css = readFileSync(new URL('../dashboard/styles.css', import.meta.url), 'utf8');
+  for (const state of ['reported-working', 'running']) {
+    const card = '.colony-agent[data-activity="' + state + '"]';
+    for (const part of ['', '::before', '::after']) {
+      const rule = css.split('\n').find(line => line.includes(card + part + ',') || line.includes(card + part + ' {'));
+      const name = /animation: (colony-(?:glow|load|turn)) /.exec(rule ?? '')?.[1];
+      assert.ok(name, card + part);
+      assert.ok(css.includes('@keyframes ' + name + ' '), 'missing keyframes ' + name);
+    }
+  }
+  // The switch must reach the card itself and both of its pseudo-elements.
+  const off = '.colony-floor[data-motion="off"] ';
+  assert.ok(css.includes(off + '*, ' + off + '*::before, ' + off + '*::after { animation: none !important;'));
+});
