@@ -957,6 +957,12 @@ const eventsBody = $('#events-body'), eventsStatus = $('#events-status'), events
           colony.reviews.set(key, { state: result.state, at: performance.now() });
         } catch { colony.reviews.delete(key); }
       }
+      // A verdict is readable only while its order is listed and its lifetime holds, so every other
+      // key is dead weight: prune against the whole `wanted` set, not just the slice that was read (#230).
+      const expired = performance.now() - COLONY_VERDICT_TTL_MS;
+      for (const [key, read] of colony.reviews) {
+        if (!wanted.has(key) || read.at <= expired) colony.reviews.delete(key);
+      }
       if (wanted.size) { renderColonyWork(); renderColonyQueue(colony.ownerQueue); }
     } finally { colony.projectFlight = false; }
   }
