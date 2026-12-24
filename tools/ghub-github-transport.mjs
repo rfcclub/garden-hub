@@ -6,7 +6,9 @@ const MIN_COOLDOWN_MS = 60_000;
 const MAX_FALLBACK_MS = 60 * MIN_COOLDOWN_MS;
 const MAX_SERVER_WAIT_MS = 24 * MAX_FALLBACK_MS;
 const QUOTA_RESERVE = 6;
-const ENDPOINT = /^repos\/([A-Za-z0-9][A-Za-z0-9_.-]{0,98})\/([A-Za-z0-9._-]{1,100})\/(issues\?state=open&per_page=100|milestones\?state=all&per_page=100|pulls\/[1-9]\d{0,8}(?:\/reviews\?per_page=100|\/files\?per_page=100)?|contents\/openspec\/changes\/[A-Za-z0-9][A-Za-z0-9._-]{0,99}\/intent\.md\?ref=[a-f0-9]{40})$/;
+const ENDPOINT = /^repos\/([A-Za-z0-9][A-Za-z0-9_.-]{0,98})\/([A-Za-z0-9._-]{1,100})\/(issues\?state=open&per_page=100|milestones\?state=all&per_page=100|pulls\/[1-9]\d{0,8}(?:\/reviews\?per_page=100|\/files\?per_page=100)?)$/;
+const CONTENT = /^repos\/([A-Za-z0-9][A-Za-z0-9_.-]{0,98})\/([A-Za-z0-9._-]{1,100})\/contents\/([A-Za-z0-9._/-]+)\?ref=[a-f0-9]{40}$/;
+const DEFAULT_INTENT = /^openspec\/changes\/[A-Za-z0-9][A-Za-z0-9._-]{0,99}\/intent\.md$/;
 const REASONS = new Set(['rate-limited', 'auth-failed', 'unavailable']);
 
 export class GithubTransportError extends Error {
@@ -34,7 +36,7 @@ function remaining(value) {
   return Number.isSafeInteger(number) ? number : null;
 }
 
-export function createGithubTransport(repositories) {
+export function createGithubTransport(repositories, intentPattern = DEFAULT_INTENT) {
   const scope = new Set(repositories.map(name => name.toLowerCase()));
   // A dedicated agent forces TLS certificate verification even if the process
   // inherited NODE_TLS_REJECT_UNAUTHORIZED=0.
@@ -71,7 +73,10 @@ export function createGithubTransport(repositories) {
   return function get(args, limit) {
     if (performance.now() < blockedUntil) return Promise.reject(failed('rate-limited'));
     const [command, path, hostnameFlag, hostname, ...rest] = args;
-    const match = typeof path === 'string' ? ENDPOINT.exec(path) : null;
+    const content = typeof path === 'string' ? CONTENT.exec(path) : null;
+    const validContent = content && intentPattern?.test(content[3]) &&
+      content[3].split('/').every(segment => segment !== '.' && segment !== '..' && segment !== '');
+    const match = typeof path === 'string' ? ENDPOINT.exec(path) || (validContent ? content : null) : null;
     const diff = rest.length === 2 && rest[0] === '-H' && rest[1] === 'Accept: application/vnd.github.v3.diff';
     if (command !== 'api' || hostnameFlag !== '--hostname' || hostname !== 'github.com' ||
         !match || ['.', '..'].includes(match[2]) || !scope.has(`${match[1]}/${match[2]}`.toLowerCase()) ||

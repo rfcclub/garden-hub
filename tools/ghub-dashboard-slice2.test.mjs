@@ -87,3 +87,23 @@ test('Project HTTP: an allowed repo returns real projected issues and pull reque
     await server.close();
   }
 });
+
+test('STANDALONE-240-1 custom and disabled approval labels preserve GitHub project data', async () => {
+  const githubRunner = async () => ({ text: JSON.stringify([
+    { number: 1, title: 'Custom', state: 'open', labels: [{ name: 'pending' }] },
+    { number: 2, title: 'Approved', state: 'open', labels: [{ name: 'pending' }, { name: 'accepted' }] },
+    { number: 3, title: 'Default', state: 'open', labels: [{ name: 'orca:intent' }] },
+    { number: 4, title: 'PR', state: 'open', pull_request: {} },
+  ]) });
+  for (const [approvalLabels, expected] of [[{ requested: 'pending', approved: 'accepted' }, [true, false, false]], [null, [null, null, null]]]) {
+    const server = await startServer({ config: { repositories: [ALLOWED_REPOSITORY], approvalLabels }, githubRunner });
+    try {
+      const scope = JSON.parse((await get(server.port, '/api/github/repos')).body);
+      assert.equal(scope.integrations.approvals, approvalLabels !== null);
+      assert.equal(scope.integrations.lanes, false);
+      const result = JSON.parse((await get(server.port, '/api/github/project?repo=' + encodeURIComponent(ALLOWED_REPOSITORY))).body);
+      assert.deepEqual(result.issues.map(issue => issue.intentApprovalRequested), expected);
+      assert.equal(result.pullRequests.length, 1);
+    } finally { await server.close(); }
+  }
+});

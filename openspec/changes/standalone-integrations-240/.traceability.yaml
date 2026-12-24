@@ -1,0 +1,13 @@
+scenarios:
+  - scenario: optional-integrations-custom-and-disabled-approval-labels
+    test: tests/standalone-integrations-240/orca.test.ts
+    assertion: STANDALONE-240-1 custom and disabled approval labels preserve GitHub project data
+  - scenario: optional-integrations-configured-intent-path
+    test: tests/standalone-integrations-240/orca.test.ts
+    assertion: STANDALONE-240-2 custom intent path and disabled lookup preserve review context
+  - scenario: optional-integrations-missing-lane-source
+    test: tests/standalone-integrations-240/orca.test.ts
+    assertion: STANDALONE-240-3 absent integrations hide lanes and approvals but retain repositories and agents
+  - scenario: optional-integrations-configured-https-intent-transport
+    test: tests/standalone-integrations-240/orca.test.ts
+    assertion: STANDALONE-240-4 custom intent reaches the fixed-origin HTTPS transport

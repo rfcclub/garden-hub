@@ -1253,6 +1253,9 @@ const eventsBody = $('#events-body'), eventsStatus = $('#events-status'), events
         const option = element('option', repo); option.value = repo; overviewRepo.append(option);
       }
       overview.reposLoaded = true;
+      for (const [field, selector] of [['lanes', '[data-lane-source]'], ['approvals', '[data-approval-source]']]) {
+        document.querySelectorAll(selector).forEach(node => { node.hidden = scope.integrations?.[field] === false; });
+      }
       colony.repositories = scope.repositories; renderColonyRepos(); void loadColonyProjects();
       const milestoneRefresh = $('#overview-milestone-refresh');
       if (!scope.repositories.length) {
@@ -1857,7 +1860,7 @@ const eventsBody = $('#events-body'), eventsStatus = $('#events-status'), events
       if (review.intent.truncated) intent.append(element('p', 'Intent is truncated.', 'warning'));
       intent.append(element('pre', review.intent.text, 'code-block'));
     } else intent.append(element('p', 'Intent context is unavailable.', 'meta'));
-    reviewContent.append(intent);
+    if (review.intent?.status !== 'disabled') reviewContent.append(intent);
     const reviews = section('Review history');
     if (review.reviewsPartial) reviews.append(element('p', 'Review history is partial.', 'warning'));
     if (!review.reviews.length) reviews.append(element('p', 'No reviews available.', 'meta'));

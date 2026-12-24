@@ -6,7 +6,7 @@ const validRepository = value => typeof value === 'string' && REPOSITORY.test(va
   !['.', '..'].includes(value.split('/')[1]);
 const SHA = /^[a-f0-9]{40}$/;
 const isSha = value => typeof value === 'string' && SHA.test(value);
-const INTENT_PATH = /^openspec\/changes\/[A-Za-z0-9][A-Za-z0-9._-]{0,99}\/intent\.md$/;
+
 const MAX_JSON_BYTES = 1024 * 1024;
 const MAX_DIFF_BYTES = 256 * 1024;
 const MAX_ROWS = 100;
@@ -77,11 +77,17 @@ function recognizableDiff(text) {
   });
 }
 
-export function createGithubReader({ repositories, run }) {
+export function createGithubReader({ repositories, run,
+  approvalLabels = { requested: 'orca:intent', approved: 'orca:approved' },
+  intentPath = 'openspec/changes/{change}/intent.md',
+}) {
+  const intentPattern = intentPath === null ? null : new RegExp('^' + intentPath.split('/').map(segment =>
+    segment === '{change}' ? '[A-Za-z0-9][A-Za-z0-9._-]{0,99}' : segment.replaceAll('.', '\\.')
+  ).join('/') + '$');
   // Preserve the dashboard's existing configuration acceptance rules. Values
   // unsafe for an API path are never exposed or passed to the child process.
   const allowed = new Map(repositories.filter(validRepository).map(value => [value.toLowerCase(), value]));
-  run ??= createGithubTransport([...allowed.values()]);
+  run ??= createGithubTransport([...allowed.values()], intentPattern);
   let inFlight = 0;
 
   function repoName(value) {
@@ -113,6 +119,7 @@ export function createGithubReader({ repositories, run }) {
   // head is sufficient. The PR description is never used as an intent source.
   async function readIntent(repo, number, head, sourceRepo, onReason) {
     const unavailable = { status: 'unavailable' };
+    if (!intentPattern) return { status: 'disabled' };
     if (typeof sourceRepo !== 'string' || sourceRepo.toLowerCase() !== repo.toLowerCase()) return unavailable;
     try {
       const { value: files, linkPresent } = await readJson(api(`repos/${repo}/pulls/${number}/files?per_page=100`));
@@ -125,7 +132,7 @@ export function createGithubReader({ repositories, run }) {
           !['added', 'removed', 'modified', 'renamed', 'copied', 'changed', 'unchanged'].includes(file.status))) {
         return unavailable;
       }
-      const candidates = files.filter(file => INTENT_PATH.test(file.filename) &&
+      const candidates = files.filter(file => intentPattern.test(file.filename) &&
         ['added', 'modified', 'renamed', 'copied', 'changed'].includes(file.status));
       if (candidates.length !== 1) return unavailable;
       const sourcePath = candidates[0].filename;
@@ -192,7 +199,7 @@ export function createGithubReader({ repositories, run }) {
           else {
             const labels = Array.isArray(row.labels) && row.labels.every(label => typeof label?.name === 'string')
               ? row.labels.map(label => label.name) : null;
-            item.intentApprovalRequested = labels ? labels.includes('orca:intent') && !labels.includes('orca:approved') : null;
+            item.intentApprovalRequested = labels && approvalLabels ? labels.includes(approvalLabels.requested) && !labels.includes(approvalLabels.approved) : null;
             if (typeof row.created_at === 'string') item.createdAt = boundedText(row.created_at, 40);
             issues.push(item);
           }
@@ -305,7 +312,7 @@ export function createGithubReader({ repositories, run }) {
         if (pr.stateTruncated) incompleteReasons.push('pr-state-truncated');
         if (reviews.some(review => review.bodyTruncated)) incompleteReasons.push('review-body-truncated');
         if (reviewMetadataTruncated) incompleteReasons.push('review-metadata-truncated');
-        if (intent.status !== 'available') incompleteReasons.push('intent-unavailable');
+        if (intent.status === 'unavailable') incompleteReasons.push('intent-unavailable');
         else if (intent.truncated) incompleteReasons.push('intent-truncated');
         if (headChanged === null) incompleteReasons.push('head-unverified');
         else if (headChanged) incompleteReasons.push('head-changed');

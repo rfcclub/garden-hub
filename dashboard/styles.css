@@ -614,3 +614,6 @@ td:first-child { color: var(--muted); }
   body.compact .colony-heading { position: absolute; top: 4px; right: 250px; margin: 0; }
   body.compact .colony-heading .secondary-button { min-height: 0; padding: 4px 10px; font-size: 12px; }
 }
+
+/* Preserve the existing layout when optional integrations are enabled. */
+.colony-panel > div[data-lane-source]:not([hidden]), .colony-rail > div[data-approval-source]:not([hidden]) { display: contents; }

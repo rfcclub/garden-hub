@@ -407,10 +407,29 @@ export function readTokenFile(path) {
   return token;
 }
 
+function approvalLabels(value) {
+  if (value === undefined) return { requested: 'orca:intent', approved: 'orca:approved' };
+  if (value === null) return null;
+  if (!value || typeof value !== 'object' || Array.isArray(value) ||
+      ![value.requested, value.approved].every(label => typeof label === 'string' && label.trim() === label && label.length > 0 && label.length <= 50) ||
+      value.requested === value.approved) fail('approvalLabels must specify distinct requested and approved labels');
+  return { requested: value.requested, approved: value.approved };
+}
+
+function intentPath(value) {
+  if (value === undefined) return 'openspec/changes/{change}/intent.md';
+  if (value === null) return null;
+  if (typeof value !== 'string' || value.length > 400 ||
+      !value.split('/').every(segment => segment === '{change}' || (/^[A-Za-z0-9._-]+$/.test(segment) && segment !== '.' && segment !== '..')) ||
+      value.split('/').filter(segment => segment === '{change}').length > 1) fail('intentPath must be a relative path with at most one {change} segment');
+  return value;
+}
+
 // Returns a plain, validated configuration object.
 export function normalizeConfig(raw) {
   if (raw === undefined || raw === null) {
     return {
+      approvalLabels: approvalLabels(undefined), intentPath: intentPath(undefined),
       agents: [], cliAgents: [], reviewers: [], reviewersObservedAt: null, workers: [], workersObservedAt: null, projects: [], repositories: [], eventTypes: [], blockedReasons: [],
       ownerActionable: [], harnesses: [], sessionStaleAfterSeconds: DEFAULT_SESSION_STALE_SECONDS,
       queueStaleAfterSeconds: DEFAULT_QUEUE_STALE_SECONDS,
@@ -429,6 +448,8 @@ export function normalizeConfig(raw) {
   }
   if (typeof raw !== 'object' || Array.isArray(raw)) fail('configuration must be an object');
   return {
+    approvalLabels: approvalLabels(raw.approvalLabels),
+    intentPath: intentPath(raw.intentPath),
     agents: stringList(raw.agents, 'agents'),
     cliAgents: cliAgentList(raw.cliAgents),
     reviewers: [...new Set(stringList(raw.reviewers, 'reviewers'))],
@@ -496,6 +517,8 @@ function compileConfig(raw) {
   }
   const lower = (list) => new Map(list.map((value) => [value.toLowerCase(), value]));
   return {
+    approvalLabels: config.approvalLabels,
+    intentPath: config.intentPath,
     agents: lower(config.agents),
     cliAgents: config.cliAgents,
     reviewers: config.reviewers,
@@ -1182,7 +1205,7 @@ export function createDashboardServer(options = {}) {
   const allowedOriginHostSet = new Set(resolvedAllowedOrigins.map((entry) => new URL(entry).host.toLowerCase()));
 
   const store = eventsDir ?? storeDir();
-  const github = createGithubReader({ repositories: config.repositories, run: githubRunner });
+  const github = createGithubReader({ repositories: config.repositories, run: githubRunner, approvalLabels: config.approvalLabels, intentPath: config.intentPath });
   const clock = typeof now === 'function' ? now : () => new Date();
   if (injectedSource != null && options.sessionSources != null) {
     throw new TypeError('Choose either sessionSource or sessionSources');
@@ -1751,7 +1774,7 @@ export function createDashboardServer(options = {}) {
     }
 
     if (url.pathname === '/api/github/repos') {
-      return json(res, 200, { repositories: github.repositories() });
+      return json(res, 200, { repositories: github.repositories(), integrations: { approvals: config.approvalLabels !== null && config.repositories.length > 0, lanes: Boolean(dbPath) } });
     }
 
     const githubErrorPayload = (error, inputMessage) => {
@@ -2039,7 +2062,7 @@ export function createDashboardServer(options = {}) {
         generated_at: new Date(nowMs).toISOString(),
         refresh_seconds: config.queueRefreshSeconds,
         categories: [category],
-        deferred: DEFERRED_CATEGORIES.map((entry) => ({ ...entry, status: 'deferred' })),
+        deferred: DEFERRED_CATEGORIES.filter(entry => config.approvalLabels !== null || entry.id !== 'pending-approvals').map((entry) => ({ ...entry, status: 'deferred' })),
       });
     }
 

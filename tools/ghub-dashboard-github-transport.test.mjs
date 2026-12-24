@@ -10,6 +10,7 @@ import http from 'node:http';
 import https from 'node:https';
 import net from 'node:net';
 
+const customIntentPath = 'docs/example/goal.md';
 const initialHead = 'a'.repeat(40), baseHead = 'b'.repeat(40);
 const subject = process.env.GHUB_TEST_SUBJECT || new URL('./ghub-dashboard.mjs', import.meta.url).href;
 const diff = 'diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1 +1 @@\n-old\n+new\n';
@@ -74,8 +75,8 @@ async function fixture() {
       { number: 42, title: 'Fixture PR', state: 'open', pull_request: {} }]));
     if (stage === 'reviews') return res.end('[]');
     if (stage === 'diff') return res.end(diff);
-    if (stage === 'files') return res.end(JSON.stringify([{ filename: 'openspec/changes/example/intent.md', status: 'modified' }]));
-    if (stage === 'intent') return res.end(JSON.stringify({ type: 'file', path: 'openspec/changes/example/intent.md',
+    if (stage === 'files') return res.end(JSON.stringify([{ filename: mode?.intentPath || 'openspec/changes/example/intent.md', status: 'modified' }]));
+    if (stage === 'intent') return res.end(JSON.stringify({ type: 'file', path: mode?.intentPath || 'openspec/changes/example/intent.md',
       encoding: 'base64', content: Buffer.from('Fixture intent').toString('base64') }));
     return res.end(JSON.stringify(metadata));
   });
@@ -143,7 +144,7 @@ async function fixture() {
       });
     }
     const { createDashboardServer } = await import(process.env.GHUB_TEST_SUBJECT);
-    const server = createDashboardServer({ config: { repositories: ['allowed/project', 'allowed/other'] } });
+    const server = createDashboardServer({ config: { repositories: ['allowed/project', 'allowed/other'], ...(process.env.FIXTURE_INTENT_PATH ? { intentPath: process.env.FIXTURE_INTENT_PATH } : {}) } });
     await new Promise((resolve, reject) => { server.once('error', reject); server.listen(0, '127.0.0.1', resolve); });
     try {
       const routes = JSON.parse(process.env.FIXTURE_ROUTES);
@@ -168,6 +169,7 @@ async function fixture() {
   `;
   async function query(route, options = {}) {
     mode = options.redirect ?? options.response ?? (options.barrier ? { kind: 'barrier' } : null) ?? (options.stall ? { kind: 'stall', stage: options.stall } : null);
+    if (options.intentPath) mode = { ...mode, intentPath: customIntentPath };
     if (options.strictHeaders) mode = { ...(mode ?? {}), kind: mode?.kind ?? 'strict-headers', strictHeaders: true };
     pendingBarrier = null; proxyAttempts = 0;
     requests.length = 0; outsideConnections.length = 0;
@@ -177,6 +179,7 @@ async function fixture() {
       GH_NO_UPDATE_NOTIFIER: '1', NODE_EXTRA_CA_CERTS: cert, SSL_CERT_FILE: cert,
       NODE_USE_ENV_PROXY: '1', HTTP_PROXY: proxyUrl, HTTPS_PROXY: proxyUrl, ALL_PROXY: proxyUrl,
       http_proxy: proxyUrl, https_proxy: proxyUrl, all_proxy: proxyUrl, NO_PROXY: '', no_proxy: '' };
+    if (options.intentPath) env.FIXTURE_INTENT_PATH = options.intentPath;
     if (options.proxyControl) env.FIXTURE_PROXY_CONTROL = '1'; else delete env.FIXTURE_PROXY_CONTROL;
     if (options.stall) env.FIXTURE_STALL = options.stall; else delete env.FIXTURE_STALL;
     if (options.clockSteps) env.FIXTURE_CLOCK_STEPS = JSON.stringify(options.clockSteps); else delete env.FIXTURE_CLOCK_STEPS;
@@ -558,4 +561,16 @@ test('absolute request deadline covers DNS, TLS, headers, and streaming', async 
       else assert.equal(result.requests.length, 1);
     } finally { await f.close(); }
   }));
+});
+
+test('STANDALONE-240-4 custom intent reaches the fixed-origin HTTPS transport', async () => {
+  const f = await fixture();
+  try {
+    const result = await f.query('/api/github/review?repo=allowed%2Fproject&number=42', { intentPath: 'docs/{change}/goal.md' });
+    assert.equal(result.status, 200);
+    assert.equal(result.body.intent.status, 'available');
+    assert.equal(result.body.intent.sourcePath, customIntentPath);
+    assert.ok(result.requests.some(row => row.path === '/repos/allowed/project/contents/' + customIntentPath + '?ref=' + initialHead));
+    assert.deepEqual(result.outsideConnections, []);
+  } finally { await f.close(); }
 });
