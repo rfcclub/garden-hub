@@ -6,6 +6,10 @@ import { createHash, timingSafeEqual } from 'node:crypto';
 // existing sidecar heartbeat. Nothing here calls a model, sets a timer, sends a
 // message or wakes an agent, and no field can carry a prompt, a transcript,
 // command arguments or a credential: an unknown field rejects the whole report.
+//
+// Scope: this slice is the module only. Host or harness emission and the
+// heartbeat attach have no caller yet; that producer wiring is the follow-up
+// for #215. The gdp-wired laws cover the seq and clock-clamp helpers only.
 
 export const SIGNAL_VERSION = 1;
 export const MAX_SIGNAL_BYTES = 1024;
