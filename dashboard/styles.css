@@ -510,7 +510,12 @@ td:first-child { color: var(--muted); }
 .colony-agent::after { content: ''; position: absolute; right: 9px; top: 11px; width: 8px; height: 8px; border-radius: 4px; border: 1px dashed #98a3b1; }
 .colony-agent[data-presence="online"]::after { background: #7fb2ff; border: 1px solid #7fb2ff; animation: colony-blink 1.8s ease-in-out infinite; }
 .colony-agent:not([data-presence="online"]) { border-style: dashed; }
-.colony-agent[data-activity="reported-working"] { border-color: #3d5a80; }
+/* A card at work moves: spinner for the presence dot, a sweeping bar and a breathing glow. */
+.colony-agent[data-activity="reported-working"], .colony-agent[data-activity="running"] { border-color: #ffb020; animation: colony-glow 1.6s ease-in-out infinite; }
+.colony-agent[data-activity="reported-working"]::before, .colony-agent[data-activity="running"]::before { content: ''; position: absolute; left: 0; bottom: 0; width: 40%; height: 3px; background: linear-gradient(90deg, transparent, #ffb020, transparent); animation: colony-load 1.4s ease-in-out infinite; }
+.colony-agent[data-activity="reported-working"]::after, .colony-agent[data-activity="running"]::after { width: 9px; height: 9px; border-radius: 50%; background: none; border: 2px solid rgba(255, 176, 32, .25); border-top-color: #ffb020; animation: colony-turn .9s linear infinite; }
+@keyframes colony-glow { 50% { box-shadow: 0 0 12px 1px rgba(255, 176, 32, .45); } }
+@keyframes colony-turn { to { transform: rotate(360deg); } }
 .colony-agent strong { display: block; font-size: 13px; padding-right: 14px; }
 .colony-agent p { margin: 4px 0 0; font-size: 11px; line-height: 1.3; color: #c8d0da; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .colony-agent small { display: block; font-size: 10px; color: #98a3b1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }

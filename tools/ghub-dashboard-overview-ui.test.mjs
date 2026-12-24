@@ -667,3 +667,15 @@ test('ARTBOARD-10: a pull request without a fresh review verdict is shown as unk
     assert.match(card.textContent, /review unknown/);
   } finally { dom.window.close(); }
 });
+
+test('ARTBOARD-13: a card at work is animated and the motion switch still stops it', () => {
+  const css = readFileSync(new URL('../dashboard/styles.css', import.meta.url), 'utf8');
+  for (const state of ['reported-working', 'running']) {
+    const card = '.colony-agent[data-activity="' + state + '"]';
+    for (const part of ['', '::before', '::after']) {
+      const rule = css.split('\n').find(line => line.includes(card + part + ',') || line.includes(card + part + ' {'));
+      assert.match(rule ?? '', /animation: colony-(glow|load|turn) /, card + part);
+    }
+  }
+  assert.match(css, /\[data-motion="off"\] \*::after \{ animation: none !important/);
+});
