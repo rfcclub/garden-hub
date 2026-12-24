@@ -8,6 +8,7 @@
   <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
   <link rel="stylesheet" href="/styles.css" />
   <script src="/approve-all.js" defer></script>
+  <script src="/workspace-layout.js" defer></script>
   <script src="/app.js" defer></script>
 </head>
 <body>
@@ -25,6 +26,7 @@
         <button class="rail-link" type="button" data-go="meeting"><span class="nav-icon" aria-hidden="true">▤</span><span>Meeting</span></button>
         <button class="rail-link" type="button" data-go="shift"><span class="nav-icon" aria-hidden="true">◷</span><span>Shift</span></button>
         <button class="rail-link" type="button" data-go="status"><span class="nav-icon" aria-hidden="true">⌁</span><span>Status</span></button>
+        <button class="rail-link" type="button" data-go="layout" data-layout-nav hidden><span class="nav-icon" aria-hidden="true">⬒</span><span>Layout</span></button>
       </nav>
       <p class="rail-foot">READ<br />ONLY</p>
     </aside>
@@ -174,6 +176,14 @@
           <div class="shift-layout"><section class="panel"><div class="panel-heading"><div><p class="overline">EXAMPLE TIMELINE</p><h2>Coverage</h2></div><span class="section-note">Illustrative only</span></div><div class="timeline-hours"><span>Start</span><span>Middle</span><span>End</span></div><div class="timeline-row"><b>Agent A</b><span class="timeline-track"><i class="timeline-a"></i></span></div><div class="timeline-row"><b>Agent B</b><span class="timeline-track"><i class="timeline-b"></i></span></div></section><aside class="panel"><p class="overline">HANDOFF</p><h2>What is next</h2><p class="subhead">A handoff summary would appear here when live shift data is available.</p></aside></div>
         </section>
 
+        <section class="surface" data-view="layout" aria-labelledby="layoutTitle" hidden>
+          <header class="page-heading"><div><p class="overline">SAVED LAYOUT</p><h1 id="layoutTitle">Layout</h1><p class="subhead">Owner-approved panels for this workspace. Each panel opens a built-in view with current data.</p></div><div class="workspace-layout-bar"><button type="button" class="secondary-button" id="workspace-layout-disable">Disable saved layout</button></div></header>
+          <p id="workspace-layout-status" class="meta" role="status" aria-live="polite">No saved layout for this workspace.</p>
+          <p id="workspace-layout-error" class="workspace-layout-error" role="alert" hidden></p>
+          <div id="workspace-layout-panels" class="workspace-layout-panels"></div>
+          <section class="panel"><h2>Preview a proposal</h2><label class="meta" for="workspace-layout-proposal">Paste a proposed layout (JSON)</label><textarea id="workspace-layout-proposal" rows="6" spellcheck="false"></textarea><button type="button" class="secondary-button" id="workspace-layout-preview-button">Preview</button><div id="workspace-layout-preview"></div></section>
+        </section>
+
         <section class="surface" data-view="status" aria-labelledby="statusTitle" hidden>
           <header class="page-heading"><div><p class="overline">RECENTLY OBSERVED</p><h1 id="statusTitle">Status</h1><p class="subhead">Counts reflect loaded pages, not a complete live inventory.</p></div></header>
           <div class="status-strip"><article class="panel"><span>EVENTS</span><strong id="statusEventsCount">—</strong><small>loaded</small></article><article class="panel"><span>AGENTS SEEN</span><strong id="statusAgentsCount">—</strong><small>in loaded events</small></article><article class="panel"><span>BLOCKED WORK</span><strong id="statusWorksCount">—</strong><small>loaded</small></article></div>
@@ -263,7 +273,7 @@
         </section>
       </div>
       <footer class="footer">Garden Hub · Read-only · Labels come from the local configuration.</footer>
-      <nav class="mobile-nav" aria-label="Mobile navigation"><button type="button" data-go="floor"><span>⌂</span>Floor</button><button type="button" data-go="track"><span>▥</span>Track</button><button type="button" data-go="mail"><span>✉</span>Mail</button><button type="button" data-go="project"><span>◇</span>Project</button><button type="button" data-go="crew"><span>◉</span>Crew</button><button type="button" data-go="meeting"><span>▤</span>Meeting</button><button type="button" data-go="shift"><span>◷</span>Shift</button><button type="button" data-go="status"><span>⌁</span>Status</button></nav>
+      <nav class="mobile-nav" aria-label="Mobile navigation"><button type="button" data-go="floor"><span>⌂</span>Floor</button><button type="button" data-go="track"><span>▥</span>Track</button><button type="button" data-go="mail"><span>✉</span>Mail</button><button type="button" data-go="project"><span>◇</span>Project</button><button type="button" data-go="crew"><span>◉</span>Crew</button><button type="button" data-go="meeting"><span>▤</span>Meeting</button><button type="button" data-go="shift"><span>◷</span>Shift</button><button type="button" data-go="status"><span>⌁</span>Status</button><button type="button" data-go="layout" data-layout-nav hidden><span>⬒</span>Layout</button></nav>
     </main>
   </div>
 </body>

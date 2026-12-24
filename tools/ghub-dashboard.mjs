@@ -28,7 +28,7 @@ import {
   readFileSync, realpathSync, statSync,
 } from 'node:fs';
 import { isIP } from 'node:net';
-import { dirname, join } from 'node:path';
+import { dirname, isAbsolute, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import { readWorkOrderStatus } from './ghub-work-order-status.mjs';
@@ -51,6 +51,7 @@ import {
 import { readBody as readTransportBody } from './ghub-assignment-api.mjs';
 import { createDashboardMail, DashboardMailError } from './ghub-dashboard-mail.mjs';
 import { createHarnessTransport } from './ghub-transport-harness.mjs';
+import { LAYOUT_SOURCES, createLayoutStore } from './ghub-workspace-layouts.mjs';
 import { TransportError } from './ghub-transport.mjs';
 
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
@@ -69,6 +70,7 @@ const ASSETS = new Map([
   ['/index.html', ['index.html', 'text/html; charset=utf-8']],
   ['/app.js', ['app.js', 'text/javascript; charset=utf-8']],
   ['/approve-all.js', ['approve-all.js', 'text/javascript; charset=utf-8']],
+  ['/workspace-layout.js', ['workspace-layout.js', 'text/javascript; charset=utf-8']],
   ['/styles.css', ['styles.css', 'text/css; charset=utf-8']],
 ]);
 
@@ -409,6 +411,20 @@ export function readTokenFile(path) {
   return token;
 }
 
+// Saved workspace layouts (#182), off unless the owner names a store file. The file and the
+// granted sources live in this owner configuration, outside agent-written workspace content.
+function workspaceLayouts(value) {
+  if (value === undefined || value === null) return null;
+  if (!value || typeof value !== 'object' || Array.isArray(value) ||
+      Object.keys(value).some(key => key !== 'file' && key !== 'sources')) fail('workspaceLayouts must be an object with file and optional sources');
+  if (typeof value.file !== 'string' || !isAbsolute(value.file) || value.file.length > 400) fail('workspaceLayouts.file must be an absolute path');
+  const sources = value.sources === undefined ? [...LAYOUT_SOURCES] : value.sources;
+  if (!Array.isArray(sources) || !sources.every(source => LAYOUT_SOURCES.includes(source))) {
+    fail(`workspaceLayouts.sources must list only: ${LAYOUT_SOURCES.join(', ')}`);
+  }
+  return { file: value.file, sources: [...new Set(sources)] };
+}
+
 function approveFromDashboard(value) {
   if (value === undefined) return false;
   if (typeof value !== 'boolean') fail('approveFromDashboard must be a boolean');
@@ -460,6 +476,7 @@ export function normalizeConfig(raw) {
       mailDir: undefined,
       mailActor: undefined,
       mailPeers: [],
+      workspaceLayouts: null,
     };
   }
   if (typeof raw !== 'object' || Array.isArray(raw)) fail('configuration must be an object');
@@ -492,6 +509,7 @@ export function normalizeConfig(raw) {
     mailDir: validateOptionalNonEmptyString(raw.mailDir, 'mailDir'),
     mailActor: validateOptionalNonEmptyString(raw.mailActor, 'mailActor'),
     mailPeers: stringList(raw.mailPeers, 'mailPeers'),
+    workspaceLayouts: workspaceLayouts(raw.workspaceLayouts),
   };
 }
 
@@ -563,6 +581,7 @@ function compileConfig(raw) {
     mailDir: config.mailDir,
     mailActor: config.mailActor,
     mailPeers: config.mailPeers,
+    workspaceLayouts: config.workspaceLayouts,
     // Every accepted pull-request URL is built from the repository allowlist.
     pullRequestPatterns: config.repositories.map(
       (repository) => new RegExp(`^https://github\\.com/${repository.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}/pull/[0-9]+$`, 'i'),
@@ -1229,6 +1248,11 @@ export function createDashboardServer(options = {}) {
     ? createGithubApprover({ repositories: config.repositories, labels: config.approvalLabels, request: options.approveRequest })
     : null;
   const clock = typeof now === 'function' ? now : () => new Date();
+  // The layout workspace is the one named out of band for the changes view, never a request value.
+  const layoutWorkspace = typeof changesWorkspace === 'string' ? changesWorkspace : undefined;
+  const layouts = config.workspaceLayouts
+    ? createLayoutStore({ filePath: config.workspaceLayouts.file, workspace: layoutWorkspace, grantedSources: config.workspaceLayouts.sources, clock })
+    : null;
   if (injectedSource != null && options.sessionSources != null) {
     throw new TypeError('Choose either sessionSource or sessionSources');
   }
@@ -1476,6 +1500,51 @@ export function createDashboardServer(options = {}) {
   }
 
   // One issue per request, from the list the owner is looking at.
+  // GET reads the saved layout and works on a read-only deployment. Preview, approve and
+  // disable need the exact origin and the owner credential, like every other write.
+  async function handleWorkspaceLayout(req, res, url, host, origin) {
+    const routes = { '/api/workspace-layouts/active': 'GET', '/api/workspace-layouts/preview': 'POST', '/api/workspace-layouts/approve': 'POST', '/api/workspace-layouts/disable': 'POST' };
+    const method = routes[url.pathname];
+    if (!method) return json(res, 404, { error: 'Not found' });
+    if (req.method !== method) return json(res, 405, { error: 'Method not allowed' }, { Allow: method });
+    const statusCode = answer => (answer.status === 'unavailable' ? 503 : answer.status === 'invalid' ? 400 : answer.status === 'refused' ? 409 : 200);
+    if (method === 'GET') {
+      try {
+        return json(res, 200, layouts.active());
+      } catch {
+        return json(res, 200, { status: 'unavailable', reason: 'store-unreadable' });
+      }
+    }
+    if (origin === undefined || !isAllowedOrigin(origin, host, { requireHostMatch: true })) {
+      return json(res, 403, { error: 'Forbidden', reason: 'invalid-origin' });
+    }
+    if (typeof sessionToken !== 'string' || sessionToken === '') {
+      return json(res, 503, { error: 'Saving a layout requires an authenticated host', reason: 'auth-not-configured' });
+    }
+    if (!verifySessionCookie(req).ok && !tokenMatches(req.headers.authorization, sessionToken)) {
+      return json(res, 401, { error: 'Unauthorized' }, { 'WWW-Authenticate': 'Bearer' });
+    }
+    if (!/^application\/json\s*(;|$)/i.test(req.headers['content-type'] ?? '')) {
+      return json(res, 415, { error: 'Content-Type must be application/json' });
+    }
+    let body;
+    try {
+      body = JSON.parse(await readTransportBody(req));
+    } catch {
+      return json(res, 400, { error: 'Invalid request' });
+    }
+    if (!body || typeof body !== 'object' || Array.isArray(body)) return json(res, 400, { error: 'Invalid request' });
+    try {
+      let answer;
+      if (url.pathname === '/api/workspace-layouts/preview') answer = layouts.preview(body.layout);
+      else if (url.pathname === '/api/workspace-layouts/approve') answer = layouts.approve(body.layout, body.digest, true);
+      else answer = layouts.disable();
+      return json(res, statusCode(answer), answer);
+    } catch {
+      return json(res, 503, { status: 'unavailable', reason: 'store-unwritable' });
+    }
+  }
+
   async function handleApprove(req, res, host, origin) {
     if (req.method !== 'POST') return json(res, 405, { error: 'Method not allowed' }, { Allow: 'POST' });
     // The bearer can be added by a proxy, so a page on another origin must be refused here.
@@ -1812,7 +1881,11 @@ export function createDashboardServer(options = {}) {
       return void handleApprove(req, res, host, origin);
     }
 
-    // Assignment writes, transport commands and the approval above are the only
+    if (layouts && url.pathname.startsWith('/api/workspace-layouts/')) {
+      return void handleWorkspaceLayout(req, res, url, host, origin);
+    }
+
+    // Assignment writes, transport commands, the approval and the layout writes above are the only
     // non-GET routes. Each authenticates its own identity and exact origin
     // before touching its store.
     if (req.method !== 'GET') {
@@ -1839,7 +1912,7 @@ export function createDashboardServer(options = {}) {
     }
 
     if (url.pathname === '/api/github/repos') {
-      return json(res, 200, { repositories: github.repositories(), integrations: { approvals: config.approvalLabels !== null && config.repositories.length > 0, lanes: Boolean(dbPath), ...(approver ? { approve: true } : {}) } });
+      return json(res, 200, { repositories: github.repositories(), integrations: { approvals: config.approvalLabels !== null && config.repositories.length > 0, lanes: Boolean(dbPath), ...(approver ? { approve: true } : {}), ...(layouts ? { workspaceLayouts: true } : {}) } });
     }
 
     const githubErrorPayload = (error, inputMessage) => {

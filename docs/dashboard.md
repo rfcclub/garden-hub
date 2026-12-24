@@ -185,6 +185,46 @@ Anyone who can reach the dashboard with its token, or through a proxy that adds
 the token for them, can approve as the owner of that GitHub token. Enable it only
 where that is the owner alone.
 
+### Saved workspace layouts (off by default)
+
+An agent can propose a panel layout, for example blocked work beside agent
+status. The owner previews it, approves it, and the dashboard restores it after
+a restart. Turn it on in the owner configuration:
+
+```json
+"workspaceLayouts": { "file": "/home/owner/.config/garden-hub/layouts.json", "sources": ["works", "agents", "events"] }
+```
+
+`file` must be an absolute path outside `GHUB_SESSION_WORKSPACE`; a file inside
+the workspace is refused, so agent-written content cannot approve a layout.
+`sources` lists the data sources the owner grants (default: all of `works`,
+`queue`, `events`, `agents`, `sessions`, `github`, `milestones`). The layout
+belongs to the workspace named by `GHUB_SESSION_WORKSPACE` and is never shown
+in another one.
+
+A proposal is JSON with `schema` (1), `workspace`, `version`, `dataSources`,
+`actionIds` (`open-view`, `refresh`) and up to 12 `components`, each
+`{id, type: "panel", title, view, source}`. `view` is a built-in view and
+`source` must be listed in `dataSources`. Any other field is refused, so a
+manifest cannot carry HTML, scripts, URLs or file paths.
+
+- `GET /api/workspace-layouts/active` returns `active` (with the revision),
+  `none`, `disabled` (`revoked`, `invalid`) or `unavailable`. It works on a
+  read-only deployment.
+- `POST /api/workspace-layouts/preview` with `{layout}` validates it and
+  returns its digest and any source not granted. Nothing is saved.
+- `POST /api/workspace-layouts/approve` with `{layout, digest}` saves the next
+  revision only if the digest matches the previewed layout.
+- `POST /api/workspace-layouts/disable` removes the layout for this workspace.
+
+Writes need a matching `Origin`, a JSON content type and the dashboard token or
+session. The file keeps the layout reference and its revision, never rows,
+tokens or commands. A rejected update keeps the last approved revision; if the
+newest saved revision stops validating, the previous approved one is shown. A
+layout that names a source the owner no longer grants is disabled. Each panel
+opens its built-in view, which fetches current data; reloading never sends an
+action. The decision rules are proven in `tools/ghub-layout-rules.ts`.
+
 ### Start-up failures and how to recover
 
 Start-up failures are reported on stderr, each with exit status 1 and no URL
