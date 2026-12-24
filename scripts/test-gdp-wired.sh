@@ -47,4 +47,8 @@ echo "==> Agent signal rules (expect 3 proven)"
 rules_out="$(gdp-wired check --no-propose tools/ghub-agent-signal-rules.ts 2>&1)" || { echo "$rules_out"; exit 1; }
 grep -q "3 of 3 stated laws proven" <<<"$rules_out" || { echo "$rules_out"; echo "ERROR: signal rules not proven" >&2; exit 1; }
 
+echo "==> Colony verdict eviction rules (expect 5 proven)"
+verdict_out="$(gdp-wired check --no-propose tools/ghub-colony-verdict-rules.ts 2>&1)" || { echo "$verdict_out"; exit 1; }
+grep -q "5 of 5 stated laws proven" <<<"$verdict_out" || { echo "$verdict_out"; echo "ERROR: colony verdict eviction rules not proven" >&2; exit 1; }
+
 echo "gdp-wired self-test passed."
