@@ -43,10 +43,10 @@ const LABEL = /^[a-z_]{1,40}$/;
 const posInt = (n) => Number.isSafeInteger(n) && n > 0;
 
 /** Returns an error string, or null when the report is well formed. */
-export function validateSignal(s) {
+export function validateSignal(s, { enforceSize = true } = {}) {
   if (!s || typeof s !== 'object' || Array.isArray(s)) return 'signal must be an object';
   for (const key of Object.keys(s)) if (!ALLOWED.has(key)) return `field "${key}" is not part of the contract`;
-  if (Buffer.byteLength(JSON.stringify(s), 'utf8') > MAX_SIGNAL_BYTES) return 'signal too large';
+  if (enforceSize && Buffer.byteLength(JSON.stringify(s), 'utf8') > MAX_SIGNAL_BYTES) return 'signal too large';
   if (s.v !== SIGNAL_VERSION) return 'unsupported version';
   const kind = KINDS[s.kind];
   if (!kind) return 'unknown kind';
