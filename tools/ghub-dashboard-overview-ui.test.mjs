@@ -696,3 +696,23 @@ test('ARTBOARD-14: a held work lane names its provider and an unknown one says n
     assert.equal(doc.querySelector('#colony-workers [data-order="unknown"] .colony-provider')?.textContent, '');
   } finally { dom.window.close(); }
 });
+
+test('ARTBOARD-15: a link that leaves the dashboard opens a new tab, a page anchor does not', async () => {
+  const { dom, doc } = openDom();
+  try {
+    await waitFor(() => doc.getElementById('colony-approve'), 'approve panel');
+    doc.addEventListener('click', event => event.preventDefault());
+    const click = href => {
+      const link = doc.createElement('a');
+      link.setAttribute('href', href);
+      link.textContent = 'Open to approve';
+      doc.getElementById('colony-approve').append(link);
+      link.dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true, cancelable: true }));
+      return link;
+    };
+    const away = click('https://github.com/' + repo + '/issues/1');
+    assert.equal(away.target, '_blank');
+    assert.equal(away.rel, 'noopener noreferrer');
+    assert.equal(click('#order-abc').target, '');
+  } finally { dom.window.close(); }
+});
