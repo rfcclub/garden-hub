@@ -232,7 +232,7 @@ export function evaluateMergeEligibility({ watch, snapshot } = {}) {
   return { ok: true };
 }
 
-export function mergePullRequest({ watch, snapshot, env, run = defaultGhRunner } = {}) {
+export function mergePullRequest({ watch, snapshot, env, run = defaultGhRunner, onMergeConfirmed } = {}) {
   const eligibility = evaluateMergeEligibility({ watch, snapshot });
   if (!eligibility.ok) return eligibility;
   run([
@@ -245,5 +245,17 @@ export function mergePullRequest({ watch, snapshot, env, run = defaultGhRunner }
     '--match-head-commit',
     snapshot.head,
   ], { env });
+  if (onMergeConfirmed) {
+    try {
+      const pull = jsonOutput((args) => run(args, { env }), ['api', `repos/${snapshot.repo}/pulls/${snapshot.number}`]);
+      if (pull?.merged === true && pull.number === snapshot.number &&
+          pull.base?.repo?.full_name?.toLowerCase() === snapshot.repo.toLowerCase() &&
+          pull.head?.sha === snapshot.head && /^[0-9a-f]{40}$/.test(pull.merge_commit_sha ?? '')) {
+        onMergeConfirmed({ repo: snapshot.repo, pr: snapshot.number, merge_sha: pull.merge_commit_sha });
+      }
+    } catch {
+      // The write succeeded; unavailable confirmation does not change its result.
+    }
+  }
   return { ok: true, head: snapshot.head };
 }

@@ -4,6 +4,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { mkdirSync, watch } from 'node:fs';
 
+import { createActivityReporter } from './ghub-mcp-activity.mjs';
 import { createStore } from './ghub-mcp-store.mjs';
 import { createGithubAppAuth } from './ghub-mcp-github-app.mjs';
 import {
@@ -180,6 +181,7 @@ export function createMcpServer({
   dropTempToken,
   githubApp,
   ownerAttributionVerifier,
+  activityReporter = createActivityReporter(process.env.MESH_SIDECAR_SOCKET),
   github = {
     createPullRequest,
     getPullRequestSnapshot,
@@ -281,6 +283,17 @@ export function createMcpServer({
     return written;
   }
 
+  async function reportActivity(activity, state, ref) {
+    if (!activityReporter || typeof ref.repo !== 'string' ||
+        !/^[A-Za-z0-9_-]{1,100}\/(?!\.{1,2}$)[A-Za-z0-9_.-]{1,100}$/.test(ref.repo) ||
+        !Number.isSafeInteger(ref.pr) || ref.pr < 1) return;
+    try {
+      await activityReporter({ activity, state, repo: ref.repo, pr: ref.pr });
+    } catch {
+      // Reporting must not change the operation outcome.
+    }
+  }
+
   function callTool(name, args = {}) {
     switch (name) {
       case 'message_send':
@@ -315,6 +328,9 @@ export function createMcpServer({
         const repo = args.repo;
         return withAppToken({ repo }, async (env) => {
           const ref = github.createPullRequest({ ...args, env });
+          if (typeof repo === 'string' && ref.repo?.toLowerCase() === repo.toLowerCase()) {
+            await reportActivity('pr_opened', 'working', { repo: ref.repo, pr: ref.number });
+          }
           const watch = {
             key: watchKey(ref, actor),
             repo: ref.repo,
@@ -350,11 +366,14 @@ export function createMcpServer({
       case 'pr_merge': {
         const ref = github.parsePullRequestUrl(args.prUrl);
         return withAppToken(ref, async (env) => {
+          let receipt;
           const merged = github.mergePullRequest({
             watch: ensureWatch(ref),
             snapshot: snapshotFor(ref),
             env,
+            ...(activityReporter ? { onMergeConfirmed: (value) => { receipt = value; } } : {}),
           });
+          if (merged.ok && receipt) await reportActivity('merged', 'completed', receipt);
           store.audit('pr_merge', `${ref.repo}#${ref.number}`, merged.ok);
           return merged;
         });

@@ -1,0 +1,10 @@
+scenarios:
+  - scenario: report-confirmed-operations-created-pr-receipt
+    test: tests/operation-receipts-215/orca.test.ts
+    assertion: OP-215-1 confirmed PR creation reports bounded activity
+  - scenario: report-confirmed-operations-repository-confirmed-merge
+    test: tests/operation-receipts-215/orca.test.ts
+    assertion: OP-215-2 guarded merge reports only matching repository evidence
+  - scenario: report-confirmed-operations-optional-local-delivery
+    test: tests/operation-receipts-215/orca.test.ts
+    assertion: OP-215-3 sidecar rejection preserves successful create; failed create reports nothing

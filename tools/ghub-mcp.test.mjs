@@ -927,3 +927,120 @@ test('APP-011: a write result that echoes the token is scrubbed instead of retur
   assert.doesNotMatch(JSON.stringify(reply), new RegExp(fakeToken));
   assert.doesNotMatch(JSON.stringify(reply), /gh[sru]_[A-Za-z0-9]{8,}/);
 });
+
+test('OP-215-1 confirmed PR creation reports bounded activity', async () => {
+  const { githubApp } = appConfigured();
+  const reports = [];
+  const ref = parsePullRequestUrl('https://github.com/example-org/garden-hub/pull/7');
+  const server = createMcpServer({
+    root: stateRoot(), actor: 'codex', peers: ['codex', 'claude-code'], githubApp,
+    activityReporter: async (observation) => reports.push(observation),
+    github: {
+      createPullRequest: () => ref,
+      getPullRequestSnapshot: () => snapshot(),
+      pollWatch: () => ({ state: 'awaiting_review' }),
+    },
+  });
+  const result = await server.handle({ jsonrpc: '2.0', id: 1, method: 'tools/call',
+    params: { name: 'pr_create', arguments: { repo: ref.repo, head: 'feature', base: 'main', title: 'private title' } } });
+  assert.equal(result.result.isError, undefined);
+  assert.deepEqual(reports, [{ activity: 'pr_opened', state: 'working', repo: ref.repo, pr: 7 }]);
+});
+
+test('OP-215-2 guarded merge reports only matching repository evidence', () => {
+  const pr = snapshot({ head: 'a'.repeat(40), reviews: [{ user: { login: 'reviewer' }, state: 'APPROVED', commit_id: 'a'.repeat(40) }] });
+  const evidence = { number: pr.number, merged: true, head: { sha: pr.head }, base: { repo: { full_name: pr.repo } }, merge_commit_sha: 'b'.repeat(40) };
+  for (const [candidate, expected] of [[evidence, true], [{ ...evidence, merged: false }, false],
+    [{ ...evidence, number: 99 }, false], [{ ...evidence, head: { sha: 'c'.repeat(40) } }, false],
+    [{ ...evidence, base: { repo: { full_name: 'other/repo' } } }, false], [{ ...evidence, merge_commit_sha: null }, false]]) {
+    const receipts = [];
+    const env = { GH_TOKEN: 'synthetic' };
+    const result = mergePullRequest({ watch: { approvedHeadSha: pr.head, approvedBaseSha: pr.base }, snapshot: pr, env,
+      run: (args, options) => {
+        assert.deepEqual(options.env, env);
+        return { stdout: args[0] === 'api' ? JSON.stringify(candidate) : '' };
+      }, onMergeConfirmed: (receipt) => receipts.push(receipt) });
+    assert.equal(result.ok, true);
+    assert.deepEqual(receipts, expected ? [{ repo: pr.repo, pr: pr.number, merge_sha: evidence.merge_commit_sha }] : []);
+  }
+});
+
+test('OP-215-3 sidecar rejection preserves successful create; failed create reports nothing', async () => {
+  const { githubApp } = appConfigured();
+  const ref = parsePullRequestUrl('https://github.com/example-org/garden-hub/pull/7');
+  let reports = 0;
+  let fail = false;
+  const server = createMcpServer({
+    root: stateRoot(), actor: 'codex', peers: ['codex', 'claude-code'], githubApp,
+    activityReporter: async () => { reports++; throw new Error('unavailable'); },
+    github: { createPullRequest: () => { if (fail) throw new Error('failed write'); return ref; },
+      getPullRequestSnapshot: () => snapshot(), pollWatch: () => ({ state: 'awaiting_review' }) },
+  });
+  const call = () => server.handle({ jsonrpc: '2.0', id: 1, method: 'tools/call',
+    params: { name: 'pr_create', arguments: { repo: ref.repo, head: 'feature', base: 'main', title: 'Feature' } } });
+  assert.equal((await call()).result.isError, undefined);
+  assert.equal(reports, 1);
+  fail = true;
+  assert.equal((await call()).result.isError, true);
+  assert.equal(reports, 1);
+});
+
+test('OP-215-4 explicit socket receives the actual HTTP observation', async () => {
+  const { createServer } = await import('node:http');
+  const { rmSync } = await import('node:fs');
+  const { createActivityReporter } = await import('./ghub-mcp-activity.mjs');
+  const dir = mkdtempSync('/tmp/ghub-op-');
+  const socket = join(dir, 's');
+  const requests = [];
+  const http = createServer(async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    requests.push({ path: req.url, method: req.method, body: JSON.parse(Buffer.concat(chunks)) });
+    res.writeHead(200).end();
+  });
+  try {
+    await new Promise((resolve) => http.listen(socket, resolve));
+    const ref = parsePullRequestUrl('https://github.com/example-org/garden-hub/pull/7');
+    const server = createMcpServer({
+      root: stateRoot(), actor: 'codex', peers: ['codex', 'claude-code'], githubApp: appConfigured().githubApp,
+      activityReporter: createActivityReporter(socket),
+      github: { createPullRequest: () => ref, getPullRequestSnapshot: () => snapshot(), pollWatch: () => ({ state: 'awaiting_review' }) },
+    });
+    const result = await server.handle({ jsonrpc: '2.0', id: 1, method: 'tools/call',
+      params: { name: 'pr_create', arguments: { repo: ref.repo, head: 'feature', base: 'main', title: 'title' } } });
+    assert.equal(result.result.isError, undefined);
+    assert.deepEqual(requests, [{ path: '/activity', method: 'POST', body: { activity: 'pr_opened', state: 'working', repo: ref.repo, pr: 7 } }]);
+    assert.equal(createActivityReporter(undefined), undefined);
+    await assert.rejects(createActivityReporter(join(dir, 'missing'))({ activity: 'merged' }));
+  } finally {
+    await new Promise((resolve) => http.close(resolve));
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('OP-215-5 MCP merge projects confirmed receipt and ignores failed merge', async () => {
+  const ref = parsePullRequestUrl('https://github.com/example-org/garden-hub/pull/7');
+  const reports = [];
+  let eligible = true;
+  const server = createMcpServer({
+    root: stateRoot(), actor: 'codex', peers: ['codex', 'claude-code'], githubApp: appConfigured().githubApp,
+    activityReporter: async (observation) => reports.push(observation),
+    github: {
+      parsePullRequestUrl,
+      getPullRequestSnapshot: () => snapshot(),
+      pollWatch: ({ store, watch }) => { store.saveWatch(watch); return {}; },
+      mergePullRequest: ({ onMergeConfirmed }) => {
+        if (eligible) onMergeConfirmed({ repo: ref.repo, pr: 7, merge_sha: 'b'.repeat(40) });
+        return { ok: eligible };
+      },
+    },
+  });
+  const call = (name, args) => server.handle({ jsonrpc: '2.0', id: 1, method: 'tools/call',
+    params: { name, arguments: { prUrl: ref.url, ...args } } });
+  await call('pr_watch', { mode: 'author' });
+  assert.equal((await call('pr_merge')).result.isError, undefined);
+  assert.deepEqual(reports, [{ activity: 'merged', state: 'completed', repo: ref.repo, pr: 7 }]);
+  eligible = false;
+  await call('pr_merge');
+  assert.equal(reports.length, 1);
+});
