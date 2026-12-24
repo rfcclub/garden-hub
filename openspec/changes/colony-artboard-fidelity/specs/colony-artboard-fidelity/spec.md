@@ -29,3 +29,7 @@
 #### Scenario: A card at work moves
 - WHEN a CLI or remote card is reported working or has verified running work
 - THEN it shows a spinner, a sweeping bar and a breathing border, and the motion switch stops all three while the card stays marked.
+
+#### Scenario: A lane names its provider
+- WHEN the work lane's log has a session line for a held order
+- THEN that lane card shows the provider name under its content, a card without one shows nothing, and only the order id, provider and model are read from the log.
