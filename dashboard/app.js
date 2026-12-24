@@ -695,6 +695,24 @@ const eventsBody = $('#events-body'), eventsStatus = $('#events-status'), events
   }
   colonyMotionSetup();
 
+  // Two layouts of the floor: compact (the default) and full. The choice stays on this device.
+  function colonyViewSetup() {
+    const button = $('#colony-view');
+    const show = view => {
+      document.body.classList.toggle('compact', view === 'compact');
+      button.textContent = 'View: ' + view;
+    };
+    let view = 'compact';
+    try { if (window.localStorage.getItem('colony-view') === 'full') view = 'full'; } catch { /* storage may be blocked */ }
+    show(view);
+    button.addEventListener('click', () => {
+      view = view === 'compact' ? 'full' : 'compact';
+      show(view);
+      try { window.localStorage.setItem('colony-view', view); } catch { /* storage may be blocked */ }
+    });
+  }
+  colonyViewSetup();
+
   function renderColonyWork() {
     const page = colony.workload;
     const orders = colonyOrders();

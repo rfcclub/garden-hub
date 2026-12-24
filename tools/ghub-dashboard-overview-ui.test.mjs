@@ -726,3 +726,19 @@ test('ARTBOARD-17: the worklane draws one square per configured slot, eight when
     } finally { dom.window.close(); }
   }
 });
+
+test('ARTBOARD-16: the floor is compact by default and the view button switches and remembers it', async () => {
+  const { dom, doc } = openDom();
+  try {
+    const button = doc.getElementById('colony-view');
+    assert.equal(doc.body.classList.contains('compact'), true);
+    assert.equal(button.textContent, 'View: compact');
+    button.click();
+    assert.equal(doc.body.classList.contains('compact'), false);
+    assert.equal(button.textContent, 'View: full');
+    assert.equal(dom.window.localStorage.getItem('colony-view'), 'full');
+    button.click();
+    assert.equal(doc.body.classList.contains('compact'), true);
+    assert.equal(dom.window.localStorage.getItem('colony-view'), 'compact');
+  } finally { dom.window.close(); }
+});

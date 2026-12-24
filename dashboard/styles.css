@@ -580,3 +580,37 @@ td:first-child { color: var(--muted); }
 }
 /* Motion is on unless the viewer turns it off with the button in the heading. */
 .colony-floor[data-motion="off"] *, .colony-floor[data-motion="off"] *::before, .colony-floor[data-motion="off"] *::after { animation: none !important; transition: none !important; }
+
+/* The page title is only for screen readers: the hub as a whole is the colony. */
+#colony-title { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+/* A lane card opens its pull request wherever it is clicked. */
+.colony-squares .colony-order, .colony-queue .colony-order { position: relative; }
+.colony-squares .colony-order a[href]::after, .colony-queue .colony-order a[href]::after { content: ''; position: absolute; inset: 0; }
+/* Compact view (the default): less empty space. Narrow screens keep the full view's stacking. */
+@media (min-width: 701px) {
+  body.compact .topbar { height: 40px; padding: 0 12px; }
+  body.compact .surface-stack { max-width: none; }
+  body.compact .colony-floor { padding: 8px 10px 16px; }
+  body.compact .colony-heading { margin-bottom: 8px; align-items: center; }
+  body.compact .colony-main { gap: 8px; }
+  body.compact .colony-panel { padding: 9px 11px; border-radius: 10px; }
+  body.compact .colony-section-heading { margin-bottom: 4px; }
+  body.compact .colony-repos { grid-template-columns: repeat(auto-fit, minmax(198px, 1fr)); row-gap: 4px; }
+  body.compact .colony-repo { width: 198px; }
+  body.compact .colony-orbit { zoom: .66; }
+  body.compact .colony-cli { margin-top: 8px; }
+  body.compact .colony-box { min-height: 0; padding: 7px; gap: 6px; }
+  body.compact .colony-free { margin-top: 6px; }
+  body.compact .colony-review, body.compact .colony-bench { min-height: 0; }
+  body.compact .colony-rail { padding: 10px; gap: 7px; }
+  body.compact .colony-rail h2 { font-size: 16px; }
+  body.compact .colony-rail .queue-item { padding-top: 7px; padding-bottom: 7px; }
+}
+@media (min-width: 901px) {
+  body.compact .colony-layout { gap: 8px; grid-template-columns: minmax(0, 1fr) minmax(230px, 300px); }
+}
+/* On a wide screen the status line and its buttons share the top bar instead of taking a row. */
+@media (min-width: 1280px) {
+  body.compact .colony-heading { position: absolute; top: 4px; right: 250px; margin: 0; }
+  body.compact .colony-heading .secondary-button { min-height: 0; padding: 4px 10px; font-size: 12px; }
+}

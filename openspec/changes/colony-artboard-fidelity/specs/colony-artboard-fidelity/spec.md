@@ -38,6 +38,14 @@
 - WHEN the owner opens a link that leaves the dashboard, such as an approval request
 - THEN it opens in a new tab and the dashboard keeps its state; a link to a place on the same page stays in the tab.
 
+#### Scenario: Compact and full views
+- WHEN the owner switches the view button
+- THEN the floor changes between the compact layout (the default) and the full one, the choice is remembered on that device, and narrow screens stay usable in both.
+
+#### Scenario: The whole lane card opens its pull request
+- WHEN the owner clicks anywhere on a worklane or queue card that has a pull request or issue link
+- THEN it opens in a new tab.
+
 #### Scenario: Worklane size follows the lane
 - WHEN the work lane reports its slot layout
 - THEN the worklane draws one square per slot; when the layout is unknown it draws eight.
