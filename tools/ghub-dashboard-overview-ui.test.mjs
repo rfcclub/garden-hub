@@ -683,3 +683,16 @@ test('ARTBOARD-13: a card at work is animated and the motion switch still stops 
   const off = '.colony-floor[data-motion="off"] ';
   assert.ok(css.includes(off + '*, ' + off + '*::before, ' + off + '*::after { animation: none !important;'));
 });
+
+test('ARTBOARD-14: a held work lane names its provider and an unknown one says nothing', async () => {
+  const orders = ['known', 'unknown'].map((id, i) => ({ kind: 'implement', state: 'claimed', open: true, order_id: id, repository: repo, issue: i + 1, assignee: 'worker' }));
+  const { dom, doc } = openDom(url => new URL(String(url)).pathname === '/api/work-orders'
+    ? reply({ source: 'available', observed_at: time, orders, truncated: false, lane_providers: { known: { provider: 'kiro', model: 'auto' } } })
+    : defaults(url));
+  try {
+    await waitFor(() => doc.querySelector('[data-order="unknown"]'), 'lane cards');
+    assert.equal(doc.querySelector('#colony-workers [data-order="known"] .colony-provider')?.textContent, 'kiro');
+    assert.equal(doc.querySelector('#colony-workers [data-order="known"] .colony-provider')?.title, 'Model auto');
+    assert.equal(doc.querySelector('#colony-workers [data-order="unknown"] .colony-provider')?.textContent, '');
+  } finally { dom.window.close(); }
+});

@@ -9,7 +9,9 @@ import { createGithubReader, GithubInputError } from './ghub-dashboard-github.mj
 // "Other event", "Other reason". Event payloads never cross the boundary.
 //
 // The work database path has no default. Set GHUB_WORK_DB; without it
-// /api/works reports source "unavailable".
+// /api/works reports source "unavailable". Lane provider labels come from the
+// work lane's log next to that database (logs/server.log), or GHUB_LANE_LOG;
+// only order id, provider and model are read out of it.
 //
 // Columns read from the works table:
 //   repo TEXT, issue INTEGER, state TEXT, blocked_reason TEXT,
@@ -29,6 +31,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import { readWorkOrderStatus } from './ghub-work-order-status.mjs';
+import { createLaneProviderSource } from './ghub-lane-providers.mjs';
 import { pageEvents, storeDir } from './ghub-log.mjs';
 import {
   createAgentRegistrySource, createAgentRuntimeSource, createAgentMeshRegistrySource, readAgents,
@@ -1074,6 +1077,9 @@ export function createDashboardServer(options = {}) {
     now,
   } = options;
   const config = compileConfig(configPath ? loadConfigFile(configPath) : rawConfig);
+  const laneLogPath = options.laneLogPath ?? process.env.GHUB_LANE_LOG
+    ?? (dbPath ? join(dirname(dbPath), 'logs', 'server.log') : undefined);
+  const laneProviders = laneLogPath ? createLaneProviderSource(laneLogPath) : null;
 
   const envAllowedHosts = process.env.GHUB_DASHBOARD_ALLOWED_HOSTS;
   const resolvedAllowedHosts = options.allowedHosts !== undefined
@@ -1992,7 +1998,9 @@ export function createDashboardServer(options = {}) {
         const attemptEvidence = repositories.length ? readWorkOrderStatus(dbPath, {
           repositories, nowMs: Date.parse(observedAt), liveOnly: true,
         }) : { available: false, rows: [], activeCounts: null };
+        const providers = laneProviders ? laneProviders(page.orders.map(order => order.order_id)) : {};
         return json(res, 200, { source: 'available', observed_at: observedAt, ...page,
+          ...(Object.keys(providers).length ? { lane_providers: providers } : {}),
           attempt_evidence: attemptEvidence,
           worker_roster: config.workers.length ? { agents: config.workers, observed_at: config.workersObservedAt } : null,
           reviewer_roster: config.reviewers.length ? { agents: config.reviewers, observed_at: config.reviewersObservedAt } : null,

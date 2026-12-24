@@ -469,11 +469,14 @@ td:first-child { color: var(--muted); }
 .colony-order[hidden] { display: none; }
 .colony-order a { color: inherit; text-decoration: none; }
 .colony-order p { margin: 0; }
-.colony-squares .colony-order, .colony-slot { aspect-ratio: 1; min-height: 84px; box-sizing: border-box; border-radius: 9px; border: 2px solid #7fb2ff; background: #121923; padding: 7px 8px; display: flex; flex-direction: column; justify-content: space-between; overflow: hidden; font-size: 11px; line-height: 1.25; }
+.colony-squares .colony-order, .colony-slot { aspect-ratio: 1; min-height: 100px; box-sizing: border-box; border-radius: 9px; border: 2px solid #7fb2ff; background: #121923; padding: 7px 8px; display: flex; flex-direction: column; justify-content: space-between; overflow: hidden; font-size: 11px; line-height: 1.25; }
 .colony-slot { border: 2px dashed #232c38; background: none; color: #6f7a89; align-items: center; justify-content: center; }
 .colony-squares a { font: 500 13px 'IBM Plex Mono', ui-monospace, monospace; }
 .colony-squares p { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; overflow-wrap: anywhere; }
 .colony-squares .colony-q-index { display: none; }
+/* Which provider runs the lane, as a footnote under the card's content. */
+.colony-provider { display: none; }
+.colony-squares .colony-order > .colony-provider:not(:empty) { display: block; font: 9px/11px 'IBM Plex Mono', ui-monospace, monospace; letter-spacing: .08em; text-align: center; color: #98a3b1; border-top: 1px solid rgba(255, 255, 255, .14); padding-top: 2px; }
 .colony-order[data-k="open"] { background: #1e4fbf !important; border-color: #3f74e8 !important; }
 .colony-order[data-k="changes"] { background: #8f2525 !important; border-color: #e06060 !important; }
 .colony-order[data-k="approved"] { border-color: #3fc98a !important; }

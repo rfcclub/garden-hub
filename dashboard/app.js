@@ -594,10 +594,13 @@
       const link = element('a');
       const load = element('span', undefined, 'colony-load');
       load.append(element('i'));
-      card.append(element('b', undefined, 'colony-q-index'), link, element('p'), load, element('strong'), element('small'), element('span', undefined, 'colony-sr'));
+      card.append(element('b', undefined, 'colony-q-index'), link, element('p'), load, element('strong'), element('small'), element('span', undefined, 'colony-sr'), element('span', undefined, 'colony-provider'));
       colony.cards.set(order.order_id, card);
     }
-    const [, link, title, load, holder, word, full] = card.children;
+    const [, link, title, load, holder, word, full, provider] = card.children;
+    const lane = colony.workload?.lane_providers?.[order.order_id];
+    colonyText(provider, lane?.provider || '');
+    provider.title = lane?.model ? 'Model ' + lane.model : '';
     card.dataset.execution = execution;
     card.dataset.k = colonyStateKey(order, execution);
     const href = colonyOrderHref(order);
