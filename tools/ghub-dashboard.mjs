@@ -134,6 +134,17 @@ function stringList(value, field) {
   return result;
 }
 
+function cliAgentList(value) {
+  if (value === undefined) return [];
+  if (!Array.isArray(value) || value.length > 32) fail('cliAgents must be an array of at most 32 registrations');
+  return value.map(entry => {
+    if (!entry || typeof entry.name !== 'string' || !entry.name.trim() ||
+        typeof entry.registration !== 'string' || !entry.registration.trim() ||
+        !['local', 'remote'].includes(entry.group)) fail('Invalid CLI registration');
+    return { name: entry.name, registration: entry.registration, group: entry.group };
+  });
+}
+
 function blockedReasonList(value) {
   if (value === undefined) return [];
   if (!Array.isArray(value)) fail('blockedReasons must be an array');
@@ -396,7 +407,7 @@ export function readTokenFile(path) {
 export function normalizeConfig(raw) {
   if (raw === undefined || raw === null) {
     return {
-      agents: [], projects: [], repositories: [], eventTypes: [], blockedReasons: [],
+      agents: [], cliAgents: [], reviewers: [], reviewersObservedAt: null, workers: [], workersObservedAt: null, projects: [], repositories: [], eventTypes: [], blockedReasons: [],
       ownerActionable: [], harnesses: [], sessionStaleAfterSeconds: DEFAULT_SESSION_STALE_SECONDS,
       queueStaleAfterSeconds: DEFAULT_QUEUE_STALE_SECONDS,
       queueRefreshSeconds: DEFAULT_QUEUE_REFRESH_SECONDS,
@@ -415,6 +426,11 @@ export function normalizeConfig(raw) {
   if (typeof raw !== 'object' || Array.isArray(raw)) fail('configuration must be an object');
   return {
     agents: stringList(raw.agents, 'agents'),
+    cliAgents: cliAgentList(raw.cliAgents),
+    reviewers: [...new Set(stringList(raw.reviewers, 'reviewers'))],
+    workers: [...new Set(stringList(raw.workers, 'workers'))],
+    workersObservedAt: typeof raw.workersObservedAt === 'string' && Number.isFinite(Date.parse(raw.workersObservedAt)) ? new Date(raw.workersObservedAt).toISOString() : null,
+    reviewersObservedAt: typeof raw.reviewersObservedAt === 'string' && Number.isFinite(Date.parse(raw.reviewersObservedAt)) ? new Date(raw.reviewersObservedAt).toISOString() : null,
     projects: stringList(raw.projects, 'projects'),
     repositories: stringList(raw.repositories, 'repositories'),
     eventTypes: stringList(raw.eventTypes, 'eventTypes'),
@@ -477,6 +493,11 @@ function compileConfig(raw) {
   const lower = (list) => new Map(list.map((value) => [value.toLowerCase(), value]));
   return {
     agents: lower(config.agents),
+    cliAgents: config.cliAgents,
+    reviewers: config.reviewers,
+    workers: config.workers,
+    workersObservedAt: config.workersObservedAt,
+    reviewersObservedAt: config.reviewersObservedAt,
     projects: lower(config.projects),
     repositories: config.repositories,
     repositoryLabels: lower(config.repositories),
@@ -1744,6 +1765,17 @@ export function createDashboardServer(options = {}) {
       );
     }
 
+    if (url.pathname === '/api/github/review-state') {
+      const names = url.searchParams.getAll('repo');
+      const numbers = url.searchParams.getAll('number');
+      if (names.length !== 1 || numbers.length !== 1) return json(res, 400, { error: 'Invalid request' });
+      return void github.reviewState(names[0], numbers[0]).then(
+        result => json(res, 200, result),
+        error => json(res, error instanceof GithubInputError ? error.status : 503,
+          githubErrorPayload(error, 'Invalid request')),
+      );
+    }
+
     if (url.pathname === '/api/github/review') {
       const names = url.searchParams.getAll('repo');
       const numbers = url.searchParams.getAll('number');
@@ -1808,7 +1840,7 @@ export function createDashboardServer(options = {}) {
         return json(res, 400, { error: 'Origin does not match this host' });
       }
       return void readAgents({ sources: agentSources, now: clock }).then(
-        result => json(res, 200, result),
+        result => json(res, 200, { ...result, cli_agents: config.cliAgents }),
         () => json(res, 503, { error: 'Agents unavailable', complete: false, agents: [] }),
       );
     }
@@ -1951,6 +1983,8 @@ export function createDashboardServer(options = {}) {
         }) : { available: false, rows: [], activeCounts: null };
         return json(res, 200, { source: 'available', observed_at: observedAt, ...page,
           attempt_evidence: attemptEvidence,
+          worker_roster: config.workers.length ? { agents: config.workers, observed_at: config.workersObservedAt } : null,
+          reviewer_roster: config.reviewers.length ? { agents: config.reviewers, observed_at: config.reviewersObservedAt } : null,
         });
       } catch {
         return json(res, 200, unavailable);

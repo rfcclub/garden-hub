@@ -1,0 +1,13 @@
+scenarios:
+  - scenario: artboard-composition-linked-and-animated-repository-visualization
+    test: tests/colony-artboard-fidelity/orca.test.ts
+    assertion: 'ARTBOARD-1: repository links and verified orbiting agents'
+  - scenario: artboard-composition-work-and-review-layout
+    test: tests/colony-artboard-fidelity/orca.test.ts
+    assertion: 'ARTBOARD-2: worklane contains CLI and reviewer assignments are grouped by identity'
+  - scenario: artboard-composition-compact-review-queue-and-independent-refresh
+    test: tests/colony-artboard-fidelity/orca.test.ts
+    assertion: 'ARTBOARD-5: review stack is compact and a reviewer moves between lanes on a fast refresh'
+  - scenario: artboard-composition-compact-work-queue-and-worker-roster
+    test: tests/colony-artboard-fidelity/orca.test.ts
+    assertion: 'ARTBOARD-6: work queue is compact and worker identities retain assigned orders'

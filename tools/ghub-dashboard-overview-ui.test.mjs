@@ -338,6 +338,7 @@ test('COLONY-201-1: default floor and separate progress', async () => {
     await waitFor(() => /unavailable/i.test(text(doc, 'colony-work-status')), 'missing workload');
     assert.match(text(doc, 'colony-approve'), /unavailable/i);
     assert.equal(doc.querySelectorAll('#colony-workers [data-order]').length, 0);
+    assert.equal(doc.querySelectorAll('#colony-workers .colony-lane').length, 8);
     doc.querySelector('[data-go="track"]').click();
     assert.equal(doc.querySelector('[data-view="track"]').hidden, false);
     assert.equal(doc.querySelector('[data-view="floor"]').hidden, true);
@@ -365,10 +366,14 @@ test('COLONY-201-2: verified execution and stable cards', async () => {
     assert.equal(doc.querySelector('[data-order="job-1"]').dataset.execution, 'reserved');
     assert.equal(doc.querySelector('[data-order="job-2"]').dataset.execution, 'stale');
     assert.equal(doc.querySelector('[data-order="job-3"]'), null);
+    assert.equal(doc.querySelector('#colony-workers').children.length, 8);
+    const satellite = () => doc.querySelector('#colony-repositories .colony-satellites span');
+    await waitFor(() => satellite()?.textContent === 'agent-0', 'orbiting agent');
     rows[0].liveness = 'stale';
     advance(60_001);
     await waitFor(() => card.dataset.execution === 'stale', 'stale refreshed card');
     assert.equal(doc.querySelector('[data-order="job-0"]'), card);
+    assert.equal(satellite(), null);
   } finally { dom.window.close(); }
 });
 
@@ -405,6 +410,7 @@ test('COLONY-201-4: conflicting attempt and missing agent evidence stay unknown'
     await waitFor(() => doc.querySelector('[data-order="job-identity"]') && text(doc, 'colony-local').includes('worker'), 'observations');
     assert.equal(doc.querySelector('[data-order="job-identity"]').dataset.execution, 'unknown');
     assert.match(text(doc, 'colony-local'), /Activity unknown/);
+    assert.notEqual(doc.querySelector('#colony-local .colony-agent').dataset.activity, 'running');
     assert.doesNotMatch(text(doc, 'colony-local'), /Running verified|idle/);
   } finally { dom.window.close(); }
 });
@@ -445,5 +451,179 @@ test('AGENTS-217-4: Colony shows presence separately from activity', async () =>
     assert.match(cards[0].textContent, /Online/);
     assert.match(cards[0].textContent, /Activity unknown/);
     assert.match(cards[1].textContent, /Offline/);
+  } finally { dom.window.close(); }
+});
+
+test('ARTBOARD-1: repository links and verified orbiting agents', async () => {
+  const order = { kind: 'implement', state: 'claimed', open: true, order_id: 'orbit-job', repository: repo, issue: 5, assignee: 'worker' };
+  const row = { order_id: order.order_id, is_current: 1, state: 'running', liveness: 'active', execution_started_at: time };
+  const { dom, doc } = openDom(url => {
+    const path = new URL(String(url)).pathname;
+    if (path === '/api/work-orders') return reply({ source: 'available', observed_at: time, orders: [order], truncated: false, attempt_evidence: { available: true, rows: [row] } });
+    return defaults(url);
+  });
+  try {
+    await waitFor(() => doc.querySelector('.colony-repo[data-active="true"]'), 'active repo');
+    const card = doc.querySelector('.colony-repo[data-active="true"]');
+    assert.equal(card.querySelector('h3 a')?.href, 'https://github.com/' + repo);
+    assert.equal(card.querySelector('.colony-satellite')?.textContent, 'worker');
+  } finally { dom.window.close(); }
+});
+
+test('ARTBOARD-2: worklane contains CLI and reviewer assignments are grouped by identity', async () => {
+  const orders = [1, 2].map(i => ({ kind: 'review', state: 'claimed', open: true, order_id: 'review-' + i, repository: repo, pull_request: i, assignee: 'reviewer' }));
+  const rows = orders.map(order => ({ order_id: order.order_id, is_current: 1, state: 'running', liveness: 'active', execution_started_at: time }));
+  const { dom, doc } = openDom(url => new URL(String(url)).pathname === '/api/work-orders'
+    ? reply({ source: 'available', observed_at: time, orders, truncated: false, attempt_evidence: { available: true, rows } }) : defaults(url));
+  try {
+    await waitFor(() => doc.querySelector('[data-order="review-2"]'), 'review assignments');
+    assert.equal(doc.querySelectorAll('#colony-reviewers .colony-reviewer').length, 1);
+    assert.equal(doc.querySelectorAll('#colony-reviewers .colony-reviewer [data-order]').length, 2);
+    assert.equal(doc.querySelector('[aria-labelledby="colony-work-title"]').contains(doc.getElementById('colony-local')), true);
+  } finally { dom.window.close(); }
+});
+
+test('ARTBOARD-3: configured reviewer roster and observed intent requests', async () => {
+  const { dom, doc } = openDom(url => {
+    const parsed = new URL(String(url));
+    if (parsed.pathname === '/api/work-orders') return reply({ source: 'available', observed_at: time, orders: [], truncated: false, reviewer_roster: { agents: ['reviewer-a', 'reviewer-b'], observed_at: time } });
+    if (parsed.pathname === '/api/github/project') return reply({ repo: parsed.searchParams.get('repo'), fetchedAt: time, partial: false, pullRequests: [], issues: [{ number: 7, title: 'Review intent', intentApprovalRequested: true }] });
+    return defaults(url);
+  });
+  try {
+    await waitFor(() => text(doc, 'colony-review-roster').includes('reviewer-a'), 'review roster');
+    assert.match(text(doc, 'colony-review-roster'), /reviewer-a/);
+    await waitFor(() => doc.querySelector('#colony-approve a'), 'intent approval link');
+    assert.equal(doc.querySelector('#colony-approve a').href, 'https://github.com/' + repo + '/issues/7');
+  } finally { dom.window.close(); }
+});
+
+test('ARTBOARD-4: selected CLI identities use their exact registration and host group', async () => {
+  const agents = [{id:'old',name:'old',online:false},{id:'live',name:'live',online:true,harness:'codex'},{id:'remote',name:'remote',online:true,harness:'goose'}];
+  const cli_agents = [{name:'Coda',group:'local',registration:'live'},{name:'Vesta',group:'remote',registration:'remote'}];
+  const {dom,doc} = openDom(url => new URL(String(url)).pathname === '/api/agents'
+    ? reply({agents,cli_agents,complete:true}) : defaults(url));
+  try {
+    await waitFor(() => text(doc,'colony-remote').includes('Vesta'),'remote CLI card');
+    assert.equal(doc.querySelectorAll('#colony-local .colony-agent').length,1);
+    assert.match(text(doc,'colony-local'),/Coda/);
+    assert.match(text(doc,'colony-remote'),/Activity unknown/);
+  } finally {dom.window.close();}
+});
+
+test('ARTBOARD-5: review stack is compact and a reviewer moves between lanes on a fast refresh', async () => {
+  const orders = Array.from({length: 8}, (_, i) => ({kind:'review',state:'open',open:true,order_id:'queued-'+i,repository:repo,pull_request:173+i,assignee:null}));
+  const page = {source:'available',observed_at:time,orders,truncated:false,reviewer_roster:{agents:['reviewer-a'],observed_at:time},attempt_evidence:{available:true,rows:[]}};
+  const calls = {work:0,agents:0,queue:0};
+  const {dom,doc,advance} = openDom(url => {
+    const path = new URL(String(url)).pathname;
+    if (path === '/api/work-orders') {calls.work++; return reply(page);}
+    if (path === '/api/agents') {calls.agents++; return reply({agents:[],complete:true});}
+    if (path === '/api/queue') calls.queue++;
+    return defaults(url);
+  },true);
+  try {
+    await waitFor(() => doc.querySelector('#colony-review-roster .colony-reviewer'),'waiting reviewer');
+    const avatar = doc.querySelector('#colony-review-roster .colony-reviewer');
+    assert.equal(doc.querySelectorAll('#colony-review-queue [data-order]:not([hidden])').length,6);
+    assert.match(text(doc,'colony-review-queue'),/PR#173/);
+    assert.match(text(doc,'colony-review-queue-count'),/8/);
+    assert.match(text(doc,'colony-review-queue'),/\+2 more/);
+    orders[0].state = 'claimed'; orders[0].assignee = 'reviewer-a';
+    page.attempt_evidence.rows.push({order_id:'queued-0',is_current:1,state:'running',liveness:'active',execution_started_at:time});
+    const initial = {...calls};
+    advance(5001);
+    await waitFor(() => doc.querySelector('#colony-reviewers .colony-reviewer') === avatar,'same reviewer moves');
+    assert.equal(calls.work,initial.work+1);
+    assert.equal(calls.agents,initial.agents);
+    assert.equal(calls.queue,initial.queue);
+    assert.match(avatar.textContent,/PR#173/);
+    advance(5001);
+    await waitFor(() => calls.agents === initial.agents+1,'independent agent poll');
+    dom.window.dispatchEvent(new dom.window.Event('pagehide'));
+    const stopped = {...calls};
+    advance(60001);
+    await new Promise(resolve=>setTimeout(resolve,0));
+    assert.deepEqual(calls,stopped);
+  } finally {dom.window.close();}
+});
+
+ test('ARTBOARD-6: work queue is compact and worker identities retain assigned orders', async () => {
+  const orders = Array.from({length:8}, (_,i)=>({kind:'implement',state:'open',open:true,order_id:'work-'+i,repository:repo,issue:20+i}));
+  const page = {source:'available',observed_at:time,orders,truncated:false,worker_roster:{agents:['worker-a','worker-b'],observed_at:time},attempt_evidence:{available:true,rows:[]}};
+  const {dom,doc,advance}=openDom(url=>new URL(String(url)).pathname==='/api/work-orders'?reply(page):defaults(url),true);
+  try {
+    await waitFor(()=>doc.querySelector('#colony-worker-roster .colony-reviewer'),'waiting worker');
+    const worker=doc.querySelector('#colony-worker-roster .colony-reviewer');
+    assert.equal(doc.querySelectorAll('#colony-queue [data-order]:not([hidden])').length,6);
+    assert.match(text(doc,'colony-work-queue-count'),/8/);
+    orders[0].state='claimed'; orders[0].assignee='worker-a';
+    page.attempt_evidence.rows.push({order_id:'work-0',state:'running',liveness:'active',is_current:1,execution_started_at:time});
+    advance(5001);
+    await waitFor(()=>doc.querySelector('#colony-workers [data-order="work-0"]'),'order taken');
+    assert.equal(worker.isConnected,false);
+    assert.equal(doc.querySelector('#colony-workers [data-order="work-0"] strong').textContent,'worker-a');
+  } finally {dom.window.close();}
+});
+
+test('ARTBOARD-7: a refresh keeps the globe, satellite and reviewer nodes', async () => {
+  const order = { kind: 'implement', state: 'claimed', open: true, order_id: 'keep-job', repository: repo, issue: 5, assignee: 'worker' };
+  const row = { order_id: order.order_id, is_current: 1, state: 'running', liveness: 'active', execution_started_at: time };
+  const { dom, doc, advance } = openDom(url => new URL(String(url)).pathname === '/api/work-orders'
+    ? reply({ source: 'available', observed_at: time, orders: [order], truncated: false, reviewer_roster: { agents: ['reviewer-a'], observed_at: time }, attempt_evidence: { available: true, rows: [row] } })
+    : defaults(url), true);
+  try {
+    await waitFor(() => doc.querySelector('.colony-satellite') && doc.querySelector('#colony-review-roster .colony-reviewer'), 'first render');
+    const nodes = ['.colony-globe', '.colony-satellite', '#colony-review-roster .colony-reviewer', '#colony-workers [data-order]'];
+    const before = nodes.map(selector => doc.querySelector(selector));
+    assert.equal(before[0].querySelectorAll('i').length, 64);
+    advance(5001);
+    await new Promise(resolve => setTimeout(resolve, 20));
+    nodes.forEach((selector, i) => assert.equal(doc.querySelector(selector), before[i], selector));
+  } finally { dom.window.close(); }
+});
+
+test('ARTBOARD-8: motion is on by default and the button turns it off', async () => {
+  const { dom, doc } = openDom();
+  try {
+    const floor = doc.querySelector('[data-view="floor"]');
+    const button = doc.getElementById('colony-motion');
+    assert.equal(floor.dataset.motion, 'on');
+    button.click();
+    assert.equal(floor.dataset.motion, 'off');
+    assert.equal(button.getAttribute('aria-pressed'), 'false');
+    button.click();
+    assert.equal(floor.dataset.motion, 'on');
+  } finally { dom.window.close(); }
+});
+
+test('ARTBOARD-9: a repository without attempt evidence reads as unknown, not idle', async () => {
+  for (const available of [false, true]) {
+    const { dom, doc } = openDom(url => new URL(String(url)).pathname === '/api/work-orders'
+      ? reply({ source: 'available', observed_at: time, orders: [], truncated: false, attempt_evidence: { available, rows: [] } })
+      : defaults(url));
+    try {
+      await waitFor(() => doc.querySelector('.colony-repo') && text(doc, 'colony-work-status').includes('open orders'), 'repositories');
+      const card = doc.querySelector('.colony-repo');
+      assert.equal(card.dataset.active, available ? 'false' : 'unknown');
+      assert.equal(card.querySelector('.colony-none').textContent, available ? 'no agent on it' : 'agent activity unknown');
+    } finally { dom.window.close(); }
+  }
+});
+
+test('ARTBOARD-10: a pull request without a fresh review verdict is shown as unknown', async () => {
+  const order = { kind: 'implement', state: 'claimed', open: true, order_id: 'pr-job', repository: repo, issue: 5, pull_request: 9, assignee: 'worker' };
+  const row = { order_id: order.order_id, is_current: 1, state: 'running', liveness: 'active', execution_started_at: time };
+  const { dom, doc } = openDom(url => {
+    const path = new URL(String(url)).pathname;
+    if (path === '/api/work-orders') return reply({ source: 'available', observed_at: time, orders: [order], truncated: false, attempt_evidence: { available: true, rows: [row] } });
+    if (path === '/api/github/review-state') return reply({}, false);
+    return defaults(url);
+  });
+  try {
+    await waitFor(() => doc.querySelector('#colony-workers [data-order="pr-job"]'), 'held order');
+    const card = doc.querySelector('#colony-workers [data-order="pr-job"]');
+    assert.equal(card.dataset.k, 'unverified');
+    assert.match(card.textContent, /review unknown/);
   } finally { dom.window.close(); }
 });

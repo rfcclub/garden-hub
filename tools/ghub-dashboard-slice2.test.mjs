@@ -57,7 +57,7 @@ test('Project HTTP: an allowed repo returns real projected issues and pull reque
     calls.push(args);
     return {
       text: JSON.stringify([
-        { number: 12, title: 'First issue', state: 'open' },
+        { number: 12, title: 'First issue', state: 'open', labels: [{ name: 'orca:intent' }] },
         { number: 13, title: 'First pull request', state: 'open', pull_request: {} },
       ]),
       truncated: false,
@@ -80,6 +80,7 @@ test('Project HTTP: an allowed repo returns real projected issues and pull reque
       [{ number: 12, title: 'First issue' }]);
     assert.deepEqual(result.pullRequests.map(({ number, title }) => ({ number, title })),
       [{ number: 13, title: 'First pull request' }]);
+    assert.equal(result.issues[0].intentApprovalRequested, true);
     assert.equal(calls.length, 1);
     assert.ok(Array.isArray(calls[0]), 'GitHub runner receives an argument array');
   } finally {
