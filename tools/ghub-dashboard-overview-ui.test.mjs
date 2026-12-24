@@ -29,11 +29,11 @@ function defaults(url) {
   if (parsed.pathname === '/api/queue') return reply({ source: 'available', categories: [{ label: 'Owner', status: 'ok', complete: true, items: [] }], refresh_seconds: 60 });
   throw new Error(`unexpected request ${parsed.pathname}`);
 }
-function openDom(handler = defaults, fakeTime = false) {
+function openDom(handler = defaults, fakeTime = false, pageUrl = 'http://127.0.0.1:4567/') {
   const errors = [];
   const console = new VirtualConsole();
   console.on('jsdomError', error => errors.push(error));
-  const dom = new JSDOM(html, { url: 'http://127.0.0.1:4567/', runScripts: 'outside-only', virtualConsole: console });
+  const dom = new JSDOM(html, { url: pageUrl, runScripts: 'outside-only', virtualConsole: console });
   let now = 1000, id = 0;
   const timers = new Map();
   if (fakeTime) {
@@ -715,4 +715,11 @@ test('ARTBOARD-15: a link that leaves the dashboard opens a new tab, a page anch
     assert.equal(away.rel, 'noopener noreferrer');
     assert.equal(click('#order-abc').target, '');
   } finally { dom.window.close(); }
+});
+
+test('ARTBOARD-16: the compact layout is opt-in through ?beta', () => {
+  for (const [url, expected] of [['http://127.0.0.1:4567/', false], ['http://127.0.0.1:4567/?beta', true]]) {
+    const { dom, doc } = openDom(defaults, false, url);
+    try { assert.equal(doc.body.classList.contains('beta'), expected, url); } finally { dom.window.close(); }
+  }
 });

@@ -580,3 +580,30 @@ td:first-child { color: var(--muted); }
 }
 /* Motion is on unless the viewer turns it off with the button in the heading. */
 .colony-floor[data-motion="off"] *, .colony-floor[data-motion="off"] *::before, .colony-floor[data-motion="off"] *::after { animation: none !important; transition: none !important; }
+
+/* Compact trial layout (?beta): less empty space and no page title, since the hub itself is the colony. */
+body.beta .topbar { height: 38px; padding: 0 12px; }
+body.beta .surface-stack { max-width: none; }
+body.beta .colony-floor { padding: 8px 10px 16px; }
+body.beta .colony-heading { margin-bottom: 8px; align-items: center; }
+body.beta #colony-title { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+body.beta .colony-layout { gap: 8px; grid-template-columns: minmax(0, 1fr) minmax(230px, 300px); }
+body.beta .colony-main { gap: 8px; }
+body.beta .colony-panel { padding: 9px 11px; border-radius: 10px; }
+body.beta .colony-section-heading { margin-bottom: 4px; }
+body.beta .colony-repos { grid-template-columns: repeat(auto-fit, minmax(198px, 1fr)); row-gap: 4px; }
+body.beta .colony-repo { width: 198px; }
+body.beta .colony-orbit { zoom: .66; }
+body.beta .colony-cli { margin-top: 8px; }
+body.beta .colony-box { min-height: 0; padding: 7px; gap: 6px; }
+body.beta .colony-free { margin-top: 6px; }
+body.beta .colony-review, body.beta .colony-bench { min-height: 0; }
+body.beta .colony-rail { padding: 10px; gap: 7px; }
+body.beta .colony-rail h2 { font-size: 16px; }
+body.beta .colony-rail .queue-item { padding-top: 7px; padding-bottom: 7px; }
+/* On a wide screen the status line and its buttons share the top bar instead of taking a row. */
+@media (min-width: 1200px) {
+  body.beta .colony-heading { position: absolute; top: 4px; right: 250px; margin: 0; }
+  body.beta .colony-heading .secondary-button { min-height: 0; padding: 4px 10px; font-size: 12px; }
+  body.beta .shell > .topbar, body.beta .topbar { height: 40px; }
+}

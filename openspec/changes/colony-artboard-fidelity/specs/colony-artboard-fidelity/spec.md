@@ -37,3 +37,7 @@
 #### Scenario: Leaving the dashboard keeps the view
 - WHEN the owner opens a link that leaves the dashboard, such as an approval request
 - THEN it opens in a new tab and the dashboard keeps its state; a link to a place on the same page stays in the tab.
+
+#### Scenario: Compact trial layout
+- WHEN the dashboard is opened with ?beta
+- THEN the colony view uses less empty space and shows no page title; without ?beta nothing changes.
