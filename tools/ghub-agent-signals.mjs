@@ -80,6 +80,16 @@ export function signalFromOperation(op, base) {
   return out;
 }
 
+// Proven in ghub-agent-signal-rules.ts (gdp-wired reads typed TypeScript only).
+export function advanceSeq(last, seq) {
+  return seq > last ? seq : last;
+}
+
+// Proven in ghub-agent-signal-rules.ts.
+export function clampObserved(observedAt, received, maxSkew) {
+  return observedAt > received + maxSkew ? received : observedAt;
+}
+
 const digest = (text) => createHash('sha256').update(String(text)).digest();
 
 /**
@@ -118,14 +128,14 @@ export function createSignalStore({ producers = [], now = () => Date.now() } = {
       sessions.set(key, entry);
     }
     if (entry.seen.has(signal.event_id)) return { status: 'duplicate' };
-    if (signal.seq <= entry.seq) return { status: 'stale', reason: 'older than the latest sequence' };
+    if (advanceSeq(entry.seq, signal.seq) === entry.seq) return { status: 'stale', reason: 'older than the latest sequence' };
     if (entry.snap && entry.snap.agent_id !== signal.agent_id) return { status: 'rejected', reason: 'session belongs to another agent' };
     entry.seen.add(signal.event_id);
     if (entry.seen.size > MAX_SEEN_IDS) entry.seen.delete(entry.seen.values().next().value);
-    entry.seq = signal.seq;
+    entry.seq = advanceSeq(entry.seq, signal.seq);
 
     const skewed = signal.observed_at > received + MAX_SKEW_MS;
-    const observed = skewed ? received : signal.observed_at;
+    const observed = clampObserved(signal.observed_at, received, MAX_SKEW_MS);
     if (signal.kind === 'heartbeat') {
       // Proves the sender is alive. It never changes state, so it cannot
       // clear an open wait or imply productive work.

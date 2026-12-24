@@ -209,3 +209,16 @@ test('SIGNAL-15: the snapshot rides on an existing heartbeat without another mes
   assert.equal(out.activity.activity, 'issue_accepted');
   assert.deepEqual(attachToHeartbeat(beat, null), beat);
 });
+
+test('SIGNAL-LAW: the .mjs rules agree with the gdp-proven TypeScript twin', async () => {
+  const { readFileSync } = await import('node:fs');
+  const { advanceSeq, clampObserved } = await import('./ghub-agent-signals.mjs');
+  const src = readFileSync(new URL('./ghub-agent-signal-rules.ts', import.meta.url), 'utf8')
+    .replace(/export function (\w+)\(([^)]*)\): number/g, (_, n, a) => `globalThis.${n} = function(${a.replace(/: number/g, '')})`)
+    .replace(/\/\/.*$/gm, '');
+  new Function(src)();
+  for (const [a, b, c] of [[0, 1, 2], [5, 3, 1], [3, 3, 9], [-1, 4, 0]]) {
+    assert.equal(advanceSeq(a, b), globalThis.advanceSeq(a, b));
+    assert.equal(clampObserved(a, b, c), globalThis.clampObserved(a, b, c));
+  }
+});
