@@ -37,3 +37,7 @@
 #### Scenario: Leaving the dashboard keeps the view
 - WHEN the owner opens a link that leaves the dashboard, such as an approval request
 - THEN it opens in a new tab and the dashboard keeps its state; a link to a place on the same page stays in the tab.
+
+#### Scenario: Worklane size follows the lane
+- WHEN the work lane reports its slot layout
+- THEN the worklane draws one square per slot; when the layout is unknown it draws eight.

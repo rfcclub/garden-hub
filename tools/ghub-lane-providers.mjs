@@ -1,5 +1,5 @@
-// Which provider ran each work order, read from the work lane's log. Only the
-// order id, provider and model leave this module; other log content never does.
+// Which provider ran each work order, and how many slots the work lane has, read from its log.
+// Only the order id, provider, model and slot total leave this module; other log content never does.
 import { closeSync, openSync, readSync, statSync } from 'node:fs';
 import { StringDecoder } from 'node:string_decoder';
 
@@ -7,6 +7,9 @@ const FIRST_READ = 64 * 1024 * 1024;
 const CHUNK = 1024 * 1024;
 const MAX_ORDERS = 500;
 const MARK = '"msg":"work order session"';
+const LAYOUT = '"msg":"order lane providers"';
+const MAX_SLOTS = 32;
+const SLOT = /^[^\s,=]+=([0-9]{1,2})$/;
 const ORDER = /^ord_[A-Za-z0-9]{1,64}$/;
 const PROVIDER = /^[A-Za-z0-9._-]{1,40}$/;
 const MODEL = /^[A-Za-z0-9._:/-]{1,80}$/;
@@ -14,8 +17,19 @@ const MODEL = /^[A-Za-z0-9._:/-]{1,80}$/;
 export function createLaneProviderSource(path) {
   const seen = new Map();
   let offset = null, inode = null, rest = '', decoder = new StringDecoder('utf8');
+  let slots = null;
+
+  const takeLayout = line => {
+    let row;
+    try { row = JSON.parse(line); } catch { return; }
+    if (row?.msg !== 'order lane providers' || typeof row.slots !== 'string') return;
+    const counts = row.slots.split(',').map(entry => Number(SLOT.exec(entry)?.[1]));
+    const total = counts.reduce((sum, count) => sum + count, 0);
+    if (total >= 1 && total <= MAX_SLOTS) slots = total;
+  };
 
   const take = line => {
+    if (line.includes(LAYOUT)) takeLayout(line);
     if (!line.includes(MARK)) return;
     let row;
     try { row = JSON.parse(line); } catch { return; }
@@ -52,8 +66,11 @@ export function createLaneProviderSource(path) {
     }
   };
 
-  return orderIds => {
-    try { follow(); } catch { /* an unreadable log leaves what was already known */ }
+  const refresh = () => { try { follow(); } catch { /* an unreadable log leaves what was already known */ } };
+  const read = orderIds => {
+    refresh();
     return Object.fromEntries(orderIds.filter(id => seen.has(id)).map(id => [id, seen.get(id)]));
   };
+  read.slots = () => { refresh(); return slots; };
+  return read;
 }

@@ -716,3 +716,13 @@ test('ARTBOARD-15: a link that leaves the dashboard opens a new tab, a page anch
     assert.equal(click('#order-abc').target, '');
   } finally { dom.window.close(); }
 });
+
+test('ARTBOARD-17: the worklane draws one square per configured slot, eight when the layout is unknown', async () => {
+  for (const [extra, expected] of [[{ lane_slots: 10 }, 10], [{}, 8]]) {
+    const body = { source: 'available', observed_at: new Date().toISOString(), orders: [], truncated: false, ...extra };
+    const { dom, doc } = openDom(url => new URL(String(url)).pathname === '/api/work-orders' ? reply(body) : defaults(url));
+    try {
+      await waitFor(() => doc.querySelectorAll('#colony-workers .colony-slot').length === expected, 'slots ' + expected);
+    } finally { dom.window.close(); }
+  }
+});

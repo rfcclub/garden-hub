@@ -1999,8 +1999,10 @@ export function createDashboardServer(options = {}) {
           repositories, nowMs: Date.parse(observedAt), liveOnly: true,
         }) : { available: false, rows: [], activeCounts: null };
         const providers = laneProviders ? laneProviders(page.orders.map(order => order.order_id)) : {};
+        const laneSlots = laneProviders?.slots();
         return json(res, 200, { source: 'available', observed_at: observedAt, ...page,
           ...(Object.keys(providers).length ? { lane_providers: providers } : {}),
+          ...(laneSlots ? { lane_slots: laneSlots } : {}),
           attempt_evidence: attemptEvidence,
           worker_roster: config.workers.length ? { agents: config.workers, observed_at: config.workersObservedAt } : null,
           reviewer_roster: config.reviewers.length ? { agents: config.reviewers, observed_at: config.reviewersObservedAt } : null,
