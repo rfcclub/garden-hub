@@ -17,7 +17,12 @@
     events: [], works: [], focused: new Set(),
     eventsWithheld: 0, eventLossReasons: new Set(),
   };
-  const eventsBody = $('#events-body'), eventsStatus = $('#events-status'), eventsMore = $('#events-more');
+  // A link that leaves the dashboard opens its own tab, so the view being read stays as it is.
+document.addEventListener('click', event => {
+  const link = event.target?.closest?.('a[href]');
+  if (link && /^https?:/i.test(link.getAttribute('href'))) { link.target = '_blank'; link.rel = 'noopener noreferrer'; }
+}, true);
+const eventsBody = $('#events-body'), eventsStatus = $('#events-status'), eventsMore = $('#events-more');
   const worksBody = $('#works-body'), worksStatus = $('#works-status'), worksMore = $('#works-more');
   const sessionsBody = $('#sessions-body'), sessionsStatus = $('#sessions-status'), sessionsUnsupported = $('#sessions-unsupported');
   const authBanner = $('#auth-banner'), authBannerText = $('#auth-banner-text'), sessionLogout = $('#session-logout');
