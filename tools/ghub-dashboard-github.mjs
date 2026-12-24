@@ -291,7 +291,7 @@ export function createGithubReader({ repositories, run,
           diff = result.text;
           diffAvailable = true;
         } catch (error) { noteReason(error); /* Expose only an unavailable state. */ }
-        let intent = pr.base ? await readIntent(repo, number, pr.head, initial.head?.repo?.full_name, reason => failureReasons.add(reason))
+        let intent = !intentPattern ? { status: 'disabled' } : pr.base ? await readIntent(repo, number, pr.head, initial.head?.repo?.full_name, reason => failureReasons.add(reason))
           : { status: 'unavailable' };
         let headChanged = null, baseChanged = null;
         try {
@@ -301,7 +301,7 @@ export function createGithubReader({ repositories, run,
         } catch (error) { noteReason(error); /* Unknown if the second metadata read fails. */ }
         // File listing and diff depend on both refs. Two matching observations
         // are a useful check but are not an atomic snapshot.
-        if (headChanged !== false || baseChanged !== false) intent = { status: 'unavailable' };
+        if (intentPattern && (headChanged !== false || baseChanged !== false)) intent = { status: 'unavailable' };
         const incompleteReasons = [];
         if (!diffAvailable) incompleteReasons.push('diff-unavailable');
         if (diffTruncated) incompleteReasons.push('diff-truncated');

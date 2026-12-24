@@ -606,3 +606,15 @@ test('STANDALONE-240-2 custom intent path and disabled lookup preserve review co
     assert.throws(() => createDashboardServer({ config: { intentPath } }), /intentPath/);
   }
 });
+
+test('STANDALONE-240-5 disabled intent stays disabled when the PR base is unknown', async () => {
+  const fixture = reviewFixture({ baseSha: null });
+  const server = await startServer({ config: { repositories: [REPOSITORY], intentPath: null }, githubRunner: fixture.runner });
+  try {
+    const data = JSON.parse((await requestReview(server)).body);
+    assert.equal(data.intent.status, 'disabled');
+    assert.ok(data.incompleteReasons.includes('base-unverified'));
+    assert.ok(!data.incompleteReasons.includes('intent-unavailable'));
+    assert.equal(fixture.calls.some(args => args[1].includes('/files')), false);
+  } finally { await server.close(); }
+});
