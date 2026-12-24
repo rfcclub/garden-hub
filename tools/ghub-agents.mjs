@@ -124,6 +124,47 @@ function normalise(record) {
 
 const ms = (iso) => (iso ? Date.parse(iso) : -Infinity);
 
+export const REPORT_STATES = ['working', 'waiting', 'idle', 'blocked'];
+const REPORT_SKEW_MS = 5 * 60_000;
+const REPORT_TYPE_STATES = { TASK_CLAIMED: 'working', BLOCKER_REPORTED: 'blocked' };
+const REPO_NAME = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
+
+const count = (value) => (Number.isSafeInteger(value) && value > 0 ? value : null);
+
+/**
+ * The newest event each configured CLI registration wrote about itself. Events
+ * are matched on `instance_id`, never on the agent name: a runtime agent and a
+ * CLI agent can share a name. Only a local registration may report without its
+ * host suffix. Pure.
+ */
+export function latestReports(events, cliAgents, { now = new Date() } = {}) {
+  const ceiling = now.getTime() + REPORT_SKEW_MS;
+  const reports = {};
+  for (const { registration, group } of cliAgents) {
+    const names = new Set([registration, ...(group === 'local' ? [registration.split('@')[0]] : [])]);
+    let best = null;
+    let newest = -Infinity;
+    for (const event of events) {
+      if (!names.has(event?.instance_id)) continue;
+      const at = Date.parse(event.ts);
+      if (!(at <= ceiling) || at <= newest) continue;
+      best = event;
+      newest = at;
+    }
+    if (!best) continue;
+    const payload = best.payload ?? {};
+    reports[registration] = {
+      at: new Date(newest).toISOString(),
+      state: REPORT_STATES.includes(payload.state) ? payload.state : (REPORT_TYPE_STATES[best.type] ?? null),
+      activity: text(typeof payload.activity === 'string' ? payload.activity.replace(/\s+/g, ' ') : null, 160),
+      repo: typeof payload.repo === 'string' && REPO_NAME.test(payload.repo) ? payload.repo : null,
+      issue: count(payload.issue),
+      pr: count(payload.pr),
+    };
+  }
+  return reports;
+}
+
 /** Merge records from all sources into one row per agent. Pure. */
 export function projectAgents(records) {
   // Match exact registration ids before interpreting optional session ids.

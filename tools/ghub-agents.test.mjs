@@ -9,6 +9,7 @@ import { join } from 'node:path';
 
 import {
   createAgentRegistrySource, createAgentRuntimeSource, createAgentMeshRegistrySource, projectAgents, readAgents,
+  latestReports,
 } from './ghub-agents.mjs';
 import { createDashboardServer } from './ghub-dashboard.mjs';
 
@@ -255,4 +256,42 @@ test('AGENTS-217-7: the response limit retains online registrations before offli
   assert.equal(page.complete, false);
   assert.deepEqual(page.incomplete_reasons, ['truncated']);
   assert.equal(page.agents.find(row => row.id === 'z-live')?.online, true);
+});
+
+const roster = [
+  { name: 'Rina', group: 'local', registration: 'rina-cli-1@mac' },
+  { name: 'Lila', group: 'remote', registration: 'lila-cli-2@vps' },
+];
+const report = (agent_id, instance_id, ts, payload, type = 'HEARTBEAT') => ({ agent_id, instance_id, ts, type, payload });
+
+test('REPORT-1: the newest report of each CLI registration wins', () => {
+  const reports = latestReports([
+    report('rina', 'rina-cli-1', '2026-12-19T11:50:00Z', { state: 'waiting', activity: 'newest', repo: 'o/r', issue: 7, pr: 0 }),
+    report('rina', 'rina-cli-1', '2026-12-19T11:10:00Z', { state: 'working', activity: 'older' }),
+    report('lila', 'lila-cli-2@vps', '2026-12-19T11:00:00Z', { activity: 'x'.repeat(500) }, 'TASK_CLAIMED'),
+  ], roster, { now: NOW });
+  assert.deepEqual(reports['rina-cli-1@mac'], {
+    at: '2026-12-19T11:50:00.000Z', state: 'waiting', activity: 'newest', repo: 'o/r', issue: 7, pr: null,
+  });
+  assert.equal(reports['lila-cli-2@vps'].state, 'working');
+  assert.equal(reports['lila-cli-2@vps'].activity.length, 160);
+});
+
+test('REPORT-2: a runtime agent of the same name never lights a CLI card', () => {
+  const reports = latestReports([
+    report('lila', 'lila-anima-9@mac', '2026-12-19T11:50:00Z', { state: 'working' }),
+    report('lila', undefined, '2026-12-19T11:51:00Z', { state: 'working' }),
+    // A bare local part must not stand in for a registration on another host.
+    report('lila', 'lila-cli-2', '2026-12-19T11:52:00Z', { state: 'working' }),
+  ], roster, { now: NOW });
+  assert.deepEqual(reports, {});
+});
+
+test('REPORT-3: unknown states stay unstated and a future timestamp is ignored', () => {
+  const reports = latestReports([
+    report('rina', 'rina-cli-1', '2026-12-19T13:00:00Z', { state: 'working' }),
+    report('rina', 'rina-cli-1', '2026-12-19T11:00:00Z', { state: 'thriving' }, 'TASK_COMPLETED'),
+  ], roster, { now: NOW });
+  assert.equal(reports['rina-cli-1@mac'].at, '2026-12-19T11:00:00.000Z');
+  assert.equal(reports['rina-cli-1@mac'].state, null);
 });

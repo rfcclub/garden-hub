@@ -32,6 +32,7 @@ import { readWorkOrderStatus } from './ghub-work-order-status.mjs';
 import { pageEvents, storeDir } from './ghub-log.mjs';
 import {
   createAgentRegistrySource, createAgentRuntimeSource, createAgentMeshRegistrySource, readAgents,
+  latestReports,
 } from './ghub-agents.mjs';
 import {
   createEscalationFileSource, createEscalationHttpSource, readEscalations,
@@ -1184,6 +1185,16 @@ export function createDashboardServer(options = {}) {
     fail('Runtime configuration conflicts with injected sources');
   }
   const eventLog = () => createEventLogSessionSource({ dir: store, now: clock });
+  // What the configured CLI agents last said about themselves. null when the
+  // event store cannot be read, so the page does not take it for silence.
+  const cliReports = () => {
+    try {
+      const { events } = pageEvents(store, { limit: 100, maxBytes: 262144 });
+      return latestReports(events, config.cliAgents, { now: clock() });
+    } catch {
+      return null;
+    }
+  };
   const sources = options.reasonix == null ? options.sessionSources
     : [eventLog(), localReasonix(options.reasonix, sessionToken, clock)];
   const sessionSource = injectedSource ?? (sources == null ? eventLog() : createCompositeSessionSource(sources));
@@ -1840,7 +1851,7 @@ export function createDashboardServer(options = {}) {
         return json(res, 400, { error: 'Origin does not match this host' });
       }
       return void readAgents({ sources: agentSources, now: clock }).then(
-        result => json(res, 200, { ...result, cli_agents: config.cliAgents }),
+        result => json(res, 200, { ...result, cli_agents: config.cliAgents, reports: cliReports() }),
         () => json(res, 503, { error: 'Agents unavailable', complete: false, agents: [] }),
       );
     }

@@ -511,6 +511,27 @@ test('ARTBOARD-4: selected CLI identities use their exact registration and host 
   } finally {dom.window.close();}
 });
 
+test('ARTBOARD-11: a CLI card shows its own report and says when it is old', async () => {
+  const agents = [{id:'live',name:'live',online:true},{id:'remote',name:'remote',online:true}];
+  const cli_agents = [{name:'Coda',group:'local',registration:'live'},{name:'Vesta',group:'remote',registration:'remote'}];
+  const reports = {
+    live: {at: new Date(Date.now() - 4 * 60_000).toISOString(), state:'working', activity:'Drafting the intent', repo:null, issue:null, pr:null},
+    remote: {at: new Date(Date.now() - 5 * 3600_000).toISOString(), state:'working', activity:'Old task', repo:null, issue:null, pr:null},
+  };
+  const {dom,doc} = openDom(url => new URL(String(url)).pathname === '/api/agents'
+    ? reply({agents,cli_agents,reports,complete:true}) : defaults(url));
+  try {
+    await waitFor(() => text(doc,'colony-local').includes('Drafting'),'local report');
+    assert.match(text(doc,'colony-local'),/Working · Drafting the intent/);
+    assert.match(text(doc,'colony-local'),/reported 4m ago/);
+    assert.equal(doc.querySelector('#colony-local .colony-agent').dataset.activity,'reported-working');
+    assert.match(text(doc,'colony-remote'),/No report for 5h/);
+    assert.doesNotMatch(text(doc,'colony-remote'),/Working/);
+    assert.equal(doc.querySelector('#colony-remote .colony-agent').dataset.activity,'unknown');
+    assert.doesNotMatch(text(doc,'colony-local'),/Running verified/);
+  } finally {dom.window.close();}
+});
+
 test('ARTBOARD-5: review stack is compact and a reviewer moves between lanes on a fast refresh', async () => {
   const orders = Array.from({length: 8}, (_, i) => ({kind:'review',state:'open',open:true,order_id:'queued-'+i,repository:repo,pull_request:173+i,assignee:null}));
   const page = {source:'available',observed_at:time,orders,truncated:false,reviewer_roster:{agents:['reviewer-a'],observed_at:time},attempt_evidence:{available:true,rows:[]}};
