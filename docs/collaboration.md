@@ -102,3 +102,15 @@ node tools/ghub-commit-identity.mjs install                           # owner ac
 ### PR safety
 
 `pr_merge` fails closed until a prior `pr_poll` observed a non-author approval for the current head and base. It refuses a stale approval, unresolved review threads and current change requests, then passes the expected head SHA to GitHub's merge command. The server relays review text supplied by the calling agent; it does not write review text itself.
+
+### Optional PR activity reporting
+
+Set `MESH_SIDECAR_SOCKET` to the Unix socket of this MCP server's own
+harness session to report successful PR creation and confirmed merges.
+The server posts a bounded repository and PR reference to the sidecar's
+`POST /activity` endpoint. It confirms merged state, expected head and
+merge commit from GitHub using the same installation token as the merge.
+The sidecar supplies sequencing and forwards activity on its existing
+heartbeat. Missing or rejected reports leave GitHub operation results intact.
+No socket discovery, retry or additional heartbeat is performed. Windows
+endpoint files and other GitHub clients are outside this integration.
