@@ -142,7 +142,7 @@ function parseRecord(line, src) {
     ...raw, v: raw.v ?? SIGNAL_VERSION, producer_id: src.producer_id, agent_id: src.agent_id,
     event_id: raw.event_id ?? 'x', session_id: hasSession ? raw.session_id : 'unknown', seq: raw.seq ?? 1,
   };
-  if (validateSignal(candidate) !== null) return null;
+  if (validateSignal(candidate, { enforceSize: false }) !== null) return null;
   const kind = KINDS[raw.kind];
   const eventId = raw.event_id ?? `h-${createHash('sha256').update(`${src.id}\n${line}`).digest('hex').slice(0, 24)}`;
   return {

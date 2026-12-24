@@ -140,3 +140,15 @@ test('LOG-10: reading never changes the source file', async () => {
   assert.deepEqual([readFileSync(live, 'utf8'), statSync(live).mtimeMs], before);
   rmSync(dir, { recursive: true });
 });
+
+test('LOG-11: a valid record larger than the direct-report size limit is kept', async () => {
+  const { dir, live, read } = setup();
+  const id = (c) => c.repeat(128);
+  const line = rec({ event_id: id('a'), session_id: id('b'), kind: 'issue_accepted', repo: `${'r'.repeat(100)}/${'r'.repeat(100)}`, issue: 216, order_id: id('c'), attempt: 1, actor: id('d'), pr_author: id('e'), head_sha: 'a'.repeat(64), merge_sha: 'b'.repeat(64) });
+  assert.ok(Buffer.byteLength(line) > 1024);
+  writeFileSync(live, line);
+  const res = await read();
+  assert.equal(res.observations.length, 1);
+  assert.equal(res.complete, true);
+  rmSync(dir, { recursive: true });
+});
