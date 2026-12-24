@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { createGithubReader, GithubInputError } from './ghub-dashboard-github.mjs';
+import { createGithubApprover, ApproveError } from './ghub-github-approve.mjs';
 // ghub-dashboard - read-only dashboard for Garden Hub.
 //
 // A loopback-only HTTP server plus static assets in ../dashboard/. Every
@@ -67,6 +68,7 @@ const ASSETS = new Map([
   ['/', ['index.html', 'text/html; charset=utf-8']],
   ['/index.html', ['index.html', 'text/html; charset=utf-8']],
   ['/app.js', ['app.js', 'text/javascript; charset=utf-8']],
+  ['/approve-all.js', ['approve-all.js', 'text/javascript; charset=utf-8']],
   ['/styles.css', ['styles.css', 'text/css; charset=utf-8']],
 ]);
 
@@ -407,13 +409,27 @@ export function readTokenFile(path) {
   return token;
 }
 
+function approveFromDashboard(value) {
+  if (value === undefined) return false;
+  if (typeof value !== 'boolean') fail('approveFromDashboard must be a boolean');
+  return value;
+}
+
+// `also`: further labels that put an issue in the approval list. `skip`: labels that keep it out.
 function approvalLabels(value) {
-  if (value === undefined) return { requested: 'orca:intent', approved: 'orca:approved' };
+  if (value === undefined) return { requested: 'orca:intent', approved: 'orca:approved', also: [], skip: ['orca:backlog'] };
   if (value === null) return null;
   if (!value || typeof value !== 'object' || Array.isArray(value) ||
       ![value.requested, value.approved].every(label => typeof label === 'string' && label.trim() === label && label.length > 0 && label.length <= 50) ||
       value.requested === value.approved) fail('approvalLabels must specify distinct requested and approved labels');
-  return { requested: value.requested, approved: value.approved };
+  const extra = (list, fallback) => {
+    if (list === undefined) return fallback;
+    if (!Array.isArray(list) || list.length > 10 ||
+        !list.every(label => typeof label === 'string' && label.trim() === label && label.length > 0 && label.length <= 50 &&
+          label !== value.approved)) fail('approvalLabels also and skip must be short lists of labels');
+    return [...list];
+  };
+  return { requested: value.requested, approved: value.approved, also: extra(value.also, []), skip: extra(value.skip, ['orca:backlog']) };
 }
 
 function intentPath(value) {
@@ -429,7 +445,7 @@ function intentPath(value) {
 export function normalizeConfig(raw) {
   if (raw === undefined || raw === null) {
     return {
-      approvalLabels: approvalLabels(undefined), intentPath: intentPath(undefined),
+      approvalLabels: approvalLabels(undefined), intentPath: intentPath(undefined), approveFromDashboard: false,
       agents: [], cliAgents: [], reviewers: [], reviewersObservedAt: null, workers: [], workersObservedAt: null, projects: [], repositories: [], eventTypes: [], blockedReasons: [],
       ownerActionable: [], harnesses: [], sessionStaleAfterSeconds: DEFAULT_SESSION_STALE_SECONDS,
       queueStaleAfterSeconds: DEFAULT_QUEUE_STALE_SECONDS,
@@ -449,6 +465,7 @@ export function normalizeConfig(raw) {
   if (typeof raw !== 'object' || Array.isArray(raw)) fail('configuration must be an object');
   return {
     approvalLabels: approvalLabels(raw.approvalLabels),
+    approveFromDashboard: approveFromDashboard(raw.approveFromDashboard),
     intentPath: intentPath(raw.intentPath),
     agents: stringList(raw.agents, 'agents'),
     cliAgents: cliAgentList(raw.cliAgents),
@@ -518,6 +535,7 @@ function compileConfig(raw) {
   const lower = (list) => new Map(list.map((value) => [value.toLowerCase(), value]));
   return {
     approvalLabels: config.approvalLabels,
+    approveFromDashboard: config.approveFromDashboard,
     intentPath: config.intentPath,
     agents: lower(config.agents),
     cliAgents: config.cliAgents,
@@ -1206,6 +1224,10 @@ export function createDashboardServer(options = {}) {
 
   const store = eventsDir ?? storeDir();
   const github = createGithubReader({ repositories: config.repositories, run: githubRunner, approvalLabels: config.approvalLabels, intentPath: config.intentPath });
+  // Off unless the operator turns it on. This is the one route that writes to GitHub.
+  const approver = config.approveFromDashboard && config.approvalLabels !== null
+    ? createGithubApprover({ repositories: config.repositories, labels: config.approvalLabels, request: options.approveRequest })
+    : null;
   const clock = typeof now === 'function' ? now : () => new Date();
   if (injectedSource != null && options.sessionSources != null) {
     throw new TypeError('Choose either sessionSource or sessionSources');
@@ -1451,6 +1473,45 @@ export function createDashboardServer(options = {}) {
       secure: isSecureCookieRequest(req),
     });
     return json(res, 200, { authenticated: false }, { 'Set-Cookie': clearCookie });
+  }
+
+  // One issue per request, from the list the owner is looking at.
+  async function handleApprove(req, res, host, origin) {
+    if (req.method !== 'POST') return json(res, 405, { error: 'Method not allowed' }, { Allow: 'POST' });
+    // The bearer can be added by a proxy, so a page on another origin must be refused here.
+    if (origin === undefined || !isAllowedOrigin(origin, host, { requireHostMatch: true })) {
+      return json(res, 403, { error: 'Forbidden', reason: 'invalid-origin' });
+    }
+    if (typeof sessionToken !== 'string' || sessionToken === '') {
+      return json(res, 503, { error: 'Approval requires an authenticated host', reason: 'auth-not-configured' });
+    }
+    if (!verifySessionCookie(req).ok && !tokenMatches(req.headers.authorization, sessionToken)) {
+      return json(res, 401, { error: 'Unauthorized' }, { 'WWW-Authenticate': 'Bearer' });
+    }
+    if (!/^application\/json\s*(;|$)/i.test(req.headers['content-type'] ?? '')) {
+      return json(res, 415, { error: 'Content-Type must be application/json' });
+    }
+    let body;
+    try {
+      body = JSON.parse(await readTransportBody(req));
+    } catch {
+      return json(res, 400, { error: 'Invalid request' });
+    }
+    const keys = body && typeof body === 'object' && !Array.isArray(body) ? Object.keys(body).sort().join() : '';
+    if (keys !== 'number,repo,updatedAt' || !Number.isSafeInteger(body.number) || body.number < 1 ||
+        typeof body.updatedAt !== 'string' || body.updatedAt.length > 40 || typeof body.repo !== 'string') {
+      return json(res, 400, { error: 'Invalid request' });
+    }
+    if (!approver.has(body.repo)) return json(res, 403, { error: 'Repository not configured' });
+    try {
+      const result = await approver.approve(body.repo, body.number, body.updatedAt);
+      console.log(`Garden Hub dashboard: approve ${body.repo}#${body.number} ${result.status}${result.reason ? ' ' + result.reason : ''}`);
+      return json(res, result.status === 'approved' ? 200 : 409, result);
+    } catch (error) {
+      const reason = error instanceof ApproveError ? error.reason : 'unavailable';
+      console.log(`Garden Hub dashboard: approve ${body.repo}#${body.number} failed ${reason}`);
+      return json(res, 502, { error: 'GitHub write failed', reason });
+    }
   }
 
   function transportJsonError(res, error) {
@@ -1747,9 +1808,13 @@ export function createDashboardServer(options = {}) {
       return void handleMailRequest(req, res, url, host, origin);
     }
 
-    // Assignment writes and transport commands are the only non-GET routes.
-    // Each authenticates its own identity and exact loopback origin before
-    // touching its store.
+    if (approver && url.pathname === '/api/github/approve') {
+      return void handleApprove(req, res, host, origin);
+    }
+
+    // Assignment writes, transport commands and the approval above are the only
+    // non-GET routes. Each authenticates its own identity and exact origin
+    // before touching its store.
     if (req.method !== 'GET') {
       if (assignments.matchWrite(url) && assignments.handleWrite(req, res, url, json)) return;
       if (matchTransportWrite(url)) {
@@ -1774,7 +1839,7 @@ export function createDashboardServer(options = {}) {
     }
 
     if (url.pathname === '/api/github/repos') {
-      return json(res, 200, { repositories: github.repositories(), integrations: { approvals: config.approvalLabels !== null && config.repositories.length > 0, lanes: Boolean(dbPath) } });
+      return json(res, 200, { repositories: github.repositories(), integrations: { approvals: config.approvalLabels !== null && config.repositories.length > 0, lanes: Boolean(dbPath), ...(approver ? { approve: true } : {}) } });
     }
 
     const githubErrorPayload = (error, inputMessage) => {

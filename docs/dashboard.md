@@ -156,7 +156,34 @@ automatically.
 - **Node 24+ is required** for `node:sqlite`; older Node cannot start the server.
 - GitHub Project, Review, and milestone views need a network egress and, for
   non-public repositories, an operator-provided read-only token. The dashboard
-  never writes to GitHub and enables no public network exposure.
+  enables no public network exposure and, unless `approveFromDashboard` is turned
+  on, never writes to GitHub.
+
+### Approve from the dashboard (off by default)
+
+Set `"approveFromDashboard": true` to show **Approve all** in the approval panel.
+It opens the full list with every issue ticked; one confirmation then adds the
+approval label to the ticked issues, one request each.
+
+`approvalLabels` decides what is listed. `also` adds labels that put an issue in
+the list, and `skip` keeps parked work out (default `orca:backlog`):
+
+```json
+"approvalLabels": {
+  "requested": "orca:intent", "approved": "orca:approved",
+  "also": ["bug", "enhancement"], "skip": ["orca:backlog"]
+}
+```
+
+`POST /api/github/approve` takes `{repo, number, updatedAt}`. It needs a matching
+`Origin`, a JSON content type and the dashboard token or session, and reads the
+issue again before writing: a closed, approved, parked or since-changed issue is
+refused. The write uses `GH_TOKEN` (or `GITHUB_TOKEN`), which needs Issues write
+access.
+
+Anyone who can reach the dashboard with its token, or through a proxy that adds
+the token for them, can approve as the owner of that GitHub token. Enable it only
+where that is the owner alone.
 
 ### Start-up failures and how to recover
 

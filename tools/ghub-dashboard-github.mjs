@@ -78,7 +78,7 @@ function recognizableDiff(text) {
 }
 
 export function createGithubReader({ repositories, run,
-  approvalLabels = { requested: 'orca:intent', approved: 'orca:approved' },
+  approvalLabels = { requested: 'orca:intent', approved: 'orca:approved', also: [], skip: ['orca:backlog'] },
   intentPath = 'openspec/changes/{change}/intent.md',
 }) {
   const intentPattern = intentPath === null ? null : new RegExp('^' + intentPath.split('/').map(segment =>
@@ -199,7 +199,11 @@ export function createGithubReader({ repositories, run,
           else {
             const labels = Array.isArray(row.labels) && row.labels.every(label => typeof label?.name === 'string')
               ? row.labels.map(label => label.name) : null;
-            item.intentApprovalRequested = labels && approvalLabels ? labels.includes(approvalLabels.requested) && !labels.includes(approvalLabels.approved) : null;
+            item.intentApprovalRequested = labels && approvalLabels
+              ? [approvalLabels.requested, ...(approvalLabels.also ?? [])].some(label => labels.includes(label)) &&
+                !labels.includes(approvalLabels.approved) && !(approvalLabels.skip ?? []).some(label => labels.includes(label))
+              : null;
+            if (typeof row.updated_at === 'string') item.updatedAt = boundedText(row.updated_at, 40);
             if (typeof row.created_at === 'string') item.createdAt = boundedText(row.created_at, 40);
             issues.push(item);
           }

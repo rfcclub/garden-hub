@@ -553,6 +553,18 @@ td:first-child { color: var(--muted); }
 .colony-rail h2.colony-approve-title { color: #ffb020; }
 .colony-rail ul { list-style: none; margin: 0; padding: 0; }
 .colony-approvals { display: flex; flex-direction: column; gap: 10px; }
+.colony-approve-all { margin: 0 0 10px; }
+#colony-approve:has(.colony-approve-rows) > :not(.colony-approve-all) { display: none; }
+.colony-approve-all button { width: 100%; padding: 10px; border: 0; border-radius: 8px; background: #ffb020; color: #141008; font-weight: 600; font-size: 14px; cursor: pointer; }
+.colony-approve-all button[hidden] { display: none; }
+.colony-approve-all button:disabled { opacity: 0.5; cursor: default; }
+.colony-approve-all button.colony-approve-cancel { background: transparent; color: #98a3b1; border: 1px solid #5a4314; margin-top: 6px; }
+.colony-approve-rows { list-style: none; margin: 0 0 8px; padding: 0; max-height: 45vh; overflow-y: auto; }
+.colony-approve-rows label { display: flex; gap: 8px; align-items: baseline; padding: 4px 0; font-size: 13px; line-height: 1.3; }
+.colony-approve-rows span { flex: 1; overflow-wrap: anywhere; }
+.colony-approve-rows b { font-weight: 400; font-size: 12px; color: #98a3b1; }
+.colony-approve-rows li[data-k="ok"] b { color: #3ecf8e; }
+.colony-approve-rows li[data-k="no"] b { color: #ff6b6b; }
 .colony-approval { background: #1a150c; border: 1px solid #5a4314; border-radius: 12px; padding: 12px 14px; }
 .colony-approval small { font: 12px 'IBM Plex Mono', ui-monospace, monospace; color: #98a3b1; }
 .colony-approval small { display: flex; justify-content: space-between; gap: 8px; }

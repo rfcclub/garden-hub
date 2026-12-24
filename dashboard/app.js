@@ -1070,6 +1070,16 @@ const eventsBody = $('#events-body'), eventsStatus = $('#events-status'), events
         const projects = [...colony.projects.values()];
         const requests = projects.flatMap(project => project.issues.filter(issue => issue.intentApprovalRequested === true).map(issue => ({ project, issue })));
         colonyText($('#colony-approve-count'), requests.length ? ' · ' + requests.length : '');
+        // An open panel stays as the owner left it while the page refreshes underneath.
+        const busy = colony.approveAll?.node.querySelector('.colony-approve-rows');
+        if (colony.approveEnabled && requests.length && !busy) {
+          const rows = requests.filter(({ issue }) => typeof issue.updatedAt === 'string')
+            .map(({ project, issue }) => ({ repo: project.repo, number: issue.number, title: issue.title, updatedAt: issue.updatedAt }));
+          colony.approveAll = rows.length ? { node: window.GhubApproveAll.panel(rows, {
+            onDone: () => { colony.projectReadAt = null; void loadColonyProjects(); },
+            onClose: () => { colony.approveAll = null; renderColonyQueue(colony.ownerQueue, true); },
+          }) } : null;
+        } else if (!busy) colony.approveAll = null;
         if (requests.length) {
           list.replaceChildren();
           const cards = requests.map(({ project, issue }) => {
@@ -1086,6 +1096,7 @@ const eventsBody = $('#events-body'), eventsStatus = $('#events-status'), events
           });
           colonyCapped(list, cards, 3, 'ul', 'colony-approvals');
         }
+        if (colony.approveAll) list.prepend(colony.approveAll.node);
         const complete = colony.repositories && projects.length === colony.repositories.length && projects.every(project => !project.partial && project.issues.every(issue => typeof issue.intentApprovalRequested === 'boolean'));
         if (projects.length) list.append(element('p', complete ? 'Configured repository scan complete' : 'Partial repository scan · other approvals may exist', 'meta'));
       }
@@ -1262,6 +1273,7 @@ const eventsBody = $('#events-body'), eventsStatus = $('#events-status'), events
       for (const [field, selector] of [['lanes', '[data-lane-source]'], ['approvals', '[data-approval-source]']]) {
         document.querySelectorAll(selector).forEach(node => { node.hidden = scope.integrations?.[field] === false; });
       }
+      colony.approveEnabled = scope.integrations?.approve === true;
       colony.repositories = scope.repositories; renderColonyRepos(); void loadColonyProjects();
       const milestoneRefresh = $('#overview-milestone-refresh');
       if (!scope.repositories.length) {
