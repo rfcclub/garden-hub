@@ -17,3 +17,7 @@
 #### Scenario: Compact work queue and worker roster
 - WHEN the work lane has queued or assigned orders and an observed worker roster
 - THEN the queue displays a maximum of six numbered issue or PR references with a "+N more" count, configured workers without visible claims are grouped separately from assignments, and a worker retains its identity when moving groups.
+
+#### Scenario: CLI agents report themselves
+- WHEN a configured CLI registration has written an event with its own instance id
+- THEN its card shows the newest report's state and activity with the report age, a report older than two hours reads "No report for" instead, an agent without any report reads "Activity unknown", a self report is never labelled as verified running work, and events of a same-named runtime agent are not used.

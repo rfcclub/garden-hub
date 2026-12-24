@@ -556,6 +556,8 @@
   // A verdict outlives one GitHub refresh and its reads, no longer.
   const COLONY_VERDICT_TTL_MS = 150_000;
   const COLONY_VERDICT_READS = 40;
+  // CLI heartbeats come about hourly; after two missed ones the report is old.
+  const COLONY_REPORT_TTL_MS = 2 * 3600_000;
   const COLONY_SLOTS = 8;
   const COLONY_QUEUE_SHOWN = 6;
 
@@ -940,9 +942,9 @@
     const roster = page?.cli_agents?.length ? page.cli_agents : null;
     const entries = roster ? roster.map(member => ({
       agent: page.agents.find(record => record.id === member.registration),
-      name: member.name, group: member.group,
+      name: member.name, group: member.group, registration: member.registration,
     })) : (page?.agents || []).map(agent => ({ agent, name: agent.name || agent.id, group: 'local' }));
-    for (const { agent, name, group } of entries) {
+    for (const { agent, name, group, registration } of entries) {
       const key = group + ':' + name + ':' + (agent?.id || '');
       seenAgents.add(key);
       let card = colony.agentCards.get(key);
@@ -956,10 +958,23 @@
       card.dataset.presence = agent?.online === true ? 'online' : agent?.online === false ? 'offline' : 'unknown';
       card.dataset.activity = active ? 'running' : 'unknown';
       const seenAt = formatTime(agent?.last_seen);
+      const report = registration ? page.reports?.[registration] : null;
+      // An agent's own report is shown as its word, never as verified work.
+      const fresh = Boolean(report) && Date.now() - Date.parse(report.at) <= COLONY_REPORT_TTL_MS;
+      const said = report ? [
+        report.repo && report.repo.split('/')[1] + (report.pr ? ' PR#' + report.pr : report.issue ? ' #' + report.issue : ''),
+        report.activity,
+      ].filter(Boolean).join(' · ') : '';
+      const state = report?.state ? report.state[0].toUpperCase() + report.state.slice(1) : 'Reported';
+      if (fresh && report.state === 'working' && !active) card.dataset.activity = 'reported-working';
       colonyText(card.children[0], name);
-      colonyText(card.children[1], active ? 'Running verified · ' + colonyOrderTitle(active.order) : 'Activity unknown');
-      colonyText(card.children[2], presence + (seenAt ? ' · seen ' + ageText(agent.last_seen, Date.now()) : ''));
-      card.title = [name, agent?.harness || 'Harness unknown', presence, 'Last seen ' + (seenAt || 'unknown')].join(' · ');
+      colonyText(card.children[1], active ? 'Running verified · ' + colonyOrderTitle(active.order)
+        : fresh ? [state, report.activity || said].filter(Boolean).join(' · ')
+          : report ? 'No report for ' + ageText(report.at, Date.now(), '') : 'Activity unknown');
+      const heard = report ? 'reported ' + ageText(report.at, Date.now())
+        : seenAt ? 'seen ' + ageText(agent.last_seen, Date.now()) : '';
+      colonyText(card.children[2], presence + (heard ? ' · ' + heard : ''));
+      card.title = [name, agent?.harness || 'Harness unknown', presence, 'Last seen ' + (seenAt || 'unknown'), said].filter(Boolean).join(' · ');
       const target = group === 'remote' ? remote : list;
       colonyPlace(target, card, positions[group]++);
     }
