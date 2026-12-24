@@ -85,6 +85,9 @@ export function signalFromOperation(op, base) {
 }
 
 // Proven in ghub-agent-signal-rules.ts (gdp-wired reads typed TypeScript only).
+// No gdp-wired law covers the stateful store (ingest state machine, permissions):
+// gdp-wired proves standalone scalar helpers only; the store is covered by the
+// SIGNAL-5/6 node tests.
 export function advanceSeq(last, seq) {
   return seq > last ? seq : last;
 }
