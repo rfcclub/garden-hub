@@ -1,0 +1,37 @@
+scenarios:
+  - scenario: valid-proposal
+    test: tools/ghub-dashboard-workspace-panels.test.mjs
+    assertion: WP-1 valid proposal returns 200
+  - scenario: malformed-proposal
+    test: tools/ghub-dashboard-workspace-panels.test.mjs
+    assertion: WP-2 malformed proposal returns 400
+  - scenario: owner-approves
+    test: tools/ghub-dashboard-workspace-panels.test.mjs
+    assertion: WP-3 owner can approve layout
+  - scenario: non-owner-attempt
+    test: tools/ghub-dashboard-workspace-panels.test.mjs
+    assertion: WP-4 non-owner cannot approve
+  - scenario: restart-persistence
+    test: tools/ghub-dashboard-workspace-panels.test.mjs
+    assertion: WP-5 layout persists across reloads
+  - scenario: workspace-isolation
+    test: tools/ghub-dashboard-workspace-panels.test.mjs
+    assertion: WP-6 workspace A layout not active for B
+  - scenario: rejected-update
+    test: tools/ghub-dashboard-workspace-panels.test.mjs
+    assertion: WP-7 rejected update keeps old layout
+  - scenario: revoked-grant
+    test: tools/ghub-dashboard-workspace-panels.test.mjs
+    assertion: WP-8 revoked grant disables layout
+  - scenario: late-response
+    test: tools/ghub-dashboard-workspace-panels.test.mjs
+    assertion: WP-9 late responses ignored
+  - scenario: disconnected-source
+    test: tools/ghub-dashboard-workspace-panels.test.mjs
+    assertion: WP-10 disconnected source handled gracefully
+  - scenario: mobile-width
+    test: tools/ghub-dashboard-workspace-panels.test.mjs
+    assertion: WP-11 mobile layout works
+  - scenario: existing-views-off
+    test: tools/ghub-dashboard-workspace-panels.test.mjs
+    assertion: WP-12 existing views work with feature off

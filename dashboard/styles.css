@@ -66,6 +66,11 @@ h3 { margin: 0; font-size: 13px; font-weight: 600; }
 .secondary-button span { margin-left: 8px; color: var(--blue); }
 .floor-grid { display: grid; grid-template-columns: minmax(0, 1.2fr) minmax(310px, .8fr); gap: 18px; align-items: start; }
 .panel { min-width: 0; padding: 23px; border: 1px solid var(--line); border-radius: 11px; background: var(--panel); }
+.workspace-layout-panels { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; margin-bottom: 12px; }
+.workspace-layout-error { color: var(--amber); }
+#workspace-layout-proposal { display: block; box-sizing: border-box; width: 100%; max-width: 100%; margin: 6px 0; font-family: monospace; }
+.workspace-layout-preview dt { font-weight: 600; }
+.workspace-layout-preview dd { margin: 0 0 6px; overflow-wrap: anywhere; }
 .panel-heading, .list-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .panel-heading { margin-bottom: 20px; }
 .section-note, .meta, .panel-footnote, .empty-state { color: var(--muted); font-size: 12px; line-height: 1.55; }

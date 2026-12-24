@@ -1327,8 +1327,16 @@ const eventsBody = $('#events-body'), eventsStatus = $('#events-status'), events
   window.addEventListener('pageshow', event => {
     if (event.persisted && !overview.active) { overview.active = true; startOverview(); }
   });
+  // Saved workspace layout (#182). Off unless the server answers its route; leaving the view drops its read.
+  const workspaceLayout = window.GhubWorkspaceLayout && $('#workspace-layout-panels')
+    ? window.GhubWorkspaceLayout.create({
+      panels: $('#workspace-layout-panels'), status: $('#workspace-layout-status'), error: $('#workspace-layout-error'),
+      proposal: $('#workspace-layout-proposal'), preview: $('#workspace-layout-preview'),
+    }, { navigate: view => showView(view) })
+    : null;
   function showView(view) {
     clearRefreshTimer();
+    if (state.view === 'layout' && view !== 'layout' && workspaceLayout) workspaceLayout.dispose();
     if (['floor', 'track'].includes(state.view) && !['floor', 'track'].includes(view)) stopOverview();
     state.view = view;
     document.querySelectorAll('[data-view]').forEach(node => { node.hidden = node.dataset.view !== view; });
@@ -1343,6 +1351,7 @@ const eventsBody = $('#events-body'), eventsStatus = $('#events-status'), events
       if (!state.reposLoaded && !state.reposLoading) loadRepositories();
       else if (state.reposLoaded) loadProject();
     } else if (view === 'review') loadReview();
+    else if (view === 'layout' && workspaceLayout) void workspaceLayout.load();
   }
   document.querySelectorAll('[data-go]').forEach(button => {
     button.addEventListener('click', () => showView(button.dataset.go));
@@ -2643,6 +2652,14 @@ const eventsBody = $('#events-body'), eventsStatus = $('#events-status'), events
     else if (state.view === 'review') loadReview();
   });
 
+  if (workspaceLayout) {
+    $('#workspace-layout-preview-button').addEventListener('click', () => { void workspaceLayout.preview(); });
+    $('#workspace-layout-disable').addEventListener('click', () => { void workspaceLayout.disable(); });
+    window.addEventListener('pagehide', () => workspaceLayout.dispose());
+    fetch(new URL('/api/workspace-layouts/active', window.location.origin), { headers: { accept: 'application/json' }, credentials: 'same-origin' })
+      .then(response => { if (response.status !== 404) document.querySelectorAll('[data-layout-nav]').forEach(node => { node.hidden = false; }); })
+      .catch(() => {});
+  }
   showView('floor');
   clear(queueList);
   void loadQueue();

@@ -64,4 +64,17 @@ if [ "$approve_broken_rc" -ne 1 ] || ! grep -q "1 broken" <<<"$approve_broken_ou
   echo "$approve_broken_out"; echo "ERROR: broken approval rule was not refused" >&2; exit 1
 fi
 
+echo "==> Workspace layout rules (expect 8 proven)"
+layout_out="$(gdp-wired check --no-propose tools/ghub-layout-rules.ts 2>&1)" || { echo "$layout_out"; exit 1; }
+grep -q "8 of 8 stated laws proven" <<<"$layout_out" || { echo "$layout_out"; echo "ERROR: layout rules not proven" >&2; exit 1; }
+
+echo "==> Negative control: layout rule without the grant check (expect broken)"
+set +e
+layout_broken_out="$(gdp-wired check --no-propose tests/fixtures/gdp/broken-layout-rules.ts 2>&1)"
+layout_broken_rc=$?
+set -e
+if [ "$layout_broken_rc" -ne 1 ] || ! grep -q "1 broken" <<<"$layout_broken_out"; then
+  echo "$layout_broken_out"; echo "ERROR: broken layout rule was not refused" >&2; exit 1
+fi
+
 echo "gdp-wired self-test passed."
