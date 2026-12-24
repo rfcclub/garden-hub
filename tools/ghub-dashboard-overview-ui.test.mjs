@@ -717,12 +717,13 @@ test('ARTBOARD-15: a link that leaves the dashboard opens a new tab, a page anch
   } finally { dom.window.close(); }
 });
 
-<<<<<<< HEAD
 test('ARTBOARD-16: the compact layout is opt-in through ?beta', () => {
   for (const [url, expected] of [['http://127.0.0.1:4567/', false], ['http://127.0.0.1:4567/?beta', true]]) {
     const { dom, doc } = openDom(defaults, false, url);
     try { assert.equal(doc.body.classList.contains('beta'), expected, url); } finally { dom.window.close(); }
-=======
+  }
+});
+
 test('ARTBOARD-17: the worklane draws one square per configured slot, eight when the layout is unknown', async () => {
   for (const [extra, expected] of [[{ lane_slots: 10 }, 10], [{}, 8]]) {
     const body = { source: 'available', observed_at: new Date().toISOString(), orders: [], truncated: false, ...extra };
@@ -730,6 +731,5 @@ test('ARTBOARD-17: the worklane draws one square per configured slot, eight when
     try {
       await waitFor(() => doc.querySelectorAll('#colony-workers .colony-slot').length === expected, 'slots ' + expected);
     } finally { dom.window.close(); }
->>>>>>> 97d0dbf (Draw one worklane square per configured slot)
   }
 });
