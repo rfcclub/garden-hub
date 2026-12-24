@@ -958,23 +958,32 @@
       card.dataset.presence = agent?.online === true ? 'online' : agent?.online === false ? 'offline' : 'unknown';
       card.dataset.activity = active ? 'running' : 'unknown';
       const seenAt = formatTime(agent?.last_seen);
+      // What the agent says about itself is shown as its word, never as verified
+      // work: a live heartbeat activity first, else its last written report.
+      const beat = agent?.activity;
       const report = registration ? page.reports?.[registration] : null;
-      // An agent's own report is shown as its word, never as verified work.
-      const fresh = Boolean(report) && Date.now() - Date.parse(report.at) <= COLONY_REPORT_TTL_MS;
-      const said = report ? [
-        report.repo && report.repo.split('/')[1] + (report.pr ? ' PR#' + report.pr : report.issue ? ' #' + report.issue : ''),
-        report.activity,
-      ].filter(Boolean).join(' · ') : '';
-      const state = report?.state ? report.state[0].toUpperCase() + report.state.slice(1) : 'Reported';
-      if (fresh && report.state === 'working' && !active) card.dataset.activity = 'reported-working';
+      const ref = item => item.repo ? item.repo.split('/')[1] + (item.pr ? ' PR#' + item.pr : item.issue ? ' #' + item.issue : '') : '';
+      const title = word => word[0].toUpperCase() + word.slice(1);
+      const written = report ? {
+        at: report.at, state: report.state, fresh: Date.now() - Date.parse(report.at) <= COLONY_REPORT_TTL_MS,
+        line: [report.state ? title(report.state) : 'Reported', report.activity || ref(report)].filter(Boolean).join(' · '),
+        full: [ref(report), report.activity].filter(Boolean).join(' · '),
+      } : null;
+      const live = beat && beat.freshness !== 'unknown' ? {
+        at: beat.observed_at, state: beat.state, fresh: beat.freshness === 'fresh',
+        line: [title(beat.state), title(beat.code.replace(/_/g, ' ')).replace(/^Pr /, 'PR '), ref(beat)].filter(Boolean).join(' · '),
+        full: [beat.code.replace(/_/g, ' '), ref(beat)].filter(Boolean).join(' · '),
+      } : null;
+      const said = live?.fresh ? live : written?.fresh ? written
+        : [live, written].filter(Boolean).sort((a, b) => Date.parse(b.at) - Date.parse(a.at))[0];
+      if (said?.fresh && said.state === 'working' && !active) card.dataset.activity = 'reported-working';
       colonyText(card.children[0], name);
       colonyText(card.children[1], active ? 'Running verified · ' + colonyOrderTitle(active.order)
-        : fresh ? [state, report.activity || said].filter(Boolean).join(' · ')
-          : report ? 'No report for ' + ageText(report.at, Date.now(), '') : 'Activity unknown');
-      const heard = report ? 'reported ' + ageText(report.at, Date.now())
+        : said?.fresh ? said.line : said ? 'No report for ' + ageText(said.at, Date.now(), '') : 'Activity unknown');
+      const heard = said ? 'reported ' + ageText(said.at, Date.now())
         : seenAt ? 'seen ' + ageText(agent.last_seen, Date.now()) : '';
       colonyText(card.children[2], presence + (heard ? ' · ' + heard : ''));
-      card.title = [name, agent?.harness || 'Harness unknown', presence, 'Last seen ' + (seenAt || 'unknown'), said].filter(Boolean).join(' · ');
+      card.title = [name, agent?.harness || 'Harness unknown', presence, 'Last seen ' + (seenAt || 'unknown'), said?.full].filter(Boolean).join(' · ');
       const target = group === 'remote' ? remote : list;
       colonyPlace(target, card, positions[group]++);
     }

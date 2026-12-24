@@ -76,6 +76,28 @@ export function createAgentRegistrySource({ path, now = null } = {}) {
   };
 }
 
+// The activity an agent's harness put on its mesh heartbeat. Only the fields
+// the view uses are copied, and a shape it does not know reads as absent.
+const MESH_STATES = ['working', 'waiting', 'idle', 'completed'];
+const MESH_FRESHNESS = ['fresh', 'stale', 'unknown'];
+
+function meshActivity(value) {
+  if (!value || typeof value !== 'object' || !MESH_STATES.includes(value.state)
+    || !MESH_FRESHNESS.includes(value.freshness) || typeof value.activity !== 'string'
+    || !/^[a-z_]{1,40}$/.test(value.activity) || !Number.isSafeInteger(value.observed_at) || value.observed_at <= 0) return null;
+  const observed = new Date(value.observed_at);
+  if (!Number.isFinite(observed.getTime())) return null;
+  return {
+    code: value.activity,
+    state: value.state,
+    observed_at: observed.toISOString(),
+    freshness: value.freshness,
+    repo: typeof value.repo === 'string' && REPO_NAME.test(value.repo) ? value.repo : null,
+    issue: count(value.issue),
+    pr: count(value.pr),
+  };
+}
+
 /** Read live reachability from the operator-selected local socket. */
 export function createAgentMeshRegistrySource({ socketPath, now = () => new Date() } = {}) {
   return {
@@ -88,7 +110,7 @@ export function createAgentMeshRegistrySource({ socketPath, now = () => new Date
           if (!id.trim() || !entry || typeof entry !== 'object' || Array.isArray(entry)
             || !['online', 'offline'].includes(entry.status)) throw new Error('invalid registration');
           return { id, name: agentNameFromId(id), harness: entry.harness, online: entry.status === 'online',
-            working_directory: entry.cwd, last_seen: null, source: MESH_REGISTRY_SOURCE };
+            working_directory: entry.cwd, last_seen: null, activity: meshActivity(entry.activity), source: MESH_REGISTRY_SOURCE };
         });
         return { observedAt: now().toISOString(), records };
       } catch {
@@ -118,6 +140,7 @@ function normalise(record) {
     working_directory: text(record.working_directory ?? record.cwd, 500),
     last_seen: instant(record.last_seen),
     registered_at: instant(record.registered_at) ?? instant(record.last_seen),
+    activity: record.source === MESH_REGISTRY_SOURCE ? record.activity ?? null : null,
     source: record.source,
   };
 }
@@ -187,6 +210,7 @@ export function projectAgents(records) {
       state: online === false ? 'offline' : mesh && state === 'offline' ? 'unknown' : state,
       online,
       order_id: runtime.order_id ?? other.order_id,
+      activity: mesh?.activity ?? null,
       harness: other.harness ?? runtime.harness,
       working_directory: other.working_directory ?? runtime.working_directory,
       last_seen: ms(runtime.last_seen) >= ms(other.last_seen) ? runtime.last_seen : other.last_seen,
@@ -247,8 +271,8 @@ export async function readAgents({ sources = [], now = () => new Date() } = {}) 
     incomplete_reasons: reasons.sort(),
     sources: read.sort(),
     unavailable: unavailable.sort((a, b) => a.source.localeCompare(b.source)),
-    agents: agents.map(({ id, name, harness, state, online, order_id, working_directory, last_seen, sources: from, history }) => ({
-      id, name, harness, state, online, order_id, working_directory, last_seen, sources: from, history,
+    agents: agents.map(({ id, name, harness, state, online, order_id, working_directory, last_seen, activity, sources: from, history }) => ({
+      id, name, harness, state, online, order_id, working_directory, last_seen, activity, sources: from, history,
     })),
   };
 }

@@ -532,6 +532,25 @@ test('ARTBOARD-11: a CLI card shows its own report and says when it is old', asy
   } finally {dom.window.close();}
 });
 
+test('ARTBOARD-12: fresh mesh activity wins over an older self report and stale activity says so', async () => {
+  const at = ms => new Date(Date.now() - ms).toISOString();
+  const activity = {code:'pr_opened', state:'working', observed_at:at(10_000), freshness:'fresh', repo:'o/garden-hub', issue:null, pr:9};
+  const agents = [{id:'live',name:'live',online:true,activity},
+    {id:'remote',name:'remote',online:true,activity:{...activity, freshness:'stale', observed_at:at(6 * 60_000)}}];
+  const cli_agents = [{name:'Coda',group:'local',registration:'live'},{name:'Vesta',group:'remote',registration:'remote'}];
+  const reports = {live:{at:at(30 * 60_000), state:'waiting', activity:'Old words', repo:null, issue:null, pr:null}};
+  const {dom,doc} = openDom(url => new URL(String(url)).pathname === '/api/agents'
+    ? reply({agents,cli_agents,reports,complete:true}) : defaults(url));
+  try {
+    await waitFor(() => text(doc,'colony-local').includes('PR opened'),'mesh activity');
+    assert.match(text(doc,'colony-local'),/Working · PR opened · garden-hub PR#9/);
+    assert.doesNotMatch(text(doc,'colony-local'),/Old words/);
+    assert.equal(doc.querySelector('#colony-local .colony-agent').dataset.activity,'reported-working');
+    assert.match(text(doc,'colony-remote'),/No report for 6m/);
+    assert.equal(doc.querySelector('#colony-remote .colony-agent').dataset.activity,'unknown');
+  } finally {dom.window.close();}
+});
+
 test('ARTBOARD-5: review stack is compact and a reviewer moves between lanes on a fast refresh', async () => {
   const orders = Array.from({length: 8}, (_, i) => ({kind:'review',state:'open',open:true,order_id:'queued-'+i,repository:repo,pull_request:173+i,assignee:null}));
   const page = {source:'available',observed_at:time,orders,truncated:false,reviewer_roster:{agents:['reviewer-a'],observed_at:time},attempt_evidence:{available:true,rows:[]}};
