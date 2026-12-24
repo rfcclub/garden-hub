@@ -236,3 +236,31 @@ it may speak for. A **local** producer is named by the host channel (the socket
 owner sets `local: true`). A **remote** producer sets `remote: true`, stores
 the SHA-256 hex of its token as `token_sha256`, and sends the token as the
 channel credential. A report whose producer or agent does not match is rejected.
+
+## Structured log fallback for non-reporting harnesses (#216)
+
+`tools/ghub-agent-signal-log.mjs` derives activity from logs a harness already
+writes, in one format: `ghub-activity-jsonl/1`. Each line is one JSON object
+using the #215 field names. `kind` and `observed_at` are required; `session_id`,
+`event_id`, `seq`, `order_id` with `attempt`, repo, issue and PR fields are
+optional. Any other field drops that record, so chat and raw tool output are
+never ingested.
+
+- Only sources the operator lists are read:
+  `{ id, producer_id, agent_id, paths: [oldest ... newest] }`. Producer and agent
+  come from that config, not from the log. Paths must be absolute regular files.
+  Symlinks and directories are refused. Nothing scans directories, checks
+  processes or uses file modification time. Files are opened read-only.
+- Each file is read from its end, at most `maxBytes` (64 KiB) and `maxRecords`
+  (200) per source. A cut first line and an unfinished last line are ignored.
+- A repeated event (a second read, or a rotated file that overlaps the live one)
+  appears once. Without an `event_id`, one is derived from the line.
+- Missing fields stay `null`. `observed_at` is kept as written.
+- Coverage per source is `ok`, `incomplete` (missing rotated file, truncation,
+  malformed or partial lines), `stale` (newest record older than 10 minutes, or
+  no valid records) or `error` (nothing readable). Valid observations are kept in
+  every case. An `error` source gives no observations, and `summarizeActivity`
+  reports `unknown`, never idle or zero activity.
+- Like #215, no caller wires this to the heartbeat yet. Stateful rules: this is a
+  stateless reader, so there is no gdp-wired law; the LOG-1 to LOG-10 node tests
+  cover it.
