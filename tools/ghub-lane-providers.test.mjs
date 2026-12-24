@@ -36,3 +36,16 @@ test('LANE-3: a missing log or a malformed value gives no label', () => {
   writeFileSync(path, line('ord_a1', '<img src=x>') + '{"msg":"work order session"\n');
   assert.deepEqual(createLaneProviderSource(path)(['ord_a1']), {});
 });
+
+test('LANE-4: the slot total comes from the newest layout line, and a bad one is ignored', () => {
+  const path = fresh();
+  const layout = slots => JSON.stringify({ level: 'info', msg: 'order lane providers', slots }) + '\n';
+  writeFileSync(path, layout('a/m=4,kiro/auto=4'));
+  const read = createLaneProviderSource(path);
+  assert.equal(read.slots(), 8);
+  appendFileSync(path, layout('b/n:x=2,a/m=4,kiro/auto=4'));
+  assert.equal(read.slots(), 10);
+  appendFileSync(path, layout('a/m=many') + layout('a/m=999'));
+  assert.equal(read.slots(), 10);
+  assert.equal(createLaneProviderSource(fresh()).slots(), null);
+});

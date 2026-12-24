@@ -728,7 +728,9 @@ const eventsBody = $('#events-body'), eventsStatus = $('#events-status'), events
       seenOrders.add(order.order_id);
     });
     grid.querySelectorAll(':scope > .colony-slot').forEach(node => node.remove());
-    for (let i = held.length; i < COLONY_SLOTS; i++) grid.append(element('div', page ? 'free lane' : 'no data', 'colony-lane colony-slot'));
+    const slots = colony.workload?.lane_slots || COLONY_SLOTS;
+    grid.style.setProperty('--colony-slots', Math.min(10, slots));
+    for (let i = held.length; i < slots; i++) grid.append(element('div', page ? 'free lane' : 'no data', 'colony-lane colony-slot'));
     colonyEmpty(grid, !page, 'Work-order source unavailable');
 
     // Queued reviews are a small stack; reviewers are one avatar each, left or right of the line.
