@@ -295,3 +295,26 @@ test('REPORT-3: unknown states stay unstated and a future timestamp is ignored',
   assert.equal(reports['rina-cli-1@mac'].at, '2026-12-19T11:00:00.000Z');
   assert.equal(reports['rina-cli-1@mac'].state, null);
 });
+
+test('AGENTS-ACT-1: validated mesh heartbeat activity reaches the agent view', async () => {
+  const good = { version: 1, activity: 'pr_opened', state: 'working', seq: 3, since: 1, observed_at: NOW.getTime() - 5000,
+    received_at: NOW.getTime() - 4000, repo: 'o/r', pr: 9, freshness: 'fresh', prompt: 'never shown' };
+  const list = {
+    'a-cli-1@vps': { status: 'online', harness: 'pots', cwd: '/w', activity: good },
+    'b-cli-2@vps': { status: 'online', harness: 'pots', cwd: '/w', activity: { ...good, state: 'dancing' } },
+  };
+  const socketPath = join(mkdtempSync(join(tmpdir(), 'ghact-')), 's.sock');
+  const server = createServer((req, res) => res.end(JSON.stringify(list)));
+  await new Promise((resolve) => server.listen(socketPath, resolve));
+  try {
+    const page = await readAgents({ sources: [createAgentMeshRegistrySource({ socketPath, now: clock })], now: clock });
+    const byId = Object.fromEntries(page.agents.map((a) => [a.id, a]));
+    assert.deepEqual(byId['a-cli-1@vps'].activity, {
+      code: 'pr_opened', state: 'working', observed_at: new Date(NOW.getTime() - 5000).toISOString(),
+      freshness: 'fresh', repo: 'o/r', issue: null, pr: 9,
+    });
+    assert.equal(byId['b-cli-2@vps'].activity, null);
+  } finally {
+    server.close();
+  }
+});

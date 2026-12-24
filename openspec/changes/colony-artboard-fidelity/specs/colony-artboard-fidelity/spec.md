@@ -21,3 +21,7 @@
 #### Scenario: CLI agents report themselves
 - WHEN a configured CLI registration has written an event with its own instance id
 - THEN its card shows the newest report's state and activity with the report age, a report older than two hours reads "No report for" instead, an agent without any report reads "Activity unknown", a self report is never labelled as verified running work, and events of a same-named runtime agent are not used.
+
+#### Scenario: Heartbeat activity from the mesh
+- WHEN a registration's mesh list entry carries activity
+- THEN fresh activity is shown ahead of a written report, a malformed entry is ignored, stale activity reads "No report for" unless a fresh written report exists, and no activity is labelled as verified running work.
