@@ -202,3 +202,37 @@ Set all three environment variables on the dashboard process to add one local ru
 - `GHUB_REASONIX_TOKEN_FILE` names a private regular file (0600 or stricter) containing a separate runtime bearer token. The dashboard also needs its own token. Restart after rotating credentials.
 
 The server reads status and inbox only after dashboard authentication. It rejects redirects. A missing endpoint leaves the other endpoint's evidence visible with incomplete coverage.
+
+## Agent lifecycle signals (#215)
+
+`tools/ghub-agent-signals.mjs` defines version 1 of the report a harness sends
+when its state changes: `session_started`, `issue_accepted`, `pr_opened`,
+`revision_started`, `revision_pushed`, `pr_merged`, `available`,
+`waiting_input`, `resumed`, `completed`, `disconnected` and `heartbeat`.
+
+- A report carries `event_id`, `producer_id`, `agent_id`, `session_id`, `kind`,
+  `seq` and `observed_at`. Repo, issue or PR number, `head_sha` (revisions) and
+  `merge_sha` (merges) are required where the kind needs them. `order_id` and
+  `attempt` are both present or both absent, so a session with no order is valid.
+  `actor` is kept apart from `pr_author`. Any other field rejects the report, so
+  prompts, transcripts, command arguments and credentials have no place to go.
+  A report is at most 1024 bytes; the label is `[a-z_]{1,40}`.
+- `signalFromOperation` builds a report only from a confirmed host result
+  (`ok: true`). A failed push or merge emits nothing.
+- `available` is idle. It never opens a blocker or asks the owner for anything.
+  A heartbeat never changes state: it cannot clear a wait or imply work.
+- State is kept per producer and session. A repeated `event_id` is a no-op, a
+  lower `seq` or an earlier `observed_at` cannot undo newer state, and the start
+  of a state is kept while the state stays the same. `observed_at` more than five
+  minutes ahead of receipt is clamped to receipt time and flagged.
+- The latest snapshot rides on the existing sidecar heartbeat
+  (`attachToHeartbeat`). Nothing sends a separate message, wakes an agent or
+  adds a timer, and no model is called. A snapshot with no heartbeat for 90
+  seconds reads `stale`; its state does not change. After a reconnect only the
+  latest snapshot exists; intermediate reports are not replayed.
+
+How a producer opts in: list it in the store's `producers` with the agent ids
+it may speak for. A **local** producer is named by the host channel (the socket
+owner sets `local: true`). A **remote** producer sets `remote: true`, stores
+the SHA-256 hex of its token as `token_sha256`, and sends the token as the
+channel credential. A report whose producer or agent does not match is rejected.

@@ -78,7 +78,7 @@ export function createAgentRegistrySource({ path, now = null } = {}) {
 
 // The activity an agent's harness put on its mesh heartbeat. Only the fields
 // the view uses are copied, and a shape it does not know reads as absent.
-const MESH_STATES = ['working', 'waiting', 'idle', 'completed'];
+const MESH_STATES = ['working', 'waiting', 'idle', 'completed', 'disconnected'];
 const MESH_FRESHNESS = ['fresh', 'stale', 'unknown'];
 
 function meshActivity(value) {
