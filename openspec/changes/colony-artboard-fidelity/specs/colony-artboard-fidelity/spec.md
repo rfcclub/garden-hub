@@ -41,3 +41,7 @@
 #### Scenario: Compact trial layout
 - WHEN the dashboard is opened with ?beta
 - THEN the colony view uses less empty space and shows no page title; without ?beta nothing changes.
+
+#### Scenario: Worklane size follows the lane
+- WHEN the work lane reports its slot layout
+- THEN the worklane draws one square per slot; when the layout is unknown it draws eight.

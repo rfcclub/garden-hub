@@ -464,7 +464,7 @@ td:first-child { color: var(--muted); }
 .colony-flow { flex: none; align-self: center; }
 .colony-flow path { fill: none; stroke: #7fb2ff; stroke-width: 4; stroke-linecap: round; stroke-dasharray: 1 12; animation: colony-flow 1s linear infinite; }
 @keyframes colony-flow { to { stroke-dashoffset: -13; } }
-.colony-squares { flex: 1; min-width: 0; display: grid; grid-template-columns: repeat(8, minmax(0, 1fr)); gap: 8px; margin-top: 20px; }
+.colony-squares { flex: 1; min-width: 0; display: grid; grid-template-columns: repeat(var(--colony-slots, 8), minmax(0, 1fr)); gap: 8px; margin-top: 20px; }
 .colony-squares > .colony-empty { grid-column: 1 / -1; }
 .colony-order[hidden] { display: none; }
 .colony-order a { color: inherit; text-decoration: none; }
