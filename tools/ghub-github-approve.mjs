@@ -1,22 +1,12 @@
 // The dashboard's only GitHub write: put the approval label on one issue the owner listed.
 import https from 'node:https';
+import { mayApprove } from './ghub-approve-rules.ts';
 
 const TIMEOUT_MS = 10_000;
 const MAX_BYTES = 1024 * 1024;
 
 export class ApproveError extends Error {
   constructor(reason = 'unavailable') { super('unavailable'); this.reason = reason; }
-}
-
-// Twin of ghub-approve-rules.ts (the proven rule). Flags: >= 1 means true.
-export function mayApprove(open, pullRequest, approved, parked, requested, unchanged) {
-  if (open < 1) return 0;
-  if (pullRequest >= 1) return 0;
-  if (approved >= 1) return 0;
-  if (parked >= 1) return 0;
-  if (requested < 1) return 0;
-  if (unchanged < 1) return 0;
-  return 1;
 }
 
 function refusal(flags) {
@@ -85,7 +75,9 @@ export function createGithubApprover({ repositories, labels, request = httpsRequ
         requested: [labels.requested, ...labels.also].some(has),
         unchanged: issue.updated_at === updatedAt,
       };
-      if (mayApprove(...Object.values(flags).map(Number)) !== 1) return { status: 'refused', reason: refusal(flags) };
+      const allowed = mayApprove(Number(flags.open), Number(flags.pullRequest), Number(flags.approved),
+        Number(flags.parked), Number(flags.requested), Number(flags.unchanged));
+      if (allowed !== 1) return { status: 'refused', reason: refusal(flags) };
       const added = await call('POST', `${path}/labels`, { labels: [labels.approved] });
       if (!Array.isArray(added) || !added.some(label => String(label?.name ?? '').toLowerCase() === labels.approved.toLowerCase())) {
         throw new ApproveError();

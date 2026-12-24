@@ -1,5 +1,5 @@
-// Typed twin of mayApprove in ghub-github-approve.mjs, so gdp-wired can read and prove it.
-// ghub-dashboard-approve.test.mjs checks both agree on every combination.
+// The write gate of the dashboard's approve route. ghub-github-approve.mjs imports this function, so the
+// code gdp-wired proves is the code that runs (Node 24+ strips the types).
 //
 // Every argument is a flag: >= 1 means true. result: 1 = add the approval label, 0 = refuse.
 // gdp: law never_closed: result == 0 || open >= 1

@@ -5,8 +5,8 @@ import { test } from 'node:test';
 import { JSDOM } from 'jsdom';
 import { createDashboardServer, normalizeConfig } from './ghub-dashboard.mjs';
 import { createGithubReader } from './ghub-dashboard-github.mjs';
-import { mayApprove } from './ghub-github-approve.mjs';
-import { mayApprove as proven } from './ghub-approve-rules.ts';
+import { createGithubApprover } from './ghub-github-approve.mjs';
+import { mayApprove } from './ghub-approve-rules.ts';
 
 const repo = 'example/project';
 const labels = { requested: 'orca:intent', approved: 'orca:approved', also: ['bug', 'enhancement'], skip: ['orca:backlog'] };
@@ -40,10 +40,19 @@ async function serve(t, fake, config = { approveFromDashboard: true }) {
   return { origin, post };
 }
 
-test('APPROVE-1 the rule used by the server equals the proven rule on every input', () => {
+test('APPROVE-1 the server writes exactly when the proven rule allows, on every combination', async () => {
   for (let bits = 0; bits < 64; bits++) {
-    const args = [0, 1, 2, 3, 4, 5].map(i => (bits >> i) & 1);
-    assert.equal(mayApprove(...args), proven(...args), args.join());
+    const [open, pullRequest, approved, parked, requested, unchanged] = [0, 1, 2, 3, 4, 5].map(i => (bits >> i) & 1);
+    const names = [requested && 'bug', approved && 'Orca:Approved', parked && 'Orca:Backlog'].filter(Boolean);
+    const fake = github(issue({
+      state: open ? 'open' : 'closed', updated_at: unchanged ? stamp : '2026-01-03T00:00:00Z',
+      ...(pullRequest ? { pull_request: {} } : {}),
+    }, names));
+    const approver = createGithubApprover({ repositories: [repo], labels, request: fake.request });
+    const answer = await approver.approve(repo, 7, stamp);
+    const allowed = mayApprove(open, pullRequest, approved, parked, requested, unchanged) === 1;
+    assert.equal(answer.status, allowed ? 'approved' : 'refused', String(bits));
+    assert.equal(fake.writes().length, allowed ? 1 : 0, String(bits));
   }
 });
 
@@ -101,7 +110,7 @@ test('APPROVE-5 the route and the button are off unless configured', async t => 
 });
 
 test('APPROVE-6 the list includes the extra labels and leaves parked and approved issues out', async () => {
-  const rows = [['bug'], ['enhancement'], ['orca:intent'], ['bug', 'orca:backlog'], ['bug', 'orca:approved'], ['question']]
+  const rows = [['bug'], ['enhancement'], ['orca:intent'], ['bug', 'Orca:Backlog'], ['bug', 'Orca:Approved'], ['question']]
     .map((names, index) => ({ number: index + 1, title: 't', state: 'open', updated_at: stamp, labels: names.map(name => ({ name })) }));
   const reader = createGithubReader({ repositories: [repo], approvalLabels: labels, run: async () => ({ text: JSON.stringify(rows) }) });
   const project = await reader.project(repo);

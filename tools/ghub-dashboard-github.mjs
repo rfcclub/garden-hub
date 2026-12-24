@@ -199,9 +199,12 @@ export function createGithubReader({ repositories, run,
           else {
             const labels = Array.isArray(row.labels) && row.labels.every(label => typeof label?.name === 'string')
               ? row.labels.map(label => label.name) : null;
+            // GitHub label names are case-insensitive, and the approve route compares them that way.
+            const lower = labels?.map(label => label.toLowerCase());
+            const has = label => lower.includes(label.toLowerCase());
             item.intentApprovalRequested = labels && approvalLabels
-              ? [approvalLabels.requested, ...(approvalLabels.also ?? [])].some(label => labels.includes(label)) &&
-                !labels.includes(approvalLabels.approved) && !(approvalLabels.skip ?? []).some(label => labels.includes(label))
+              ? [approvalLabels.requested, ...(approvalLabels.also ?? [])].some(has) &&
+                !has(approvalLabels.approved) && !(approvalLabels.skip ?? []).some(has)
               : null;
             if (typeof row.updated_at === 'string') item.updatedAt = boundedText(row.updated_at, 40);
             if (typeof row.created_at === 'string') item.createdAt = boundedText(row.created_at, 40);
