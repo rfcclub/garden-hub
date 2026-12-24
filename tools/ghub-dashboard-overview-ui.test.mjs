@@ -674,8 +674,12 @@ test('ARTBOARD-13: a card at work is animated and the motion switch still stops 
     const card = '.colony-agent[data-activity="' + state + '"]';
     for (const part of ['', '::before', '::after']) {
       const rule = css.split('\n').find(line => line.includes(card + part + ',') || line.includes(card + part + ' {'));
-      assert.match(rule ?? '', /animation: colony-(glow|load|turn) /, card + part);
+      const name = /animation: (colony-(?:glow|load|turn)) /.exec(rule ?? '')?.[1];
+      assert.ok(name, card + part);
+      assert.ok(css.includes('@keyframes ' + name + ' '), 'missing keyframes ' + name);
     }
   }
-  assert.match(css, /\[data-motion="off"\] \*::after \{ animation: none !important/);
+  // The switch must reach the card itself and both of its pseudo-elements.
+  const off = '.colony-floor[data-motion="off"] ';
+  assert.ok(css.includes(off + '*, ' + off + '*::before, ' + off + '*::after { animation: none !important;'));
 });
