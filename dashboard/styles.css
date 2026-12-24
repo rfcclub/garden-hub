@@ -430,6 +430,10 @@ td:first-child { color: var(--muted); }
 /* opacity sits outside the 3D chain: on a preserve-3d element it would flatten the sphere */
 .colony-globe { position: absolute; left: 150px; top: 85px; width: 0; height: 0; perspective: 500px; z-index: 2; }
 .colony-repo[data-active="false"] .colony-globe { opacity: .35; }
+/* unknown activity: dashed outline and hollow dots, the same dashed cue as other unknown states */
+.colony-repo[data-active="unknown"] .colony-globe { opacity: .55; }
+.colony-repo[data-active="unknown"] .colony-globe::before { content: ""; position: absolute; left: -56px; top: -56px; width: 112px; height: 112px; border: 2px dashed #6f7a89; border-radius: 50%; }
+.colony-repo[data-active="unknown"] .colony-spin i { background: transparent; box-shadow: inset 0 0 0 1px var(--repo); }
 .colony-tilt { transform-style: preserve-3d; transform: rotateX(-18deg); }
 .colony-spin { transform-style: preserve-3d; animation: colony-spin 28s linear infinite; }
 .colony-spin i { position: absolute; left: -2px; top: -2px; width: 4px; height: 4px; border-radius: 2px; background: var(--repo); }
