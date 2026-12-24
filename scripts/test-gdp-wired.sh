@@ -51,4 +51,17 @@ echo "==> Colony verdict eviction rules (expect 5 proven)"
 verdict_out="$(gdp-wired check --no-propose tools/ghub-colony-verdict-rules.ts 2>&1)" || { echo "$verdict_out"; exit 1; }
 grep -q "5 of 5 stated laws proven" <<<"$verdict_out" || { echo "$verdict_out"; echo "ERROR: colony verdict eviction rules not proven" >&2; exit 1; }
 
+echo "==> Dashboard approval rule (expect 7 proven)"
+approve_out="$(gdp-wired check --no-propose tools/ghub-approve-rules.ts 2>&1)" || { echo "$approve_out"; exit 1; }
+grep -q "7 of 7 stated laws proven" <<<"$approve_out" || { echo "$approve_out"; echo "ERROR: approval rule not proven" >&2; exit 1; }
+
+echo "==> Negative control: approval rule without the parked check (expect broken)"
+set +e
+approve_broken_out="$(gdp-wired check --no-propose tests/fixtures/gdp/broken-approve-rules.ts 2>&1)"
+approve_broken_rc=$?
+set -e
+if [ "$approve_broken_rc" -ne 1 ] || ! grep -q "1 broken" <<<"$approve_broken_out"; then
+  echo "$approve_broken_out"; echo "ERROR: broken approval rule was not refused" >&2; exit 1
+fi
+
 echo "gdp-wired self-test passed."
