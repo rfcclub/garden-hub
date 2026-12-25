@@ -50,6 +50,8 @@ import {
 } from './ghub-transport-host.mjs';
 import { readBody as readTransportBody } from './ghub-assignment-api.mjs';
 import { createDashboardMail, DashboardMailError } from './ghub-dashboard-mail.mjs';
+import { createPairingStore } from './ghub-pairing.mjs';
+import { qrSvg } from './ghub-qr.mjs';
 import { createHarnessTransport } from './ghub-transport-harness.mjs';
 import { LAYOUT_SOURCES, createLayoutStore } from './ghub-workspace-layouts.mjs';
 import { TransportError } from './ghub-transport.mjs';
@@ -113,6 +115,11 @@ const SESSION_COOKIE_PATTERN = /^([A-Za-z0-9_-]{16,64})\.([0-9]{1,15})\.([A-Za-z
 const HOSTNAME_HOST_PATTERN = /^[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?(?::([0-9]{1,5}))?$/;
 const IPV6_HOST_PATTERN = /^\[([0-9a-fA-F:]+)\](?::([0-9]{1,5}))?$/;
 const BARE_HOSTNAME_PATTERN = /^[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?$/;
+
+function validateBooleanOption(value, field) {
+  if (typeof value !== 'boolean') fail(`${field} must be a boolean`);
+  return value;
+}
 
 // --- configuration --------------------------------------------------------
 
@@ -425,6 +432,17 @@ function workspaceLayouts(value) {
   return { file: value.file, sources: [...new Set(sources)] };
 }
 
+// The owner's decision: the web view reached over the private network needs no
+// token for chat. On by default on a private network, as the owner decided:
+// every machine that can reach the hub's port can send as the owner, so the
+// private network's own access rules decide who that is. Set it false to
+// require the dashboard token for chat too.
+function chatNoTokenWeb(value) {
+  if (value === undefined) return true;
+  if (typeof value !== 'boolean') fail('chatNoTokenWeb must be a boolean');
+  return value;
+}
+
 function approveFromDashboard(value) {
   if (value === undefined) return false;
   if (typeof value !== 'boolean') fail('approveFromDashboard must be a boolean');
@@ -476,6 +494,8 @@ export function normalizeConfig(raw) {
       mailDir: undefined,
       mailActor: undefined,
       mailPeers: [],
+      pairingDir: undefined,
+      chatNoTokenWeb: true,
       workspaceLayouts: null,
     };
   }
@@ -509,6 +529,8 @@ export function normalizeConfig(raw) {
     mailDir: validateOptionalNonEmptyString(raw.mailDir, 'mailDir'),
     mailActor: validateOptionalNonEmptyString(raw.mailActor, 'mailActor'),
     mailPeers: stringList(raw.mailPeers, 'mailPeers'),
+    pairingDir: validateOptionalNonEmptyString(raw.pairingDir, 'pairingDir'),
+    chatNoTokenWeb: chatNoTokenWeb(raw.chatNoTokenWeb),
     workspaceLayouts: workspaceLayouts(raw.workspaceLayouts),
   };
 }
@@ -581,6 +603,8 @@ function compileConfig(raw) {
     mailDir: config.mailDir,
     mailActor: config.mailActor,
     mailPeers: config.mailPeers,
+    pairingDir: config.pairingDir,
+    chatNoTokenWeb: config.chatNoTokenWeb,
     workspaceLayouts: config.workspaceLayouts,
     // Every accepted pull-request URL is built from the repository allowlist.
     pullRequestPatterns: config.repositories.map(
@@ -1212,6 +1236,19 @@ export function createDashboardServer(options = {}) {
         ? stringList(envMailPeers.split(',').map((entry) => entry.trim()).filter(Boolean), 'mailPeers')
         : []);
 
+  const envPairingDir = process.env.GHUB_PAIRING_DIR;
+  const resolvedPairingDir = options.pairingDir !== undefined
+    ? (options.pairingDir === null ? undefined : validateOptionalNonEmptyString(options.pairingDir, 'pairingDir'))
+    : config.pairingDir !== undefined
+      ? config.pairingDir
+      : (envPairingDir !== undefined && envPairingDir !== ''
+        ? validateOptionalNonEmptyString(envPairingDir, 'pairingDir')
+        : (resolvedMailDir === undefined ? undefined : join(resolvedMailDir, 'pairing')));
+
+  const resolvedChatNoTokenWeb = options.chatNoTokenWeb !== undefined
+    ? validateBooleanOption(options.chatNoTokenWeb, 'chatNoTokenWeb')
+    : config.chatNoTokenWeb;
+
   if (!isLoopbackBindHost(resolvedBindHost) && resolvedAllowedHosts.length === 0) {
     fail('non-loopback bindHost requires allowedHosts');
   }
@@ -1302,11 +1339,40 @@ export function createDashboardServer(options = {}) {
     ...(now === undefined ? {} : { now }),
   });
 
+  // Device pairing (#236). Off unless a store directory is configured; the
+  // code is single use and expires after ten minutes, the hub keeps only
+  // digests, and each device can be revoked.
+  const pairing = resolvedPairingDir === undefined
+    ? null
+    : createPairingStore({ dir: resolvedPairingDir, ...(now === undefined ? {} : { now }) });
+
+  // Agents and lane workers the dashboard's status view already observes. The
+  // mail service only reads their ids, so a message can be addressed to any of
+  // them from the same view that shows their status. The last /api/agents
+  // answer is remembered here, so no extra read is issued for chat.
+  let lastAgentRecipients = [];
+  const mailRecipients = () => {
+    const seen = [];
+    const add = (id, extra = {}) => {
+      if (typeof id !== 'string' || id === '' || id === resolvedMailActor) return;
+      if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(id) || id.includes('..')) return;
+      if (seen.some((entry) => entry.id === id)) return;
+      seen.push({ id, name: extra.name || id, ...extra });
+    };
+    for (const entry of lastAgentRecipients) add(entry.id, entry);
+    for (const name of config.agents.values()) add(name, { kind: 'agent' });
+    for (const name of config.workers) add(name, { kind: 'worker' });
+    for (const name of config.reviewers) add(name, { kind: 'worker' });
+    for (const [name, original] of config.harnesses) add(original, { kind: 'agent', harness: name });
+    return seen;
+  };
+
   const dashboardMail = createDashboardMail({
     mailDir: resolvedMailDir,
     actor: resolvedMailActor,
     peers: resolvedMailPeers,
     transportHost,
+    recipientProvider: mailRecipients,
     ...(now === undefined ? {} : { now }),
   });
 
@@ -1671,6 +1737,146 @@ export function createDashboardServer(options = {}) {
     }
   }
 
+  // A paired device authenticates with its own bearer token (#236). The hub
+  // stores only the token digest, so the presented token is hashed and looked
+  // up; a revoked or expired device is refused by the proven deviceUsable rule.
+  function bearerOf(req) {
+    const raw = req.headers.authorization;
+    if (typeof raw !== 'string') return null;
+    const match = /^Bearer ([A-Za-z0-9_-]{32,128})$/.exec(raw);
+    return match ? match[1] : null;
+  }
+  function deviceFromRequest(req) {
+    if (pairing === null) return null;
+    const token = bearerOf(req);
+    if (token === null) return null;
+    return pairing.authenticate(token);
+  }
+  // Pairing and device management need the owner: the dashboard session token,
+  // a session cookie, or the no-token private-network web view when enabled.
+  function ownerRequest(req) {
+    const cookieResult = verifySessionCookie(req);
+    if (cookieResult.ok) return { ok: true, via: 'session' };
+    if (cookieResult.reason !== 'missing-session') return { ok: false, status: cookieResult.status, reason: cookieResult.reason };
+    if (tokenMatches(req.headers.authorization, sessionToken)) return { ok: true, via: 'token' };
+    if (resolvedChatNoTokenWeb && remoteAuthEnabled) return { ok: true, via: 'private-network' };
+    return { ok: false, status: 401, reason: 'missing-session' };
+  }
+
+  async function readJsonObject(req) {
+    let text;
+    try {
+      text = await readMailBody(req);
+    } catch (error) {
+      return { error };
+    }
+    if (text.trim() === '') return { value: {} };
+    try {
+      const value = JSON.parse(text);
+      if (!value || typeof value !== 'object' || Array.isArray(value)) return { invalid: true };
+      return { value };
+    } catch {
+      return { invalid: true };
+    }
+  }
+
+  async function handlePairingRequest(req, res, url, host, originHeader) {
+    if (pairing === null) return json(res, 404, { error: 'Not found' });
+    if (originHeader !== undefined && !isAllowedOrigin(originHeader, host, { requireHostMatch: true })) {
+      return json(res, 403, { error: 'Forbidden', reason: 'invalid-origin' });
+    }
+    // POST /api/pairing/code: the owner asks the hub for a fresh single-use code
+    // (shown as a QR code). Issuing replaces any previous code.
+    if (url.pathname === '/api/pairing/code') {
+      if (req.method !== 'POST') return json(res, 405, { error: 'Method not allowed' }, { Allow: 'POST' });
+      if (originHeader === undefined || !isAllowedOrigin(originHeader, host, { requireHostMatch: true })) {
+        return json(res, 403, { error: 'Forbidden', reason: 'invalid-origin' });
+      }
+      const owner = ownerRequest(req);
+      if (!owner.ok) return json(res, owner.status, { error: 'Unauthorized', reason: owner.reason });
+      try {
+        const issued = await pairing.issueCode();
+        const svg = qrSvg(issued.qr);
+        return json(res, 200, {
+          source: 'available',
+          code: issued.code,
+          qr: issued.qr,
+          qr_svg: svg,
+          expires_at: issued.expires_at,
+          expires_in_seconds: issued.expires_in_seconds,
+        });
+      } catch (error) {
+        return json(res, 503, { error: 'Pairing store unavailable', reason: 'pairing-unavailable' });
+      }
+    }
+    // POST /api/pairing/redeem: the device exchanges the code for its own token.
+    // No owner credential: the code is the credential, single use and short
+    // lived, and wrong codes are rate limited.
+    if (url.pathname === '/api/pairing/redeem') {
+      if (req.method !== 'POST') return json(res, 405, { error: 'Method not allowed' }, { Allow: 'POST' });
+      if (originHeader === undefined || !isAllowedOrigin(originHeader, host, { requireHostMatch: true })) {
+        return json(res, 403, { error: 'Forbidden', reason: 'invalid-origin' });
+      }
+      const parsed = await readJsonObject(req);
+      if (parsed.error) return mailJsonError(res, parsed.error);
+      if (parsed.invalid) return json(res, 400, { error: 'Invalid request body', reason: 'invalid-body' });
+      try {
+        const result = await pairing.redeem({ code: parsed.value.code, label: parsed.value.label });
+        if (!result.ok) {
+          const extra = result.reason === 'rate-limited' && result.retry_after_seconds
+            ? { 'Retry-After': String(result.retry_after_seconds) } : undefined;
+          return json(res, result.status, {
+            error: result.reason === 'rate-limited' ? 'Too many wrong codes' : 'Pairing refused',
+            reason: result.reason,
+            ...(result.attempts_remaining !== undefined ? { attempts_remaining: result.attempts_remaining } : {}),
+            ...(result.retry_after_seconds !== undefined ? { retry_after_seconds: result.retry_after_seconds } : {}),
+          }, extra);
+        }
+        return json(res, 200, {
+          source: 'available',
+          device: result.device,
+          token: result.token,
+          token_ttl_seconds: result.token_ttl_seconds,
+        });
+      } catch {
+        return json(res, 503, { error: 'Pairing store unavailable', reason: 'pairing-unavailable' });
+      }
+    }
+    // GET /api/pairing/devices: list paired devices (no tokens, only digests).
+    // DELETE /api/pairing/devices/:id: revoke one device.
+    if (url.pathname === '/api/pairing/devices') {
+      if (req.method !== 'GET') return json(res, 405, { error: 'Method not allowed' }, { Allow: 'GET' });
+      const owner = ownerRequest(req);
+      if (!owner.ok) return json(res, owner.status, { error: 'Unauthorized', reason: owner.reason });
+      return json(res, 200, pairing.listDevices());
+    }
+    const deviceMatch = /^\/api\/pairing\/devices\/([^/]+)$/.exec(url.pathname);
+    if (deviceMatch) {
+      if (req.method !== 'DELETE' && req.method !== 'POST') {
+        return json(res, 405, { error: 'Method not allowed' }, { Allow: 'DELETE, POST' });
+      }
+      if (originHeader === undefined || !isAllowedOrigin(originHeader, host, { requireHostMatch: true })) {
+        return json(res, 403, { error: 'Forbidden', reason: 'invalid-origin' });
+      }
+      const owner = ownerRequest(req);
+      if (!owner.ok) return json(res, owner.status, { error: 'Unauthorized', reason: owner.reason });
+      let deviceId;
+      try {
+        deviceId = decodeURIComponent(deviceMatch[1]);
+      } catch {
+        return json(res, 400, { error: 'Invalid device id', reason: 'invalid-device' });
+      }
+      try {
+        const result = await pairing.revoke(deviceId);
+        if (!result.ok) return json(res, result.status, { error: result.reason, reason: result.reason });
+        return json(res, 200, { source: 'available', device: result.device });
+      } catch {
+        return json(res, 503, { error: 'Pairing store unavailable', reason: 'pairing-unavailable' });
+      }
+    }
+    return json(res, 404, { error: 'Not found' });
+  }
+
   function mailJsonError(res, error) {
     if (error instanceof DashboardMailError) {
       const extra = error.status === 413 ? { Connection: 'close' } : undefined;
@@ -1691,24 +1897,33 @@ export function createDashboardServer(options = {}) {
       return json(res, 403, { error: 'Forbidden', reason: 'invalid-origin' });
     }
 
-    if (typeof sessionToken !== 'string' || sessionToken === '') {
-      return json(res, 503, { error: 'Mail requires an authenticated host', reason: 'auth-not-configured' });
-    }
-
-    const cookieResult = verifySessionCookie(req);
-    if (!cookieResult.ok) {
-      if (cookieResult.reason !== 'missing-session') {
-        return json(res, cookieResult.status, {
-          error: cookieResult.error,
-          reason: cookieResult.reason,
-        });
-      }
-      if (!tokenMatches(req.headers.authorization, sessionToken)) {
-        const hasAuthHeader = typeof req.headers.authorization === 'string' && req.headers.authorization !== '';
-        return json(res, 401, {
-          error: 'Unauthorized',
-          reason: hasAuthHeader ? 'invalid-credentials' : 'missing-session',
-        }, { 'WWW-Authenticate': 'Bearer' });
+    // Who may use chat (#236). A paired desktop or mobile device presents its
+    // own token; the web view reached over the private network needs no token
+    // when the owner turns that on, because the private network's access rules
+    // decide who reaches the port. Cross-site requests were refused above.
+    const device = pairing === null ? null : deviceFromRequest(req);
+    if (device === null) {
+      const cookieResult = verifySessionCookie(req);
+      if (!cookieResult.ok) {
+        if (cookieResult.reason !== 'missing-session') {
+          return json(res, cookieResult.status, {
+            error: cookieResult.error,
+            reason: cookieResult.reason,
+          });
+        }
+        if (!tokenMatches(req.headers.authorization, sessionToken)) {
+          const webAllowed = resolvedChatNoTokenWeb && remoteAuthEnabled;
+          if (!webAllowed) {
+            if (typeof sessionToken !== 'string' || sessionToken === '') {
+              return json(res, 503, { error: 'Mail requires an authenticated host', reason: 'auth-not-configured' });
+            }
+            const hasAuthHeader = typeof req.headers.authorization === 'string' && req.headers.authorization !== '';
+            return json(res, 401, {
+              error: 'Unauthorized',
+              reason: hasAuthHeader ? 'invalid-credentials' : 'missing-session',
+            }, { 'WWW-Authenticate': 'Bearer' });
+          }
+        }
       }
     }
 
@@ -1720,6 +1935,18 @@ export function createDashboardServer(options = {}) {
       if (!dashboardMail.configured) return json(res, 503, { error: 'Mail store unavailable', reason: 'mail-unavailable' });
       try {
         return json(res, 200, dashboardMail.listPeers());
+      } catch (error) {
+        return mailJsonError(res, error);
+      }
+    }
+
+    // Every addressable recipient: configured peers plus the agents and lane
+    // workers the status view observed. Same view that shows their status.
+    if (url.pathname === '/api/mail/recipients') {
+      if (req.method !== 'GET') return json(res, 405, { error: 'Method not allowed' }, { Allow: 'GET' });
+      if (!dashboardMail.configured) return json(res, 503, { error: 'Mail store unavailable', reason: 'mail-unavailable' });
+      try {
+        return json(res, 200, dashboardMail.listRecipients());
       } catch (error) {
         return mailJsonError(res, error);
       }
@@ -1799,6 +2026,11 @@ export function createDashboardServer(options = {}) {
           threadId: input.threadId,
           replyTo: input.replyTo,
         });
+        if (receipt && receipt.fanout === true && Array.isArray(receipt.results)) {
+          // A fan-out answers with a per-recipient result list as well as the
+          // overall receipt, so the page can show what happened to each one.
+          return json(res, 200, { source: 'available', receipt, results: receipt.results });
+        }
         return json(res, 200, { source: 'available', receipt });
       } catch (error) {
         return mailJsonError(res, error);
@@ -1851,10 +2083,16 @@ export function createDashboardServer(options = {}) {
       return json(res, 405, { error: 'Method not allowed' }, { Allow: 'POST' });
     }
 
+    if (url.pathname.startsWith('/api/pairing/')) {
+      return void handlePairingRequest(req, res, url, host, origin);
+    }
+
     // Full-surface auth gate when remote allowlist is configured: every route
     // outside the public auth surface requires a valid session cookie or Bearer
-    // sessionToken before any route handler runs.
-    if (remoteAuthEnabled) {
+    // sessionToken before any route handler runs. Chat routes carry their own
+    // rule (#236): a paired device token, or the no-token private-network web
+    // view when the owner enables it, so the gate does not close them.
+    if (remoteAuthEnabled && !url.pathname.startsWith('/api/mail/')) {
       const cookieResult = verifySessionCookie(req);
       if (!cookieResult.ok) {
         if (cookieResult.reason !== 'missing-session') {
@@ -2018,7 +2256,21 @@ export function createDashboardServer(options = {}) {
         return json(res, 400, { error: 'Origin does not match this host' });
       }
       return void readAgents({ sources: agentSources, now: clock }).then(
-        result => json(res, 200, { ...result, cli_agents: config.cliAgents, reports: cliReports() }),
+        result => {
+          if (Array.isArray(result.agents)) {
+            lastAgentRecipients = result.agents
+              .filter((agent) => agent && typeof agent.id === 'string' && agent.id !== '')
+              .map((agent) => ({
+                id: agent.id,
+                name: typeof agent.name === 'string' && agent.name !== '' ? agent.name : agent.id,
+                kind: 'agent',
+                harness: typeof agent.harness === 'string' ? agent.harness : null,
+                state: typeof agent.state === 'string' ? agent.state : 'unknown',
+                online: typeof agent.online === 'boolean' ? agent.online : null,
+              }));
+          }
+          return json(res, 200, { ...result, cli_agents: config.cliAgents, reports: cliReports() });
+        },
         () => json(res, 503, { error: 'Agents unavailable', complete: false, agents: [] }),
       );
     }

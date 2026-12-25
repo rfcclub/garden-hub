@@ -426,6 +426,60 @@ When configured with a session token and a mail store directory (`mailDir` / `GH
 
 `delivered` and `answered` are never claimed and are explicitly returned in `unavailable_states: ["delivered", "answered"]`. On a dropped connection or timeout during `POST /api/mail/messages`, the dashboard UI does not blindly retry `POST`; it marks the send outcome uncertain, keeps the draft and `commandId`, and reconciles against `GET /api/mail/commands/:commandId`.
 
+### Colony chat and device pairing (#236)
+
+The Mail view is the colony's chat interface. With `mailDir` configured, any
+agent or lane worker the status view has observed is addressable from the same
+view that shows its status, and a message can go to one recipient, a chosen
+group, or the whole colony (`@colony`). A group or colony message is one
+message per recipient and reports a result for each recipient.
+
+**Delivery state.** Each message shows what really happened to it:
+`accepted`, `delivered`, `read`, `answered` or `unavailable`. Only `accepted`
+has an evidence path, so `delivered`, `read` and `answered` are listed in
+`unavailable_states` and never claimed. Accepted is not delivered.
+
+**Message text** is stored only in the local mail store, bounded by size
+(`MAX_BODY_CHARS`), age and count (retention prunes on each send). Bodies never
+enter receipts, the ledger, the audit log, events or any repository.
+
+**Pairing a desktop or mobile client.** There are no accounts, logins or
+passwords. The hub shows a single-use pairing code (also rendered as an inline
+SVG QR image) that expires after ten minutes:
+
+- `POST /api/pairing/code` — owner only; issues a code, replacing any previous
+  one. Returns `code`, `qr`, `qr_svg`, `expires_at` and `expires_in_seconds`.
+- `POST /api/pairing/redeem` — the device exchanges the code for its own token.
+  Needs an exact `Origin` but no owner credential. The code is the credential:
+  single use (`code-used`), expiring (`code-expired`), and wrong codes are rate
+  limited (`rate-limited`, with `Retry-After`).
+- `GET /api/pairing/devices` — owner only; lists paired devices, digests only,
+  never tokens.
+- `DELETE /api/pairing/devices/:id` — owner only; revokes one device at once.
+
+The hub stores only SHA-256 digests of codes and tokens. A request presenting a
+revoked or expired device token is refused. Pairing is off unless a store
+directory is configured (`pairingDir` / `GHUB_PAIRING_DIR`; default
+`<mailDir>/pairing`).
+
+**Who may use chat.** A paired device presents its own bearer token. The web
+view reached over the private network needs no token by default
+(`chatNoTokenWeb`, the owner's decision): every machine that can reach the hub's
+port can send as the owner, so the private network's access rules decide who
+that is. Cross-site requests are always refused (`invalid-origin`), and pairing
+management always needs the owner credential.
+
+**Recipients.** `GET /api/mail/recipients` lists configured peers plus the
+agents and lane workers the status view observed, each with the reachability it
+saw. Messages travel through the existing mail store; there is no second
+delivery path. Queueing for an offline or busy agent waits on the mesh.
+
+**Proven rules.** The pairing, device-token, delivery-stage and fan-out
+decisions live in `tools/ghub-chat-rules.ts` and are proven with gdp-wired
+(16 laws), with a broken variant refused in `tests/fixtures/gdp/broken-chat-rules.ts`.
+The server and mail service import those functions, so the proven code is the
+code that runs.
+
 ### Work database schema
 
 The dashboard only reads, and only from `works`:

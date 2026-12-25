@@ -6,6 +6,7 @@ import {
   readFileSync,
   readdirSync,
   renameSync,
+  rmSync,
   writeFileSync,
 } from 'node:fs';
 import { join } from 'node:path';
@@ -181,6 +182,28 @@ export function createStore({ root, actor, peers, now = () => new Date() }) {
     return { messageId: message.id, actor, acknowledged: true };
   }
 
+  // Retention: remove one stored message and its acknowledgement files. Only
+  // the owner's mail service calls this, after pruning by age or count; it is
+  // never reachable from a request.
+  function deleteMessage({ messageId } = {}) {
+    assertString(messageId, 'messageId');
+    const path = join(messagesDir, `${messageId}.json`);
+    if (!existsSync(path)) return { removed: false };
+    try {
+      rmSync(path, { force: true });
+      if (existsSync(acknowledgementsDir)) {
+        for (const name of readdirSync(acknowledgementsDir)) {
+          if (name.startsWith(`${messageId}.`) && name.endsWith('.json')) {
+            rmSync(join(acknowledgementsDir, name), { force: true });
+          }
+        }
+      }
+    } catch {
+      return { removed: false };
+    }
+    return { removed: true };
+  }
+
   function replyMessage({ messageId, body } = {}) {
     const original = messageById(messageId);
     if (original.to !== actor) {
@@ -217,6 +240,7 @@ export function createStore({ root, actor, peers, now = () => new Date() }) {
     peers: [...peerSet],
     ackMessage,
     audit,
+    deleteMessage,
     inbox,
     listMessages,
     loadWatch,

@@ -77,4 +77,17 @@ if [ "$layout_broken_rc" -ne 1 ] || ! grep -q "1 broken" <<<"$layout_broken_out"
   echo "$layout_broken_out"; echo "ERROR: broken layout rule was not refused" >&2; exit 1
 fi
 
+echo "==> Colony chat rules (expect 16 proven)"
+chat_out="$(gdp-wired check --no-propose tools/ghub-chat-rules.ts 2>&1)" || { echo "$chat_out"; exit 1; }
+grep -q "16 of 16 stated laws proven" <<<"$chat_out" || { echo "$chat_out"; echo "ERROR: chat rules not proven" >&2; exit 1; }
+
+echo "==> Negative control: pairing rule without the single-use check (expect broken)"
+set +e
+chat_broken_out="$(gdp-wired check --no-propose tests/fixtures/gdp/broken-chat-rules.ts 2>&1)"
+chat_broken_rc=$?
+set -e
+if [ "$chat_broken_rc" -ne 1 ] || ! grep -q "1 broken" <<<"$chat_broken_out"; then
+  echo "$chat_broken_out"; echo "ERROR: broken chat rule was not refused" >&2; exit 1
+fi
+
 echo "gdp-wired self-test passed."
