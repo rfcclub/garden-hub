@@ -411,10 +411,10 @@ When configured with a session token and a mail store directory (`mailDir` / `GH
 - `GET /api/mail/peers` — configured recipient peers for the owner actor.
 - `GET /api/mail/threads?limit=20&cursor=...` — paginated threads scoped to messages where `from` or `to` is the owner actor, newest first. Reports `complete`, `incomplete_reasons` (`paginated`, `corrupt-records`), `dropped`, and `unavailable_states`.
 - `GET /api/mail/threads/:threadId?limit=20&cursor=...` — paginated message history for a thread in chronological order, scoped to the owner actor.
-- `POST /api/mail/messages` — sends a new message or thread reply (`{ commandId, to, body, threadId?, replyTo? }`). Requires an authenticated session (`ghub_session` cookie or `Authorization: Bearer <token>`) and an exact matching `Origin` header. Bodies are capped at 20,000 characters (32 KB request cap) and rejected specifically on `empty-body`, `body-too-long`, `self-addressed`, `invalid-recipient`, `recipient-mismatch`, `thread-mismatch`, or `409 command-id-conflict`.
+- `POST /api/mail/messages` — sends a new message, a group/colony fan-out (`to: [...]` or `to: "@colony"`), or a thread reply (`{ commandId, to, body, threadId?, replyTo? }`). Requires a valid credential (a dashboard session cookie, `Authorization: Bearer <sessionToken>`, a paired device token, or the no-token private-network web view when `chatNoTokenWeb` is on) and an exact matching `Origin` header — unless it presents a valid paired device token, which a native client may use without one. Bodies are capped at 20,000 characters (32 KB request cap) and rejected specifically on `empty-body`, `body-too-long`, `self-addressed`, `invalid-recipient`, `recipient-mismatch`, `thread-mismatch`, or `409 command-id-conflict`.
 - `GET /api/mail/commands/:commandId` — looks up the idempotent command receipt (`200` with `{ source: "available", receipt }`, or `404 receipt-not-found`). Receipts and the private receipt ledger (`owner-mail-receipts.json`, mode `0600`) never store message bodies or credentials.
 
-**Honest delivery states & provenance:** Every message reports a `delivery` object (`state`, `provenance`, `observed_at`) backed strictly by recorded evidence:
+**Honest delivery states & provenance:** Every message reports a `delivery` object (`state`, `provenance`, `observed_at`, and a `stage` from the issue's vocabulary — see "Colony chat and device pairing" below) backed strictly by recorded evidence:
 
 | State | Provenance | Meaning |
 | --- | --- | --- |
@@ -424,7 +424,107 @@ When configured with a session token and a mail store directory (`mailDir` / `GH
 | `failed` | `transport-receipt` | A linked transport receipt reported failure. |
 | `unknown` | `acknowledgement-file` | Acknowledgement file is corrupt or unreadable. |
 
-`delivered` and `answered` are never claimed and are explicitly returned in `unavailable_states: ["delivered", "answered"]`. On a dropped connection or timeout during `POST /api/mail/messages`, the dashboard UI does not blindly retry `POST`; it marks the send outcome uncertain, keeps the draft and `commandId`, and reconciles against `GET /api/mail/commands/:commandId`.
+`delivered`, `read` and `answered` are never claimed and are explicitly returned in `unavailable_states: ["delivered", "read", "answered"]`. On a dropped connection or timeout during `POST /api/mail/messages`, the dashboard UI does not blindly retry `POST`; it marks the send outcome uncertain, keeps the draft and `commandId`, and reconciles against `GET /api/mail/commands/:commandId`.
+
+### Colony chat and device pairing (part of #236)
+
+This is one part of #236, not the whole of it: it is the dashboard's local chat
+surface over the existing mail store. What #236 asks for that this part does
+**not** do is listed under "Remaining integration" below; nothing here should be
+read as an operational colony chat on the mesh.
+
+The Mail view is the colony's chat interface. With `mailDir` configured, any
+agent or lane worker the status view has observed is addressable from the same
+view that shows its status, and a message can go to one recipient, a chosen
+group, or the whole colony (`@colony`). A group or colony message is one
+message per recipient and reports a result for each recipient.
+
+**Delivery state.** Each message shows what really happened to it:
+`accepted`, `delivered`, `read`, `answered` or `unavailable`. Only `accepted`
+has an evidence path, so `delivered`, `read` and `answered` are listed in
+`unavailable_states` and never claimed. Accepted is not delivered: a message is
+queued in the local mail store and nothing here proves it reached a recipient.
+
+**Message text** is stored only in the local mail store, bounded by size
+(`MAX_BODY_CHARS`), age and count (retention prunes on each send). Bodies never
+enter receipts, the ledger, the audit log, events or any repository.
+
+**Pairing a desktop or mobile client.** There are no accounts, logins or
+passwords. The hub shows a single-use pairing code (also rendered as an inline
+SVG QR image) that expires after ten minutes:
+
+- `POST /api/pairing/code` — owner only; issues a code, replacing any previous
+  one. Returns `code`, `qr`, `qr_svg`, `expires_at` and `expires_in_seconds`.
+- `POST /api/pairing/redeem` — the device exchanges the code for its own token.
+  Needs an exact `Origin` but no owner credential. The code is the credential:
+  single use (`code-used`), expiring (`code-expired`), and wrong codes are rate
+  limited (`rate-limited`, with `Retry-After`).
+- `GET /api/pairing/devices` — owner only; lists paired devices, digests only,
+  never tokens.
+- `DELETE /api/pairing/devices/:id` — owner only; revokes one device at once.
+
+The hub stores only SHA-256 digests of codes and tokens. A request presenting a
+revoked or expired device token is refused. Pairing is off unless a store
+directory is configured (`pairingDir` / `GHUB_PAIRING_DIR`; default
+`<mailDir>/pairing`).
+
+**Who may use chat.** A paired device presents its own bearer token; a native
+client sends no browser `Origin`, so a valid device token is accepted without
+one, and a foreign `Origin` is refused for every request. The web view reached
+over the private network needs no token by default (`chatNoTokenWeb`, the
+owner's decision): every machine that can reach the hub's port can send as the
+owner, so the private network's access rules decide who that is. An explicitly
+presented credential that fails (an unknown, revoked or expired bearer, or a
+tampered session cookie) is **refused** with `401 invalid-credentials`, even
+when the no-token web view is on: it is never treated as anonymous. A POST to
+`/api/mail/messages` still needs the exact `Origin` unless it presents a valid
+device token. Pairing management always needs the owner credential. The
+decision is the proven `chatAccess` rule.
+
+**Revocation is enforced at the hub, not on the network.** Revoking a device
+stops its token at the hub at once, but a device that already reached the
+private network is still on that network: with `chatNoTokenWeb` on it can drop
+its bearer and send as the anonymous web view, and nothing here can take the
+network away from it. Turning revocation into a hard stop on the network is the
+private network's job (access rules, firewall), or set `chatNoTokenWeb: false`
+so a token is required.
+
+**Fan-out idempotency.** A command id used for a group or colony message holds
+one command-level snapshot: the payload hash and the recipient set, persisted
+before any message is sent. A replay with the same payload and recipients reuses
+the recorded per-recipient results and sends nothing; a replay with a changed
+body or a changed/expanded recipient set is refused with `409
+command-id-conflict` before anything is written. A recipient that failed stays
+unrecorded, so a retry sends only what is missing, and a recipient that
+succeeded is never sent twice. Concurrent replays of the same command wait on
+the first and share its result.
+
+**Recipients.** `GET /api/mail/recipients` lists configured peers plus the
+agents and lane workers the status view observed, each with the reachability it
+saw. Messages travel through the existing local mail store; there is no second
+delivery path.
+
+**Remaining integration (not in this part of #236).** #236 also calls for the
+registered Hub identity, Mesh transport, and authenticated inbound
+conversation/reply evidence, plus native desktop and mobile clients. None of
+those is here yet:
+
+- Messages are written to the local mail store only. They are not sent over the
+  Mesh, so a recipient on another machine does not receive them until a later
+  part connects the store to the Mesh.
+- There is no registered Hub identity; pairing issues a local device token, not
+  a Mesh-authenticated identity.
+- Inbound replies and conversation evidence are not authenticated: a message
+  from a peer is a mail-store record, and its `delivered`, `read` and `answered`
+  stages stay unavailable until a later part records that evidence.
+- Native desktop and mobile clients are deferred; the pairing routes and the
+  QR payload are the contract they will use.
+
+**Proven rules.** The pairing, wrong-code rate limit, device-token, chat-access,
+delivery-stage and fan-out command decisions live in `tools/ghub-chat-rules.ts`
+and are proven with gdp-wired (24 laws), with a broken variant refused in
+`tests/fixtures/gdp/broken-chat-rules.ts`. The server, pairing store and mail
+service import those functions, so the proven code is the code that runs.
 
 ### Work database schema
 

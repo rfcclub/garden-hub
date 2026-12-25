@@ -1,0 +1,28 @@
+scenarios:
+  - scenario: a-device-pairs-with-a-single-use-expiring-code-single-use
+    test: tests/colony-chat-236/colony-chat-236/orca.test.ts
+    assertion: 'CHAT-236 single-use'
+  - scenario: a-device-pairs-with-a-single-use-expiring-code-expired-code
+    test: tests/colony-chat-236/colony-chat-236/orca.test.ts
+    assertion: 'CHAT-236 expired-code'
+  - scenario: a-device-pairs-with-a-single-use-expiring-code-wrong-codes-are-rate-limited
+    test: tests/colony-chat-236/colony-chat-236/orca.test.ts
+    assertion: 'CHAT-236 rate-limited'
+  - scenario: each-paired-device-can-be-revoked-revoked-device
+    test: tests/colony-chat-236/colony-chat-236/orca.test.ts
+    assertion: 'CHAT-236 revoked-device'
+  - scenario: one-message-can-address-several-recipients-group-message
+    test: tests/colony-chat-236/colony-chat-236/orca.test.ts
+    assertion: 'CHAT-236 group-message'
+  - scenario: one-message-can-address-several-recipients-colony-message
+    test: tests/colony-chat-236/colony-chat-236/orca.test.ts
+    assertion: 'CHAT-236 colony-message'
+  - scenario: delivery-state-is-honest-accepted-is-not-delivered
+    test: tests/colony-chat-236/colony-chat-236/orca.test.ts
+    assertion: 'CHAT-236 accepted-not-delivered'
+  - scenario: the-private-network-web-view-needs-no-token-cross-site-refused
+    test: tests/colony-chat-236/colony-chat-236/orca.test.ts
+    assertion: 'CHAT-236 cross-site-refused'
+  - scenario: message-text-is-bounded-and-retained-locally-retention-prunes
+    test: tests/colony-chat-236/colony-chat-236/orca.test.ts
+    assertion: 'CHAT-236 retention-prunes'

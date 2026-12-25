@@ -34,7 +34,12 @@ merge pull requests.
 - [`tools/ghub-dashboard-mail.mjs`](../tools/ghub-dashboard-mail.mjs) over
   [`tools/ghub-mcp-store.mjs`](../tools/ghub-mcp-store.mjs): owner inbox and chat
   service and the mail store shared with the collaboration MCP, including
-  command-id idempotency and receipt storage.
+  command-id idempotency, receipt storage, per-recipient fan-out and honest
+  delivery stages.
+- [`tools/ghub-pairing.mjs`](../tools/ghub-pairing.mjs), [`tools/ghub-qr.mjs`](../tools/ghub-qr.mjs)
+  and [`tools/ghub-chat-rules.ts`](../tools/ghub-chat-rules.ts): device pairing
+  (single-use expiring codes, digests only, revocation, wrong-code rate limit),
+  the pairing QR encoder, and the gdp-wired-proven chat rules the server imports.
 - [`tools/ghub-transport.mjs`](../tools/ghub-transport.mjs) and
   [`tools/ghub-transport-host.mjs`](../tools/ghub-transport-host.mjs),
   [`ghub-transport-acp.mjs`](../tools/ghub-transport-acp.mjs),

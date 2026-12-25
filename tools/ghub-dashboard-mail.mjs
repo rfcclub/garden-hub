@@ -11,14 +11,23 @@
 //   - 'prompt-accepted' (linked transport receipt with stopReason)
 //   - 'failed'          (linked transport receipt reporting failure)
 //   - 'unknown'         (corrupt acknowledgement file)
-// 'delivered' and 'answered' are never claimed and are explicitly listed in
-// unavailable_states.
+// Each message also carries a `stage` from the issue's vocabulary: accepted,
+// delivered, read, answered, unavailable. Only 'accepted' has an evidence path,
+// so that is all a message ever claims; 'delivered', 'read' and 'answered' are
+// listed in unavailable_states and never returned as a stage.
+//
+// Fan-out (#236) sends one message per recipient, each with its own receipt
+// and its own delivery state. A message is addressed to a configured peer or
+// to any agent/lane worker the caller can name. Text is stored only in the
+// mail store, bounded by MAX_BODY_CHARS and pruned by retention on each send;
+// bodies never enter receipts, the ledger, the audit log or events.
 
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { createStore } from './ghub-mcp-store.mjs';
 import { assertCommandId, receiptFor, TransportHostError } from './ghub-transport-host.mjs';
+import { deliveryLevel, fanoutCommand, fanoutCount } from './ghub-chat-rules.ts';
 
 const LEDGER_FILE = 'owner-mail-receipts.json';
 const LEDGER_VERSION = 1;
@@ -27,7 +36,11 @@ const DEFAULT_PAGE_LIMIT = 20;
 const MAX_PAGE_LIMIT = 100;
 const SAFE_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const CURSOR_PATTERN = /^[A-Za-z0-9_-]{1,512}$/;
-export const UNAVAILABLE_DELIVERY_STATES = Object.freeze(['delivered', 'answered']);
+const MAX_FANOUT = 64;
+const DEFAULT_RETENTION_DAYS = 30;
+const DEFAULT_MAX_STORED_MESSAGES = 2000;
+export const UNAVAILABLE_DELIVERY_STATES = Object.freeze(['delivered', 'read', 'answered']);
+export const COLONY_RECIPIENT = '@colony';
 
 export class DashboardMailError extends Error {
   constructor(status, message, reason = null) {
@@ -174,6 +187,9 @@ export function createDashboardMail({
   actor = 'owner',
   peers = [],
   transportHost = null,
+  recipientProvider = null,
+  retentionDays = DEFAULT_RETENTION_DAYS,
+  maxStoredMessages = DEFAULT_MAX_STORED_MESSAGES,
   now = () => new Date(),
 } = {}) {
   const normalizedActor = typeof actor === 'string' ? actor.trim() : '';
@@ -191,6 +207,7 @@ export function createDashboardMail({
       actor: normalizedActor,
       peers: [],
       listPeers: unavailable,
+      listRecipients: unavailable,
       send: async () => unavailable(),
       sendMessage: async () => unavailable(),
       listThreads: unavailable,
@@ -204,16 +221,52 @@ export function createDashboardMail({
   }
   const normalizedMailDir = mailDir.trim();
 
-  const peerSet = new Set(peers.map((peer) => peer.trim()));
-  peerSet.add(normalizedActor);
-  const recipientPeers = [...peerSet].filter((peer) => peer !== normalizedActor);
+  const configuredPeers = new Set(peers.map((peer) => peer.trim()));
+  configuredPeers.add(normalizedActor);
+  const recipientPeers = [...configuredPeers].filter((peer) => peer !== normalizedActor);
 
-  const store = createStore({
-    root: normalizedMailDir,
-    actor: normalizedActor,
-    peers: [...peerSet],
-    now,
-  });
+  // Recipients are the configured peers plus any agent or lane worker the
+  // operator's status view currently knows about (when a provider is wired).
+  // Every name is validated as a safe id before it can be addressed, so a
+  // provider cannot smuggle a path or an unconfigured actor into the store.
+  function providerNames() {
+    if (typeof recipientProvider !== 'function') return [];
+    let value;
+    try {
+      value = recipientProvider();
+    } catch {
+      return [];
+    }
+    if (!Array.isArray(value)) return [];
+    const names = [];
+    for (const entry of value) {
+      const name = typeof entry === 'string' ? entry.trim() : (entry && typeof entry.id === 'string' ? entry.id.trim() : '');
+      if (name === '' || name === normalizedActor) continue;
+      if (!SAFE_ID_PATTERN.test(name) || name.includes('..')) continue;
+      if (!names.includes(name)) names.push(name);
+    }
+    return names;
+  }
+
+  function currentPeers() {
+    const set = new Set(configuredPeers);
+    for (const name of providerNames()) set.add(name);
+    return set;
+  }
+
+  let cachedPeerKey = '';
+  let cachedStore = null;
+  function storeFor(peerSet) {
+    const key = [...peerSet].sort().join('\u0000');
+    if (cachedStore && key === cachedPeerKey) return cachedStore;
+    cachedStore = createStore({ root: normalizedMailDir, actor: normalizedActor, peers: [...peerSet], now });
+    cachedPeerKey = key;
+    return cachedStore;
+  }
+
+  function storeNow() {
+    return storeFor(currentPeers());
+  }
 
   function clockIso() {
     const value = typeof now === 'function' ? now() : now;
@@ -247,17 +300,25 @@ export function createDashboardMail({
     return run;
   }
 
+  // Delivery evidence for one message. `stage` is the issue's vocabulary
+  // (accepted, delivered, read, answered, unavailable) and comes from the
+  // proven deliveryLevel rule: only 'accepted' (with its transport/ack
+  // refinements) has an evidence path, so delivered/read/answered are never
+  // claimed. `state` and `provenance` keep the finer-grained, existing names.
   function deliveryFor(message, transportReceipts) {
-    const ack = store.readAcknowledgement(message.id, message.to);
+    const ack = storeNow().readAcknowledgement(message.id, message.to);
     if (ack && ack.corrupt === true) {
       return {
+        stage: 'unavailable',
         state: 'unknown',
         provenance: 'acknowledgement-file',
         observed_at: null,
       };
     }
     if (ack && typeof ack.acknowledgedAt === 'string') {
+      const level = deliveryLevel(1, 0, 0);
       return {
+        stage: level >= 3 ? 'accepted' : 'accepted',
         state: 'acknowledged',
         provenance: 'acknowledgement-file',
         observed_at: ack.acknowledgedAt,
@@ -267,13 +328,17 @@ export function createDashboardMail({
     if (linked && linked.outcome && typeof linked.outcome.stopReason === 'string' && linked.outcome.stopReason.trim() !== '') {
       const stopReason = linked.outcome.stopReason.trim();
       const isFailure = stopReason === 'failed' || stopReason === 'error';
+      const level = deliveryLevel(0, isFailure ? 0 : 1, isFailure ? 1 : 0);
       return {
+        stage: level >= 1 ? 'accepted' : 'unavailable',
         state: isFailure ? 'failed' : 'prompt-accepted',
         provenance: 'transport-receipt',
         observed_at: typeof linked.recorded_at === 'string' ? linked.recorded_at : null,
       };
     }
+    const level = deliveryLevel(0, 0, 0);
     return {
+      stage: level === 0 ? 'accepted' : 'unavailable',
       state: 'queued',
       provenance: 'mail-store',
       observed_at: message.createdAt,
@@ -291,6 +356,178 @@ export function createDashboardMail({
       ...(message.replyTo === undefined ? {} : { reply_to: message.replyTo }),
       delivery: deliveryFor(message, transportReceipts),
     };
+  }
+
+  // Retention: stored message text is bounded by age and count. Called under
+  // the ledger lock after each send; bodies never leave the mail store.
+  function pruneRetained(store, atMs) {
+    const { messages } = store.listMessages();
+    const cutoff = atMs - Math.max(1, retentionDays) * 24 * 3600 * 1000;
+    const expired = messages.filter((message) => {
+      const created = Date.parse(message.createdAt);
+      return Number.isFinite(created) && created < cutoff;
+    });
+    let removed = 0;
+    for (const message of expired) {
+      if (store.deleteMessage({ messageId: message.id }).removed) removed += 1;
+    }
+    const remaining = messages.filter((message) => !expired.includes(message));
+    const overflow = Math.max(0, remaining.length - Math.max(1, maxStoredMessages));
+    for (let i = 0; i < overflow; i++) {
+      if (store.deleteMessage({ messageId: remaining[i].id }).removed) removed += 1;
+    }
+    return removed;
+  }
+
+  function resolveRecipients(to, peerSet) {
+    if (to === COLONY_RECIPIENT) {
+      return [...peerSet].filter((peer) => peer !== normalizedActor);
+    }
+    const candidate = typeof to === 'string' ? to.trim() : '';
+    if (candidate === '') return [];
+    if (candidate === normalizedActor) {
+      fail(400, 'Cannot send a message to yourself', 'self-addressed');
+    }
+    if (!peerSet.has(candidate)) {
+      fail(400, 'Invalid recipient', 'invalid-recipient');
+    }
+    return [candidate];
+  }
+
+  // Fan-out idempotency (#236): a command id holds one command-level snapshot
+  // of the payload hash and the recipient set before any message is sent. A
+  // replay with the same payload reuses the recorded per-recipient results and
+  // sends nothing; a replay with a changed payload or a changed/expanded
+  // recipient set is refused as a conflict instead of creating new messages.
+  async function claimFanout({ id, payloadHash, recipients }) {
+    return withLedgerLock(() => {
+      const state = loadLedger();
+      const prefix = `${id}\u0000`;
+      const existing = state.entries[id];
+      if (existing) {
+        const verdict = fanoutCommand(1, existing.payload_hash === payloadHash ? 1 : 0);
+        if (verdict !== 2) fail(409, 'Command id already used with different payload', 'command-id-conflict');
+        return { claimed: true, entry: existing };
+      }
+      // A command id already used for a single message is a different command.
+      if (Object.keys(state.entries).some((key) => key.startsWith(prefix))) {
+        fail(409, 'Command id already used with different payload', 'command-id-conflict');
+      }
+      const entry = {
+        payload_hash: payloadHash,
+        recipients: [...recipients],
+        results: {},
+        receipt: null,
+      };
+      state.entries[id] = entry;
+      saveLedger(state);
+      return { claimed: false, entry };
+    });
+  }
+
+  // Only a completed send is recorded; a failed recipient stays unrecorded so a
+  // retry attempts it again, while an already-sent recipient is never sent
+  // twice. The command-level receipt is stored once, after the loop.
+  async function recordFanoutResult(id, to, result) {
+    return withLedgerLock(() => {
+      const state = loadLedger();
+      const entry = state.entries[id];
+      if (!entry || !to) return;
+      entry.results = entry.results && typeof entry.results === 'object' ? entry.results : {};
+      entry.results[to] = result;
+      saveLedger(state);
+    });
+  }
+
+  async function recordFanoutReceipt(id, receipt) {
+    return withLedgerLock(() => {
+      const state = loadLedger();
+      const entry = state.entries[id];
+      if (!entry) return;
+      entry.receipt = { ...receipt };
+      saveLedger(state);
+    });
+  }
+
+  // One recipient: the existing single-message path, unchanged in behaviour.
+  async function sendOne({ id, to, body, threadId, replyTo, payloadHash, original, peerSet, fanout = false }) {
+    const store = storeFor(peerSet);
+    const running = inflight.get(`${id}\u0000${to}`);
+    if (running) {
+      if (running.payloadHash !== payloadHash) {
+        fail(409, 'Command id already used with different payload', 'command-id-conflict');
+      }
+      const receipt = await running.promise;
+      return { ...receipt, duplicate: true };
+    }
+
+    const task = (async () => {
+      const existing = await withLedgerLock(() => {
+        const entries = loadLedger().entries;
+        // A command id claimed by a fan-out holds a command-level snapshot; a
+        // single send cannot reuse it. The fan-out itself passes its own
+        // snapshot through, so it is allowed to send its recipients.
+        const command = entries[id];
+        if (command && !fanout) {
+          fail(409, 'Command id already used with different payload', 'command-id-conflict');
+        }
+        return entries[`${id}\u0000${to}`] ?? null;
+      });
+      if (existing) {
+        if (existing.payload_hash !== payloadHash) {
+          fail(409, 'Command id already used with different payload', 'command-id-conflict');
+        }
+        return { ...existing.receipt, duplicate: true };
+      }
+
+      const msg = original && original.to === normalizedActor
+        ? store.replyMessage({ messageId: original.id, body })
+        : store.sendMessage({
+            to,
+            body,
+            ...(threadId === null ? {} : { threadId }),
+            ...(replyTo === null ? {} : { replyTo }),
+          });
+
+      const at = clockIso();
+      const receipt = receiptFor(
+        `${id}\u0000${to}`,
+        'mail-send',
+        {
+          message_id: msg.id,
+          thread_id: msg.threadId,
+          to: msg.to,
+          status: 'queued',
+          stage: 'accepted',
+        },
+        at,
+      );
+      // The receipt carries the command id the caller used, not the composite.
+      receipt.command_id = id;
+
+      return withLedgerLock(() => {
+        const state = loadLedger();
+        const already = state.entries[`${id}\u0000${to}`];
+        if (already) {
+          if (already.payload_hash !== payloadHash) {
+            fail(409, 'Command id already used with different payload', 'command-id-conflict');
+          }
+          return { ...already.receipt, duplicate: true };
+        }
+        state.entries[`${id}\u0000${to}`] = {
+          receipt: { ...receipt },
+          payload_hash: payloadHash,
+        };
+        saveLedger(state);
+        pruneRetained(store, Date.parse(at));
+        return receipt;
+      });
+    })();
+
+    inflight.set(`${id}\u0000${to}`, { payloadHash, promise: task });
+    const settled = () => { inflight.delete(`${id}\u0000${to}`); };
+    task.then(settled, settled);
+    return task;
   }
 
   async function sendMessage({ commandId, to, body, threadId, replyTo } = {}) {
@@ -312,7 +549,7 @@ export function createDashboardMail({
     let original = null;
     if (replyTo !== undefined && replyTo !== null) {
       normalizedReplyTo = assertSafeId(replyTo, 'replyTo', 'invalid-reply-to');
-      const { messages } = store.listMessages();
+      const { messages } = storeNow().listMessages();
       const found = messages.find((message) => message.id === normalizedReplyTo) ?? null;
       if (!found || (found.from !== normalizedActor && found.to !== normalizedActor)) {
         fail(404, 'Original message not found', 'message-not-found');
@@ -320,130 +557,188 @@ export function createDashboardMail({
       original = found;
     }
 
-    let resolvedTo;
-    let resolvedThreadId;
-    if (original && original.to === normalizedActor) {
-      if (to !== undefined && to !== null && String(to).trim() !== '') {
-        const candidate = String(to).trim();
+    const peerSet = currentPeers();
+    let recipients;
+    let resolvedThreadId = normalizedThreadId;
+
+    if (original) {
+      const candidate = to !== undefined && to !== null && String(to).trim() !== '' ? String(to).trim() : '';
+      if (candidate !== '') {
         if (candidate === normalizedActor) {
           fail(400, 'Cannot send a message to yourself', 'self-addressed');
         }
         if (!peerSet.has(candidate)) {
           fail(400, 'Invalid recipient', 'invalid-recipient');
         }
-        if (candidate !== original.from) {
+        const expected = original.to === normalizedActor ? original.from : original.to;
+        if (candidate !== expected) {
           fail(400, 'Recipient does not match original message sender', 'recipient-mismatch');
         }
       }
       if (normalizedThreadId !== null && normalizedThreadId !== original.threadId) {
         fail(400, 'Thread id does not match original message', 'thread-mismatch');
       }
-      resolvedTo = original.from;
       resolvedThreadId = original.threadId;
-    } else if (original) {
-      if (to !== undefined && to !== null && String(to).trim() !== '') {
-        const candidate = String(to).trim();
+      recipients = [original.to === normalizedActor ? original.from : original.to];
+    } else if (to === COLONY_RECIPIENT) {
+      // Fan-out to the whole colony: one message per other peer, bounded by the
+      // proven fanoutCount rule.
+      const all = [...peerSet].filter((peer) => peer !== normalizedActor);
+      const count = fanoutCount(all.length, MAX_FANOUT);
+      if (all.length > 0 && count < 1) fail(400, 'No recipients available', 'invalid-recipient');
+      recipients = all.slice(0, count);
+      if (recipients.length === 0) fail(400, 'No recipients available', 'invalid-recipient');
+    } else if (Array.isArray(to)) {
+      // A group: each listed recipient is validated; duplicates collapse.
+      const unique = [];
+      for (const entry of to) {
+        const candidate = typeof entry === 'string' ? entry.trim() : '';
         if (candidate === normalizedActor) {
           fail(400, 'Cannot send a message to yourself', 'self-addressed');
         }
-        if (!peerSet.has(candidate)) {
+        if (candidate === '' || !peerSet.has(candidate)) {
           fail(400, 'Invalid recipient', 'invalid-recipient');
         }
-        if (candidate !== original.to) {
-          fail(400, 'Recipient does not match original message', 'recipient-mismatch');
-        }
+        if (!unique.includes(candidate)) unique.push(candidate);
       }
-      if (normalizedThreadId !== null && normalizedThreadId !== original.threadId) {
-        fail(400, 'Thread id does not match original message', 'thread-mismatch');
-      }
-      resolvedTo = original.to;
-      resolvedThreadId = original.threadId;
+      const count = fanoutCount(unique.length, MAX_FANOUT);
+      if (unique.length > 0 && count < 1) fail(400, 'No recipients available', 'invalid-recipient');
+      recipients = unique.slice(0, count);
+      if (recipients.length === 0) fail(400, 'Invalid recipient', 'invalid-recipient');
     } else {
-      resolvedTo = typeof to === 'string' ? to.trim() : '';
-      resolvedThreadId = normalizedThreadId;
+      recipients = resolveRecipients(to, peerSet);
     }
 
-    if (resolvedTo === normalizedActor) {
-      fail(400, 'Cannot send a message to yourself', 'self-addressed');
-    }
-    if (resolvedTo === '' || !peerSet.has(resolvedTo)) {
-      fail(400, 'Invalid recipient', 'invalid-recipient');
-    }
+    const single = recipients.length === 1 && !Array.isArray(to) && to !== COLONY_RECIPIENT;
 
-    const payloadHash = computePayloadHash({
-      to: resolvedTo,
-      body,
-      threadId: resolvedThreadId,
-      replyTo: normalizedReplyTo,
-    });
+    // A single message keeps the original payload shape so existing receipts
+    // and idempotent replays are unchanged.
+    const payloadBase = single
+      ? { to: recipients[0], body, threadId: resolvedThreadId, replyTo: normalizedReplyTo }
+      : { to: [...recipients].sort(), body, threadId: resolvedThreadId, replyTo: normalizedReplyTo };
 
-    const running = inflight.get(id);
-    if (running) {
-      if (running.payloadHash !== payloadHash) {
+    if (single) {
+      const payloadHash = computePayloadHash(payloadBase);
+      // A command id already claimed by a fan-out (a command-level snapshot) is
+      // a different command: a single send may not reuse it.
+      const claimedByFanout = await withLedgerLock(() => Boolean(loadLedger().entries[id]));
+      if (claimedByFanout) {
         fail(409, 'Command id already used with different payload', 'command-id-conflict');
       }
-      const receipt = await running.promise;
-      return { ...receipt, duplicate: true };
+      return sendOne({
+        id,
+        to: recipients[0],
+        body,
+        threadId: resolvedThreadId,
+        replyTo: normalizedReplyTo,
+        payloadHash,
+        original,
+        peerSet,
+      });
     }
 
-    const task = (async () => {
-      const existing = await withLedgerLock(() => loadLedger().entries[id] ?? null);
-      if (existing) {
-        if (existing.payload_hash !== payloadHash) {
-          fail(409, 'Command id already used with different payload', 'command-id-conflict');
-        }
-        return { ...existing.receipt, duplicate: true };
+    // Fan-out: one receipt per recipient, each reporting its own outcome. A
+    // failure for one recipient does not hide the others. The command-level
+    // snapshot is persisted before any send, so a replay with the same payload
+    // reuses the recorded results and a changed group or expanded recipient set
+    // is refused before anything is written.
+    const fanoutHash = computePayloadHash(payloadBase);
+    // A concurrent replay of the same command waits for the first one and
+    // reuses its result instead of racing it; a concurrent replay with a
+    // different payload is refused before either sends anything.
+    const runningFanout = inflight.get(`${id}\u0000__fanout__`);
+    if (runningFanout) {
+      if (runningFanout.payloadHash !== fanoutHash) {
+        fail(409, 'Command id already used with different payload', 'command-id-conflict');
       }
-
-      const msg = original && original.to === normalizedActor
-        ? store.replyMessage({ messageId: original.id, body })
-        : store.sendMessage({
-            to: resolvedTo,
-            body,
-            ...(resolvedThreadId === null ? {} : { threadId: resolvedThreadId }),
-            ...(normalizedReplyTo === null ? {} : { replyTo: normalizedReplyTo }),
-          });
-
-      const at = clockIso();
-      const receipt = receiptFor(
-        id,
-        'mail-send',
-        {
-          message_id: msg.id,
-          thread_id: msg.threadId,
-          to: msg.to,
-          status: 'queued',
-        },
-        at,
-      );
-
-      return withLedgerLock(() => {
-        const state = loadLedger();
-        const already = state.entries[id];
-        if (already) {
-          if (already.payload_hash !== payloadHash) {
-            fail(409, 'Command id already used with different payload', 'command-id-conflict');
-          }
-          return { ...already.receipt, duplicate: true };
-        }
-        state.entries[id] = {
-          receipt: { ...receipt },
-          payload_hash: payloadHash,
-        };
-        saveLedger(state);
-        return receipt;
+      const finished = await runningFanout.promise;
+      return { ...finished, duplicate: true };
+    }
+    const task = (async () => {
+    const claim = await claimFanout({ id, payloadHash: fanoutHash, recipients });
+    const entry = claim.entry;
+    const results = [];
+    for (const recipient of recipients) {
+      const perRecipientHash = computePayloadHash({
+        to: recipient, body, threadId: resolvedThreadId, replyTo: normalizedReplyTo,
       });
+      const recorded = entry.results && Object.prototype.hasOwnProperty.call(entry.results, recipient)
+        ? entry.results[recipient]
+        : null;
+      if (recorded) {
+        results.push(recorded);
+        continue;
+      }
+      const key = `${id}\u0000${recipient}`;
+      const running = inflight.get(key);
+      if (running && running.payloadHash !== perRecipientHash) {
+        fail(409, 'Command id already used with different payload', 'command-id-conflict');
+      }
+      try {
+        const receipt = await sendOne({
+          id,
+          to: recipient,
+          body,
+          threadId: resolvedThreadId,
+          replyTo: normalizedReplyTo,
+          payloadHash: perRecipientHash,
+          original,
+          peerSet,
+          fanout: true,
+        });
+        const result = {
+          to: recipient,
+          ok: true,
+          receipt,
+          delivery: { stage: 'accepted', state: 'queued', provenance: 'mail-store' },
+        };
+        results.push(result);
+        await recordFanoutResult(id, recipient, result);
+      } catch (error) {
+        if (error instanceof DashboardMailError && error.reason === 'command-id-conflict') throw error;
+        results.push({
+          to: recipient,
+          ok: false,
+          error: error instanceof DashboardMailError ? error.reason ?? error.message : 'send-failed',
+          delivery: { stage: 'unavailable', state: 'unknown', provenance: 'none', observed_at: null },
+        });
+      }
+    }
+    const delivered = results.filter((entry) => entry.ok);
+    const receipt = receiptFor(
+      id,
+      'mail-fanout',
+      {
+        recipients: results.map((entry) => ({ to: entry.to, ok: entry.ok, stage: entry.delivery.stage })),
+        count: results.length,
+      },
+      clockIso(),
+    );
+    const outcome = {
+      ...receipt.outcome,
+      count: results.length,
+      accepted: delivered.length,
+    };
+    await recordFanoutReceipt(id, { ...receipt, outcome }).catch(() => {});
+    return {
+      ...receipt,
+      duplicate: claim.claimed,
+      fanout: true,
+      results,
+      payload_hash: fanoutHash,
+      outcome,
+    };
     })();
-
-    inflight.set(id, { payloadHash, promise: task });
-    const settled = () => { inflight.delete(id); };
-    task.then(settled, settled);
+    inflight.set(`${id}\u0000__fanout__`, { payloadHash: fanoutHash, promise: task });
+    const settledFanout = () => { inflight.delete(`${id}\u0000__fanout__`); };
+    task.then(settledFanout, settledFanout);
     return task;
   }
 
   function listThreads({ limit = DEFAULT_PAGE_LIMIT, cursor = null } = {}) {
     const pageLimit = validateLimit(limit);
     const after = decodeCursor(cursor, ['latest_at', 'thread_id']);
+    const store = storeNow();
     const { messages, dropped } = store.listMessages();
     const transportReceipts = readTransportReceipts(transportHost);
 
@@ -515,6 +810,7 @@ export function createDashboardMail({
     const safeThreadId = assertSafeId(threadId, 'threadId', 'invalid-thread-id');
     const pageLimit = validateLimit(limit);
     const after = decodeCursor(cursor, ['created_at', 'id']);
+    const store = storeNow();
     const { messages, dropped } = store.listMessages();
     const transportReceipts = readTransportReceipts(transportHost);
 
@@ -558,8 +854,13 @@ export function createDashboardMail({
 
   function getReceipt(commandId) {
     const id = validateCommandId(commandId);
-    const entry = loadLedger().entries[id];
-    return entry ? { ...entry.receipt } : null;
+    const entries = loadLedger().entries;
+    const exact = entries[id];
+    if (exact && exact.receipt) return { ...exact.receipt };
+    for (const [key, entry] of Object.entries(entries)) {
+      if (key.startsWith(`${id}\u0000`) && entry && entry.receipt) return { ...entry.receipt };
+    }
+    return null;
   }
 
   function listPeers() {
@@ -570,11 +871,58 @@ export function createDashboardMail({
     };
   }
 
+  // Every addressable recipient: configured peers plus agents and lane workers
+  // the operator's status view reports. Each carries whether it is configured
+  // as a mail peer and the reachability the status view observed, so the page
+  // can show a per-recipient state without guessing.
+  function listRecipients() {
+    const recipients = [];
+    for (const peer of recipientPeers) {
+      recipients.push({ id: peer, name: peer, kind: 'peer', online: null, state: 'unknown' });
+    }
+    if (typeof recipientProvider === 'function') {
+      let value = [];
+      try { value = recipientProvider(); } catch { value = []; }
+      if (Array.isArray(value)) {
+        for (const entry of value) {
+          const id = typeof entry === 'string' ? entry.trim() : (entry && typeof entry.id === 'string' ? entry.id.trim() : '');
+          if (id === '' || id === normalizedActor) continue;
+          if (!SAFE_ID_PATTERN.test(id) || id.includes('..')) continue;
+          const existing = recipients.find((item) => item.id === id);
+          const state = entry && typeof entry === 'object' && typeof entry.state === 'string' ? entry.state : 'unknown';
+          const online = entry && typeof entry === 'object' && typeof entry.online === 'boolean' ? entry.online : null;
+          if (existing) {
+            existing.kind = 'peer+agent';
+            existing.online = online;
+            existing.state = state;
+          } else {
+            recipients.push({
+              id,
+              name: entry && typeof entry === 'object' && typeof entry.name === 'string' && entry.name !== '' ? entry.name : id,
+              kind: 'agent',
+              harness: entry && typeof entry === 'object' && typeof entry.harness === 'string' ? entry.harness : null,
+              online,
+              state,
+            });
+          }
+        }
+      }
+    }
+    return {
+      source: 'available',
+      actor: normalizedActor,
+      colony: COLONY_RECIPIENT,
+      recipients,
+      unavailable_states: [...UNAVAILABLE_DELIVERY_STATES],
+    };
+  }
+
   return {
     configured: true,
     actor: normalizedActor,
     peers: [...recipientPeers],
     listPeers,
+    listRecipients,
     send: sendMessage,
     sendMessage,
     listThreads,

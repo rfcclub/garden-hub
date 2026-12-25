@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <meta name="referrer" content="no-referrer" />
-  <title>Garden Hub - read-only dashboard</title>
+  <title>Garden Hub - colony dashboard</title>
   <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
   <link rel="stylesheet" href="/styles.css" />
   <script src="/approve-all.js" defer></script>
@@ -28,13 +28,13 @@
         <button class="rail-link" type="button" data-go="status"><span class="nav-icon" aria-hidden="true">⌁</span><span>Status</span></button>
         <button class="rail-link" type="button" data-go="layout" data-layout-nav hidden><span class="nav-icon" aria-hidden="true">⬒</span><span>Layout</span></button>
       </nav>
-      <p class="rail-foot">READ<br />ONLY</p>
+      <p class="rail-foot">LOCAL<br />HUB</p>
     </aside>
 
     <main class="shell">
       <header class="topbar">
         <button class="mobile-brand" type="button" data-go="floor" aria-label="Garden Hub floor">⬡</button>
-        <div class="wordmark"><strong>Garden</strong><span>hub</span><em>Read-only</em></div>
+        <div class="wordmark"><strong>Garden</strong><span>hub</span><em>Local hub</em></div>
         <div class="top-status"><span class="status-dot" aria-hidden="true"></span> Local dashboard<button type="button" id="session-logout" class="secondary-button top-logout" hidden>Sign out</button></div>
       </header>
       <div id="auth-banner" class="auth-banner" role="alert" hidden><span id="auth-banner-text"></span> <a id="auth-banner-link" href="/auth">Sign in</a></div>
@@ -208,7 +208,13 @@
               <div class="mail-field">
                 <label for="mail-recipient">Recipient</label>
                 <select id="mail-recipient" name="to" disabled><option value="">Loading peers…</option></select>
+                <p id="mail-recipient-note" class="meta">Agents and lane workers appear here once the status view has observed them.</p>
               </div>
+              <fieldset id="mail-group" class="mail-field mail-group">
+                <legend>Address several at once (optional)</legend>
+                <div id="mail-group-list" class="mail-group-list"></div>
+                <label class="mail-group-colony"><input type="checkbox" id="mail-group-colony" /> Whole colony</label>
+              </fieldset>
               <div class="mail-field">
                 <label for="mail-compose-body">Message</label>
                 <textarea id="mail-compose-body" name="body" rows="4" placeholder="Write a message to a peer…"></textarea>
@@ -219,6 +225,10 @@
               </div>
               <p id="mail-compose-status" class="meta mail-action-status" role="status" aria-live="polite"></p>
             </form>
+            <div id="mail-fanout-results" class="mail-fanout" hidden>
+              <p class="overline">RESULT PER RECIPIENT</p>
+              <ul id="mail-fanout-list" class="mail-fanout-list"></ul>
+            </div>
           </section>
 
           <div class="mail-workspace">
@@ -247,7 +257,24 @@
               </form>
             </section>
           </div>
-          <p class="panel-footnote">Messages are persisted in the local mail store with idempotent command receipts. Delivered and answered states are unavailable.</p>
+          <section class="panel mail-pairing-panel" id="pairing-panel" aria-labelledby="pairing-heading" hidden>
+            <div class="panel-heading"><div><p class="overline">PAIR A DEVICE</p><h2 id="pairing-heading">Desktop and mobile apps</h2></div><button class="secondary-button" id="pairing-new" type="button">New code</button></div>
+            <p class="meta" id="pairing-status" role="status" aria-live="polite">No pairing code issued. A code is single use and expires after ten minutes.</p>
+            <div class="pairing-grid">
+              <div class="pairing-code-box">
+                <p class="pairing-code" id="pairing-code">—</p>
+                <p class="meta" id="pairing-expiry"></p>
+                <img id="pairing-qr" class="pairing-qr" alt="Pairing QR code" hidden />
+              </div>
+              <div class="pairing-devices-box">
+                <h3>Paired devices</h3>
+                <p class="meta" id="pairing-devices-status">No devices paired.</p>
+                <ul id="pairing-devices" class="pairing-devices"></ul>
+              </div>
+            </div>
+            <p class="panel-footnote">The hub keeps only a digest of each device token. Revoking a device stops it at once. Pairing needs no account or password.</p>
+          </section>
+          <p class="panel-footnote">Messages are persisted in the local mail store with idempotent command receipts. Each message shows what really happened to it: accepted is not delivered, read or answered.</p>
         </section>
 
         <section class="surface escalations-surface" data-view="escalations" aria-labelledby="escalations-heading" hidden>
@@ -272,7 +299,7 @@
           <p class="panel-footnote">Read-only view of recorded escalation panel outcomes. Missing or partial sources report totals as unknown and never invent resolved or empty states.</p>
         </section>
       </div>
-      <footer class="footer">Garden Hub · Read-only · Labels come from the local configuration.</footer>
+      <footer class="footer">Garden Hub · Local hub · Labels come from the local configuration.</footer>
       <nav class="mobile-nav" aria-label="Mobile navigation"><button type="button" data-go="floor"><span>⌂</span>Floor</button><button type="button" data-go="track"><span>▥</span>Track</button><button type="button" data-go="mail"><span>✉</span>Mail</button><button type="button" data-go="project"><span>◇</span>Project</button><button type="button" data-go="crew"><span>◉</span>Crew</button><button type="button" data-go="meeting"><span>▤</span>Meeting</button><button type="button" data-go="shift"><span>◷</span>Shift</button><button type="button" data-go="status"><span>⌁</span>Status</button><button type="button" data-go="layout" data-layout-nav hidden><span>⬒</span>Layout</button></nav>
     </main>
   </div>

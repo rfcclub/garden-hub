@@ -984,8 +984,19 @@ const eventsBody = $('#events-body'), eventsStatus = $('#events-status'), events
       let card = colony.agentCards.get(key);
       if (!card) {
         card = element('article', undefined, 'colony-agent');
-        card.append(element('strong'), element('p'), element('small'));
+        const message = element('button', 'Message', 'colony-agent-message');
+        message.type = 'button';
+        card.append(element('strong'), element('p'), element('small'), message);
         colony.agentCards.set(key, card);
+      }
+      // Pick this agent from the view that shows its status (#236): opens the
+      // chat view with this recipient chosen.
+      const messageButton = card.querySelector('.colony-agent-message');
+      if (messageButton) {
+        const agentId = agent?.id || registration || name;
+        messageButton.dataset.recipient = agentId;
+        messageButton.setAttribute('aria-label', 'Message ' + name);
+        messageButton.onclick = () => { openChatWithRecipient(agentId); };
       }
       const active = agent && colonyOrders().find(row => row.order.order_id === agent.order_id && row.order.assignee === agent.name && row.execution === 'running');
       const presence = agent?.online === true ? 'Online' : agent?.online === false ? 'Offline' : 'Presence unknown';
@@ -1988,10 +1999,28 @@ const eventsBody = $('#events-body'), eventsStatus = $('#events-status'), events
   const mailReplyCount = $('#mail-reply-count');
   const mailReplySubmit = $('#mail-reply-submit');
   const mailReplyStatus = $('#mail-reply-status');
+  const mailRecipientNote = $('#mail-recipient-note');
+  const mailGroupList = $('#mail-group-list');
+  const mailGroupColony = $('#mail-group-colony');
+  const mailFanoutResults = $('#mail-fanout-results');
+  const mailFanoutList = $('#mail-fanout-list');
+  const pairingPanel = $('#pairing-panel');
+  const pairingNew = $('#pairing-new');
+  const pairingStatus = $('#pairing-status');
+  const pairingCode = $('#pairing-code');
+  const pairingExpiry = $('#pairing-expiry');
+  const pairingQr = $('#pairing-qr');
+  const pairingDevices = $('#pairing-devices');
+  const pairingDevicesStatus = $('#pairing-devices-status');
 
   const mailState = {
     actor: '',
     peers: [],
+    recipients: [],
+    pendingRecipient: null,
+    group: new Set(),
+    colony: false,
+    pairingAvailable: false,
     threads: [],
     threadsNext: null,
     threadsDropped: 0,
@@ -2071,16 +2100,32 @@ const eventsBody = $('#events-body'), eventsStatus = $('#events-status'), events
     }
   }
 
+  // What really happened to a message, in the issue's words (#236). `stage` is
+  // accepted, delivered, read, answered or unavailable; only 'accepted' has an
+  // evidence path, so a message never claims to be delivered, read or answered.
+  function mailStageLabel(delivery) {
+    const stage = delivery && typeof delivery.stage === 'string' ? delivery.stage : null;
+    if (stage === 'unavailable') return 'unavailable';
+    if (stage === 'accepted') {
+      const state = delivery && typeof delivery.state === 'string' ? delivery.state : '';
+      if (state === 'failed') return 'unavailable (failed)';
+      return 'accepted';
+    }
+    // Older payloads without a stage fall back to the finer state name.
+    const state = delivery && typeof delivery.state === 'string' ? delivery.state : 'unknown';
+    return state === 'failed' || state === 'unknown' ? 'unavailable' : 'accepted';
+  }
+
   function mailDeliveryNote(deliveryState) {
     switch (deliveryState) {
       case 'queued':
-        return 'Unacknowledged: stored in mail store only; not read, delivered, or answered.';
+        return 'Accepted into the mail store only: accepted is not delivered, read or answered.';
       case 'prompt-accepted':
-        return 'Prompt accepted by transport; not read, delivered, or answered.';
+        return 'Prompt accepted by transport; still not delivered, read or answered.';
       case 'acknowledged':
-        return 'Acknowledged by recipient; answered state is unavailable.';
+        return 'Acknowledged by recipient; delivered, read and answered are unavailable.';
       case 'failed':
-        return 'Transport reported failure; not delivered or answered.';
+        return 'Transport reported failure; unavailable, not delivered or answered.';
       default:
         return 'Delivery state unknown (corrupt or unreadable acknowledgement); not delivered or answered.';
     }
@@ -2090,10 +2135,10 @@ const eventsBody = $('#events-body'), eventsStatus = $('#events-status'), events
     if (!mailUnavailableNotice) return;
     const states = Array.isArray(unavailableStates) && unavailableStates.length
       ? unavailableStates.filter((item) => typeof item === 'string')
-      : ['delivered', 'answered'];
+      : ['delivered', 'read', 'answered'];
     mailUnavailableNotice.textContent =
-      `Delivery states reflect recorded evidence only (queued, acknowledged, prompt-accepted, failed, or unknown). ` +
-      `Unavailable states: ${states.join(', ')}. An unacknowledged or prompt-accepted message is not read or answered.`;
+      `Each message shows what really happened to it: accepted, delivered, read, answered or unavailable. ` +
+      `Accepted is not delivered. Unavailable states: ${states.join(', ')}.`;
   }
 
   async function mailFetch(path, { method = 'GET', params = null, jsonBody = null, timeoutMs = MAIL_REQUEST_MS } = {}) {
@@ -2135,6 +2180,101 @@ const eventsBody = $('#events-body'), eventsStatus = $('#events-status'), events
     }
   }
 
+  // Open the chat view with one recipient chosen (#236), from the Colony view
+  // that shows the agent's status. The recipient may be a configured peer or an
+  // agent/lane worker the status view observed.
+  function openChatWithRecipient(recipientId) {
+    if (typeof recipientId !== 'string' || recipientId === '') return;
+    mailState.pendingRecipient = recipientId;
+    showView('mail');
+    const select = mailRecipient;
+    if (select) {
+      if (![...select.options].some((option) => option.value === recipientId)) {
+        const option = element('option', recipientId);
+        option.value = recipientId;
+        select.append(option);
+        select.disabled = false;
+      }
+      select.value = recipientId;
+    }
+    if (mailState.group.delete(recipientId)) renderMailGroup();
+    if (mailComposeBody) mailComposeBody.focus();
+  }
+
+  // Addressable recipients (#236): configured peers plus the agents and lane
+  // workers the status view observed. Falls back to the configured peers when
+  // the recipients route is unavailable, so compose still works.
+  async function loadMailRecipients() {
+    let recipients = null;
+    try {
+      const res = await mailFetch('/api/mail/recipients');
+      if (res.ok && res.body && Array.isArray(res.body.recipients)) {
+        recipients = res.body.recipients
+          .filter((entry) => entry && typeof entry.id === 'string' && entry.id !== '')
+          .map((entry) => ({
+            id: entry.id,
+            name: typeof entry.name === 'string' && entry.name !== '' ? entry.name : entry.id,
+            kind: typeof entry.kind === 'string' ? entry.kind : 'peer',
+            state: typeof entry.state === 'string' ? entry.state : 'unknown',
+            online: typeof entry.online === 'boolean' ? entry.online : null,
+            harness: typeof entry.harness === 'string' ? entry.harness : null,
+          }));
+      }
+    } catch {
+      recipients = null;
+    }
+    if (recipients === null) {
+      recipients = mailState.peers.map((peer) => ({ id: peer, name: peer, kind: 'peer', state: 'unknown', online: null, harness: null }));
+    }
+    mailState.recipients = recipients;
+    // A recipient chosen from the Colony status view stays selected once the
+    // peer list arrives (loadMailPeers handles pendingRecipient).
+    // Drop group picks for recipients that are no longer offered.
+    for (const id of [...mailState.group]) {
+      if (!recipients.some((entry) => entry.id === id)) mailState.group.delete(id);
+    }
+    renderMailGroup();
+  }
+
+  function recipientStateLabel(entry) {
+    if (entry.online === false) return 'offline';
+    if (entry.online === true) return entry.state && entry.state !== 'unknown' ? entry.state : 'online';
+    return entry.state || 'unknown';
+  }
+
+  function renderMailGroup() {
+    const list = $('#mail-group-list');
+    const colonyBox = $('#mail-group-colony');
+    if (!list) return;
+    list.replaceChildren();
+    if (!mailState.recipients.length) {
+      list.append(element('p', 'No recipients available.', 'meta'));
+    }
+    for (const entry of mailState.recipients) {
+      const label = element('label', undefined, 'mail-group-item');
+      const box = document.createElement('input');
+      box.type = 'checkbox';
+      box.value = entry.id;
+      box.checked = mailState.group.has(entry.id);
+      box.addEventListener('change', () => {
+        if (box.checked) mailState.group.add(entry.id);
+        else mailState.group.delete(entry.id);
+        if (mailState.group.size > 0 && colonyBox) colonyBox.checked = false;
+        mailState.colony = false;
+        if (!mailState.composeSending) {
+          mailState.composeCommandId = null;
+          mailState.pendingUncertainCompose = null;
+        }
+      });
+      const text = entry.name === entry.id
+        ? `${entry.id} · ${recipientStateLabel(entry)}`
+        : `${entry.name} (${entry.id}) · ${recipientStateLabel(entry)}`;
+      label.append(box, element('span', text));
+      list.append(label);
+    }
+    if (colonyBox) colonyBox.disabled = !mailState.recipients.length;
+  }
+
   async function loadMailPeers() {
     if (!mailRecipient) return;
     try {
@@ -2156,7 +2296,7 @@ const eventsBody = $('#events-body'), eventsStatus = $('#events-status'), events
       mailState.actor = typeof data.actor === 'string' ? data.actor : '';
       mailState.peers = data.peers.filter((peer) => typeof peer === 'string' && peer !== '');
       mailRecipient.replaceChildren();
-      if (!mailState.peers.length) {
+      if (!mailState.peers.length && !mailState.pendingRecipient) {
         mailRecipient.append(element('option', 'No peers configured'));
         mailRecipient.disabled = true;
         if (mailStatus) mailStatus.textContent = 'No recipient peers configured.';
@@ -2168,6 +2308,20 @@ const eventsBody = $('#events-body'), eventsStatus = $('#events-status'), events
         mailRecipient.append(opt);
       }
       if (previous && mailState.peers.includes(previous)) mailRecipient.value = previous;
+      // A recipient chosen from the Colony status view (openChatWithRecipient)
+      // may be an agent or lane worker, not a configured peer: keep it selected
+      // by adding it to the picker once the list is populated.
+      const pending = mailState.pendingRecipient;
+      if (pending) {
+        mailState.pendingRecipient = null;
+        if (!mailState.peers.includes(pending)
+            && ![...mailRecipient.options].some((option) => option.value === pending)) {
+          const option = element('option', pending);
+          option.value = pending;
+          mailRecipient.append(option);
+        }
+        mailRecipient.value = pending;
+      }
       mailRecipient.disabled = false;
       if (mailStatus) {
         mailStatus.textContent = mailState.actor
@@ -2296,9 +2450,13 @@ const eventsBody = $('#events-body'), eventsStatus = $('#events-status'), events
       const provenance = typeof delivery.provenance === 'string' && delivery.provenance ? delivery.provenance : 'unknown';
       const observed = formatTime(delivery.observed_at) || 'observation time unknown';
       const deliveryRow = element('div', undefined, 'mail-delivery');
-      const badge = element('span', deliveryState, 'mail-delivery-badge');
+      const stageLabel = mailStageLabel(delivery);
+      const badge = element('span', stageLabel, 'mail-delivery-badge');
       badge.dataset.state = deliveryState;
-      deliveryRow.append(badge, element('span', `provenance: ${provenance} · observed: ${observed}`));
+      badge.dataset.stage = stageLabel;
+      const stateNote = stageLabel === deliveryState || stageLabel.startsWith(deliveryState)
+        ? '' : ` (${deliveryState})`;
+      deliveryRow.append(badge, element('span', `${stateNote ? stateNote.trim() + ' · ' : ''}provenance: ${provenance} · observed: ${observed}`));
       const note = element('p', mailDeliveryNote(deliveryState), 'mail-delivery-note');
       card.append(head, body, deliveryRow, note);
       mailThreadMessages.append(card);
@@ -2458,6 +2616,129 @@ const eventsBody = $('#events-body'), eventsStatus = $('#events-status'), events
     }
   }
 
+  // Pairing a desktop or mobile client (#236). The hub shows a single-use code
+  // (also as a QR image) that expires after ten minutes; the device exchanges
+  // it for its own token kept in the operating system's secure storage. The hub
+  // stores only digests, each device can be revoked, wrong codes are rate
+  // limited, and there are no accounts, logins or passwords.
+  function renderPairingDevices(devices) {
+    if (!pairingDevices || !pairingDevicesStatus) return;
+    pairingDevices.replaceChildren();
+    const list = Array.isArray(devices) ? devices : [];
+    if (!list.length) {
+      pairingDevicesStatus.textContent = 'No devices paired.';
+      return;
+    }
+    pairingDevicesStatus.textContent = `${list.length} paired device${list.length === 1 ? '' : 's'}.`;
+    for (const device of list) {
+      const item = element('li', undefined, 'pairing-device');
+      const active = device.active === true;
+      const label = typeof device.label === 'string' && device.label ? device.label : device.id;
+      const created = formatTime(device.created_at) || 'unknown';
+      const status = device.revoked_at ? `revoked ${formatTime(device.revoked_at) || ''}` : active ? 'active' : 'expired';
+      item.append(
+        element('span', `${label} · ${status} · paired ${created}`, 'pairing-device-detail'),
+      );
+      if (!device.revoked_at) {
+        const revoke = element('button', 'Revoke', 'secondary-button pairing-revoke');
+        revoke.type = 'button';
+        revoke.addEventListener('click', () => { void revokePairingDevice(device.id); });
+        item.append(revoke);
+      }
+      pairingDevices.append(item);
+    }
+  }
+
+  async function loadPairingDevices() {
+    if (!pairingPanel) return;
+    try {
+      const res = await mailFetch('/api/pairing/devices');
+      if (!res.ok) {
+        // Pairing is off unless the server exposes the route (404).
+        if (res.status === 404) {
+          mailState.pairingAvailable = false;
+          pairingPanel.hidden = true;
+          return;
+        }
+        pairingDevicesStatus.textContent = mailErrorMessage(res.status, res.body);
+        return;
+      }
+      mailState.pairingAvailable = true;
+      pairingPanel.hidden = false;
+      renderPairingDevices(res.body && Array.isArray(res.body.devices) ? res.body.devices : []);
+    } catch {
+      pairingDevicesStatus.textContent = 'Paired devices are unavailable (could not reach server).';
+    }
+  }
+
+  async function requestPairingCode() {
+    if (!pairingPanel) return;
+    if (pairingStatus) pairingStatus.textContent = 'Issuing a pairing code…';
+    try {
+      const res = await mailFetch('/api/pairing/code', { method: 'POST', jsonBody: {} });
+      if (!res.ok) {
+        if (pairingStatus) pairingStatus.textContent = mailErrorMessage(res.status, res.body);
+        return;
+      }
+      const body = res.body || {};
+      if (pairingCode) pairingCode.textContent = typeof body.code === 'string' ? body.code : '—';
+      if (pairingExpiry) {
+        const expires = formatTime(body.expires_at);
+        pairingExpiry.textContent = expires ? `Expires ${expires} · single use` : 'Single use · expires in 10 minutes';
+      }
+      if (pairingQr && typeof body.qr_svg === 'string' && body.qr_svg.startsWith('<svg')) {
+        // The SVG is generated on the server from the code and carries no
+        // script or external reference; the CSP allows it as an image source.
+        const blob = new Blob([body.qr_svg], { type: 'image/svg+xml' });
+        if (pairingQr.dataset.objectUrl) URL.revokeObjectURL(pairingQr.dataset.objectUrl);
+        const url = URL.createObjectURL(blob);
+        pairingQr.dataset.objectUrl = url;
+        pairingQr.src = url;
+        pairingQr.hidden = false;
+      }
+      if (pairingStatus) {
+        pairingStatus.textContent = 'Code issued. Scan it in the app or type the code. It works once and expires in 10 minutes.';
+      }
+      await loadPairingDevices();
+    } catch {
+      if (pairingStatus) pairingStatus.textContent = 'Pairing code is unavailable (could not reach server).';
+    }
+  }
+
+  async function revokePairingDevice(deviceId) {
+    if (typeof deviceId !== 'string' || deviceId === '') return;
+    try {
+      const res = await mailFetch(`/api/pairing/devices/${encodeURIComponent(deviceId)}`, { method: 'DELETE' });
+      if (!res.ok) {
+        if (pairingDevicesStatus) pairingDevicesStatus.textContent = mailErrorMessage(res.status, res.body);
+        return;
+      }
+      await loadPairingDevices();
+    } catch {
+      if (pairingDevicesStatus) pairingDevicesStatus.textContent = 'Revoke failed (could not reach server).';
+    }
+  }
+
+  // One row per recipient for a group or whole-colony message (#236): what
+  // really happened to each recipient's copy, never claiming delivery.
+  function renderMailFanoutResults(results, receipt) {
+    if (!mailFanoutResults || !mailFanoutList) return;
+    mailFanoutList.replaceChildren();
+    for (const entry of results) {
+      const item = element('li', undefined, 'mail-fanout-item');
+      item.dataset.ok = entry.ok ? 'true' : 'false';
+      const stage = entry.delivery && typeof entry.delivery.stage === 'string' ? entry.delivery.stage : 'unavailable';
+      const detail = entry.ok
+        ? `${entry.to}: accepted (not delivered)`
+        : `${entry.to}: unavailable (${entry.error || 'send-failed'})`;
+      item.append(element('span', detail, 'mail-fanout-detail'));
+      item.dataset.stage = stage;
+      mailFanoutList.append(item);
+    }
+    mailFanoutResults.hidden = false;
+    if (receipt && typeof receipt.id === 'string') mailFanoutResults.dataset.receipt = receipt.id;
+  }
+
   async function submitMailMessage(mode) {
     const isReply = mode === 'reply';
     if (isReply ? mailState.replySending : mailState.composeSending) return;
@@ -2493,11 +2774,18 @@ const eventsBody = $('#events-body'), eventsStatus = $('#events-status'), events
       const latestMsg = mailState.messages.length ? mailState.messages[mailState.messages.length - 1] : null;
       if (latestMsg && typeof latestMsg.id === 'string') replyTo = latestMsg.id;
       to = mailState.selectedThreadPeer || (latestMsg ? (latestMsg.from === mailState.actor ? latestMsg.to : latestMsg.from) : '');
+    } else if (mailState.colony) {
+      to = '@colony';
+    } else if (mailState.group.size > 0) {
+      to = [...mailState.group];
     } else {
       to = mailRecipient ? mailRecipient.value : '';
     }
 
-    if (!to) {
+    const isFanout = !isReply && (mailState.colony || (Array.isArray(to) && to.length > 1));
+    if (!isReply && Array.isArray(to) && to.length === 1) to = to[0];
+
+    if (!to || (Array.isArray(to) && to.length === 0)) {
       setMailActionStatus(statusNode, 'Select a recipient before sending.', 'error');
       return;
     }
@@ -2524,6 +2812,18 @@ const eventsBody = $('#events-body'), eventsStatus = $('#events-status'), events
         const receipt = res.body.receipt;
         textarea.value = '';
         updateMailCounter(textarea, counter);
+        if (isFanout && Array.isArray(res.body.results)) {
+          renderMailFanoutResults(res.body.results, receipt);
+          const accepted = res.body.results.filter((entry) => entry.ok).length;
+          setMailActionStatus(
+            statusNode,
+            `${accepted} of ${res.body.results.length} recipient${res.body.results.length === 1 ? '' : 's'} accepted (receipt ${receipt.id}). Accepted is not delivered, read or answered.`,
+          );
+          mailState.composeCommandId = null;
+          mailState.pendingUncertainCompose = null;
+          await loadMailThreads(null);
+          return;
+        }
         if (isReply) {
           mailState.replyCommandId = null;
           mailState.pendingUncertainReply = null;
@@ -2582,6 +2882,8 @@ const eventsBody = $('#events-body'), eventsStatus = $('#events-status'), events
     }
     await Promise.all([
       loadMailPeers(),
+      loadMailRecipients(),
+      loadPairingDevices(),
       loadMailThreads(null),
       mailState.selectedThreadId ? loadMailThreadHistory(mailState.selectedThreadId, null) : Promise.resolve(),
     ]);
@@ -2606,6 +2908,22 @@ const eventsBody = $('#events-body'), eventsStatus = $('#events-status'), events
         mailState.pendingUncertainCompose = null;
       }
     });
+  }
+  if (mailGroupColony) {
+    mailGroupColony.addEventListener('change', () => {
+      mailState.colony = mailGroupColony.checked;
+      if (mailState.colony) {
+        mailState.group.clear();
+        renderMailGroup();
+      }
+      if (!mailState.composeSending) {
+        mailState.composeCommandId = null;
+        mailState.pendingUncertainCompose = null;
+      }
+    });
+  }
+  if (pairingNew) {
+    pairingNew.addEventListener('click', () => { void requestPairingCode(); });
   }
   if (mailReplyBody) {
     mailReplyBody.addEventListener('input', () => {

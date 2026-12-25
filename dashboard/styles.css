@@ -638,3 +638,28 @@ td:first-child { color: var(--muted); }
 
 /* Preserve the existing layout when optional integrations are enabled. */
 .colony-panel > div[data-lane-source]:not([hidden]), .colony-rail > div[data-approval-source]:not([hidden]) { display: contents; }
+
+/* Colony chat additions (#236): group/colony addressing, per-recipient results, pairing. */
+.mail-group { border: 1px solid var(--line); border-radius: 7px; padding: 10px 12px; }
+.mail-group legend { color: var(--muted); font-size: 11px; font-weight: 600; padding: 0 4px; }
+.mail-group-list { display: flex; flex-wrap: wrap; gap: 6px 14px; }
+.mail-group-item { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--text); }
+.mail-group-item input { accent-color: var(--blue); }
+.mail-group-colony { display: inline-flex; align-items: center; gap: 6px; margin-top: 8px; font-size: 12px; color: var(--muted); }
+.mail-fanout { margin-top: 14px; }
+.mail-fanout-list { list-style: none; margin: 6px 0 0; padding: 0; display: grid; gap: 4px; }
+.mail-fanout-item { padding: 6px 10px; border-left: 3px solid var(--green); background: #0f1519; border-radius: 4px; font-size: 12px; }
+.mail-fanout-item[data-ok="false"] { border-left-color: var(--amber); color: var(--amber); }
+.mail-delivery-badge[data-stage="unavailable"] { border-color: #6b4b1f; color: var(--amber); }
+.mail-pairing-panel { margin-top: 18px; }
+.pairing-grid { display: grid; grid-template-columns: minmax(0, 260px) minmax(0, 1fr); gap: 18px; align-items: start; }
+.pairing-code-box { display: grid; gap: 8px; justify-items: start; }
+.pairing-code { margin: 0; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 20px; letter-spacing: 1px; color: var(--text); overflow-wrap: anywhere; }
+.pairing-qr { width: 180px; height: 180px; border-radius: 8px; background: #fff; padding: 6px; }
+.pairing-devices-box h3 { margin: 0 0 6px; font-size: 13px; }
+.pairing-devices { list-style: none; margin: 0; padding: 0; display: grid; gap: 8px; }
+.pairing-device { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 6px; font-size: 12px; }
+.pairing-revoke { min-height: 0; padding: 4px 10px; font-size: 12px; }
+@media (max-width: 900px) {
+  .pairing-grid { grid-template-columns: 1fr; }
+}
