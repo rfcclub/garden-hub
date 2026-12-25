@@ -16,7 +16,7 @@
 // and reports `pairing-required`, so the UI asks for a new pairing code.
 
 import { createSecureStore, SecureStoreError } from './ghub-secure-store.mjs';
-import { hubUrlAllowed, proxyAllows, storeDecision, tokenVisible } from './ghub-client-rules.ts';
+import { hubUrlAllowed, pathStable, proxyAllows, storeDecision, tokenVisible } from './ghub-client-rules.ts';
 
 export class ClientBridgeError extends Error {
   constructor(message, reason = 'client-refused', status = 403) {
@@ -29,6 +29,36 @@ export class ClientBridgeError extends Error {
 
 const MAIL_READ = /^\/api\/mail\/(?:peers|recipients|threads(?:\/[^/]+)?|commands\/[^/]+|mesh)$/;
 const MAIL_SEND = new Set(['/api/mail/messages', '/api/mail/mesh/sync']);
+
+// A path segment that means something different to a URL parser than to the
+// route rule: a dot segment, a backslash, a fragment, a doubled slash or an
+// encoded separator. Such a path classifies as one route and resolves to
+// another, so it is never forwarded.
+const UNSAFE_PATH = /\\|#|(^|\/)\.\.?(\/|$)|\/\/|%(?:2f|5c)/i;
+const PATH_BASE = 'http://hub.invalid';
+
+/**
+ * Resolve a hub path the way the hub's own URL parser will and say whether the
+ * path the shell classifies is the path that gets sent. Returns
+ * `{ ok, normalized, stable }`; `normalized` and `stable` are the flags the
+ * proven `pathStable` rule decides on.
+ */
+export function resolveHubPath(rawPath) {
+  const raw = String(rawPath ?? '');
+  if (!raw.startsWith('/api/')) return { ok: false, normalized: 1, stable: 0 };
+  const pathPart = raw.split('?')[0];
+  let resolved;
+  try {
+    resolved = new URL(raw, PATH_BASE);
+  } catch {
+    return { ok: false, normalized: 1, stable: 0 };
+  }
+  if (resolved.origin !== PATH_BASE) return { ok: false, normalized: 1, stable: 0 };
+  const byteIdentical = resolved.pathname + resolved.search === raw;
+  const suspicious = UNSAFE_PATH.test(pathPart);
+  const stable = byteIdentical && !suspicious;
+  return { ok: true, normalized: suspicious || !byteIdentical ? 1 : 0, stable: stable ? 1 : 0 };
+}
 
 /** Which rule bucket a hub path falls in; anything unknown is owner-only. */
 export function classifyPath(method, path) {
@@ -174,8 +204,15 @@ export function createClientBridge({
   async function request({ method = 'GET', path, body = undefined } = {}) {
     const verb = String(method).toUpperCase();
     const clean = String(path ?? '');
-    if (!clean.startsWith('/api/')) {
+    const resolution = resolveHubPath(clean);
+    if (!resolution.ok) {
       throw new ClientBridgeError('Only hub API paths are forwarded', 'invalid-path', 400);
+    }
+    // The path the shell classifies must be the path the hub receives: a dot
+    // segment or an encoded separator would classify as a mail read and arrive
+    // as pairing management.
+    if (pathStable(resolution.normalized, resolution.stable) !== 1) {
+      throw new ClientBridgeError('The client does not forward this request', 'client-refused', 403);
     }
     const pathKind = classifyPath(verb, clean);
     const methodKind = verb === 'GET' ? 0 : verb === 'POST' ? 1 : 2;

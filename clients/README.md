@@ -4,7 +4,7 @@ Paired desktop (Windows and macOS) and Android clients for Garden Hub chat. They
 share one page (`clients/shared/`) and one shell contract: the device token lives
 in the operating system's secure storage, never in the page, and the shell
 forwards only the routes the proven client rule allows
-(`tools/ghub-client-rules.ts`, 17 laws).
+(`tools/ghub-client-rules.ts`, 26 laws).
 
 There are no accounts, logins or passwords. Pair once with the single-use code
 the hub shows (it also renders as a QR image); the code expires in ten minutes

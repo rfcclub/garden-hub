@@ -548,9 +548,16 @@ libsecret on Linux, Android Keystore-backed `EncryptedSharedPreferences` on
 Android (`tools/ghub-secure-store.mjs`, `android/.../DeviceBridge.kt`). The page
 never receives the token: a redeem response is stripped of it before the page
 sees the body, and the shell forwards only the routes the proven client rule
-allows (owner-only pairing management is never forwarded). A public hub over
-plain HTTP is refused; https anywhere and plain HTTP only to a loopback or
-private-network host are allowed.
+allows (owner-only pairing management is never forwarded). The desktop host
+answers only its own page: the Host must name the address it listens on, an
+Origin when present must be exactly that origin, and a same-origin read without
+an Origin must carry the page's own `x-ghub-client` header, which a cross-site
+page cannot add without a CORS preflight. A hub path whose resolved form differs
+from the path the rule classified (a dot segment, a backslash, a fragment, a
+doubled slash or an encoded separator) is refused before it is forwarded, in
+both the desktop and the Android bridge. A public hub over plain HTTP is
+refused; https anywhere and plain HTTP only to a loopback or private-network
+host are allowed.
 
 Run the desktop client:
 
@@ -574,8 +581,10 @@ refused in `tests/fixtures/gdp/broken-chat-rules.ts` and
 `tests/fixtures/gdp/broken-mesh-rules.ts`. The server, pairing store, mail
 service and Mesh transport import those functions, so the proven code is the
 code that runs. The paired-client decisions live in `tools/ghub-client-rules.ts`
-(17 laws: which routes a shell forwards, that a token is never visible to the
-page, when a redeem stores the token, and which hub URLs are allowed), with a
+(26 laws: which routes a shell forwards, that a token is never visible to the
+page, when a redeem stores the token, which hub URLs are allowed, that a path
+whose resolved form differs is refused, and which requests the desktop host
+answers), with a
 broken variant refused in `tests/fixtures/gdp/broken-client-rules.ts`; the
 desktop and Android bridges mirror those proven functions.
 

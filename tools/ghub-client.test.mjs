@@ -310,10 +310,19 @@ function listen(host, socketPath) {
   });
 }
 
-function send(socketPath, path, { method = 'GET', headers = {}, body } = {}) {
+// The shell's own page marks every call with its client header; a cross-site
+// page cannot add it without a CORS preflight, which the host never answers.
+function send(socketPath, path, { method = 'GET', headers = {}, body, page = true } = {}) {
+  const baseHeaders = { host: '127.0.0.1:47830' };
+  if (page) baseHeaders['x-ghub-client'] = '1';
   return new Promise((resolve, reject) => {
     const req = request(
-      { socketPath, path, method, headers: { host: '127.0.0.1:47830', ...headers } },
+      {
+        socketPath,
+        path,
+        method,
+        headers: { ...baseHeaders, ...headers },
+      },
       (res) => {
         let data = '';
         res.setEncoding('utf8');
@@ -430,6 +439,119 @@ test('CLIENT-6: the desktop host serves the client page and proxies its hub call
   }
 });
 
+test('CLIENT-6b: the desktop host refuses cross-site reads, foreign hosts and unresolved paths', async () => {
+  const store = memoryStore(TOKEN);
+  const calls = [];
+  const fetchImpl = async (url, options = {}) => {
+    calls.push({ url: String(url), method: options.method ?? 'GET' });
+    return jsonResponse({ source: 'available', threads: [] });
+  };
+  const socketPath = join(makeTempDir('ghub-client-sock-'), 's');
+  const host = createDesktopHost({ hubUrl: 'http://127.0.0.1:47820', socketPath, store, fetchImpl });
+  await listen(host, socketPath);
+  try {
+    const origin = 'http://127.0.0.1:47830';
+
+    // A no-cors GET from another site carries no Origin and no client header:
+    // it must not be answered with the paired owner's mail.
+    const noHeader = await send(socketPath, '/api/hub/api/mail/threads', { page: false });
+    assert.equal(noHeader.status, 403);
+    assert.equal(JSON.parse(noHeader.body).reason, 'invalid-request');
+
+    // A foreign Origin is refused on GET as well as POST, and the accepted
+    // origin is the bound address, not the client-supplied Host header.
+    const foreignOrigin = await send(socketPath, '/api/hub/api/mail/threads', {
+      headers: { origin: 'https://evil.example' },
+    });
+    assert.equal(foreignOrigin.status, 403);
+    assert.equal(JSON.parse(foreignOrigin.body).reason, 'invalid-origin');
+    const rebound = await send(socketPath, '/api/hub/api/mail/threads', {
+      page: false, headers: { host: 'evil.example', origin: 'http://evil.example' },
+    });
+    assert.equal(rebound.status, 403);
+    assert.equal(JSON.parse(rebound.body).reason, 'invalid-origin');
+    const reboundHost = await send(socketPath, '/api/hub/api/mail/threads', { headers: { host: 'evil.example' } });
+    assert.equal(reboundHost.status, 403);
+    assert.equal(JSON.parse(reboundHost.body).reason, 'invalid-host');
+
+    // A write without an Origin is refused even with the page's client header.
+    const writeNoOrigin = await send(socketPath, '/api/hub/api/mail/messages', {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}',
+    });
+    assert.equal(writeNoOrigin.status, 403);
+    assert.equal(JSON.parse(writeNoOrigin.body).reason, 'invalid-origin');
+
+    // Nothing above reached the hub.
+    assert.equal(calls.length, 0);
+
+    // The shell's own page call still works.
+    const ok = await send(socketPath, '/api/hub/api/mail/threads', { headers: { origin } });
+    assert.equal(ok.status, 200);
+    assert.equal(calls.length, 1);
+
+    // A path that resolves to another route than the one it classifies as is
+    // refused before it is forwarded: dot segments, encoded dot segments,
+    // backslashes, doubled slashes, fragments and encoded separators.
+    for (const hostile of [
+      '/api/hub/api/mail/threads/../pairing/devices?x',
+      '/api/hub/api/mail/threads/%2e%2e/pairing/devices',
+      '/api/hub/api/mail/threads/x\\..\\..\\pairing\\devices?y',
+      '/api/hub/api/mail/threads/..%2f..%2fpairing%2fdevices',
+      '/api/hub/api/mail/threads//pairing/devices',
+      '/api/hub/api/mail/recipients%23',
+      '/api/hub/api/mail/threads/./x',
+    ]) {
+      const res = await send(socketPath, hostile, { headers: { origin } });
+      assert.equal(res.status, 403, `${hostile} must be refused`);
+      assert.equal(JSON.parse(res.body).reason, 'client-refused', `${hostile} is refused by the path rule`);
+    }
+    assert.equal(calls.length, 1, 'no hostile path reached the hub');
+
+    // An ordinary query and an encoded thread id still work.
+    const page = await send(socketPath, '/api/hub/api/mail/threads?limit=20', { headers: { origin } });
+    assert.equal(page.status, 200);
+    const thread = await send(socketPath, '/api/hub/api/mail/threads/thread%2E1', { headers: { origin } });
+    assert.equal(thread.status, 200);
+    assert.equal(calls.length, 3);
+  } finally {
+    await host.close();
+  }
+});
+
+test('CLIENT-6c: the bridge refuses a path that resolves to another route than it classifies as', async () => {
+  const calls = [];
+  const fetchImpl = async (url, options = {}) => {
+    calls.push({ url: String(url), method: options.method ?? 'GET' });
+    return jsonResponse({ source: 'available' });
+  };
+  const bridge = createClientBridge({ hubUrl: 'http://127.0.0.1:47820', store: memoryStore(TOKEN), fetchImpl });
+  for (const hostile of [
+    '/api/mail/threads/../pairing/devices',
+    '/api/mail/threads/%2e%2e/pairing/devices',
+    '/api/mail/threads/x\\..\\..\\pairing\\devices?y',
+    '/api/mail/threads/..%2f..%2fpairing%2fdevices',
+    '/api/mail/recipients#',
+    '/api/mail/threads//x',
+  ]) {
+    await assert.rejects(
+      () => bridge.request({ method: 'GET', path: hostile }),
+      (error) => error instanceof ClientBridgeError && error.reason === 'client-refused',
+      hostile,
+    );
+  }
+  await assert.rejects(
+    () => bridge.request({ method: 'POST', path: '/api/mail/messages/../pairing/code', body: {} }),
+    (error) => error.reason === 'client-refused',
+  );
+  assert.equal(calls.length, 0, 'no hostile path reached the hub');
+
+  // The routes the page really uses are still forwarded.
+  await bridge.request({ method: 'GET', path: '/api/mail/threads?limit=20' });
+  await bridge.request({ method: 'GET', path: '/api/mail/threads/thread%2E1' });
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0].url, 'http://127.0.0.1:47820/api/mail/threads?limit=20');
+});
+
 test('CLIENT-7: the desktop window uses the system window on macOS and an installed app window elsewhere', () => {
   const spawned = [];
   const spawnImpl = (command, args) => {
@@ -514,6 +636,24 @@ test('CLIENT-8: the Android client keeps its token in EncryptedSharedPreferences
   // The manifest allows the private network over cleartext only as the hub
   // URL rule allows; there is no broad usesCleartextTraffic flag.
   assert.equal(manifest.includes('usesCleartextTraffic="true"'), false);
+
+  // Blocking HttpURLConnection I/O never runs on the WebView/main thread: the
+  // bridge call is handed to a background executor and the reply is posted
+  // back through the reply proxy.
+  assert.match(activity, /Executors\.newSingleThreadExecutor\(\)/);
+  assert.match(activity, /worker\.execute\s*\{/);
+  assert.match(activity, /mainHandler\.post\s*\{\s*replyProxy\.postMessage/);
+  const listener = activity.slice(activity.indexOf('addWebMessageListener'));
+  const inline = listener.indexOf('val reply = handleMessage(data)');
+  const offloaded = listener.indexOf('worker.execute');
+  assert.ok(offloaded !== -1 && inline > offloaded,
+    'handleMessage runs inside the worker executor, never inline in the listener');
+
+  // The Android bridge resolves a path before judging it, like the desktop
+  // bridge: a dot segment cannot classify as mail and arrive as management.
+  assert.match(bridge, /private fun pathStable\(rawPath: String\): Boolean/);
+  assert.match(bridge, /if \(!pathStable\(path\)\) return false/);
+  assert.match(bridge, /UNSAFE_PATH/);
 });
 
 // ---------------------------------------------------------------------------

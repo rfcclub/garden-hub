@@ -88,7 +88,9 @@
       const payload = reply.body && typeof reply.body === 'object' ? reply.body : null;
       return { ok: status >= 200 && status < 300, status, body: payload };
     }
-    const init = { method, credentials: 'same-origin', headers: { accept: 'application/json' } };
+    // The shell's own page marks its calls with a header a cross-site page
+    // cannot add without a CORS preflight, which the shell never answers.
+    const init = { method, credentials: 'same-origin', headers: { accept: 'application/json', 'x-ghub-client': '1' } };
     if (body !== null) {
       init.headers['content-type'] = 'application/json';
       init.body = JSON.stringify(body);

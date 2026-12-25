@@ -71,8 +71,27 @@ class DeviceBridge(
 
     private fun token(): String? = prefs.getString(TOKEN_KEY, null)
 
+    /**
+     * Resolve a hub path the way the hub's URL parser will, and say whether the
+     * path the bridge classifies is the path that gets sent. A dot segment, a
+     * backslash, a fragment, a doubled slash or an encoded separator changes
+     * meaning when resolved: `/api/mail/threads/../pairing/devices` classifies
+     * as a mail read and arrives as pairing management. Mirrors the proven
+     * `pathStable` rule in tools/ghub-client-rules.ts.
+     */
+    private fun pathStable(rawPath: String): Boolean {
+        if (!rawPath.startsWith("/api/")) return false
+        val pathPart = rawPath.substringBefore('?')
+        if (UNSAFE_PATH.containsMatchIn(pathPart)) return false
+        val resolved = runCatching { URL(URL(PATH_BASE), rawPath) }.getOrNull() ?: return false
+        if ("${resolved.protocol}://${resolved.authority}" != PATH_BASE) return false
+        val rebuilt = resolved.path + (if (resolved.query == null) "" else "?${resolved.query}")
+        return rebuilt == rawPath
+    }
+
     /** May this request be forwarded? Mirrors the proven `proxyAllows` rule. */
     fun allows(method: String, path: String, hasToken: Boolean): Boolean {
+        if (!pathStable(path)) return false
         val clean = path.substringBefore('?')
         if (method == "POST" && clean == "/api/pairing/redeem") return true
         if (method == "GET" && READ_PATTERN.matches(clean)) return hasToken
@@ -166,6 +185,9 @@ class DeviceBridge(
 
     private companion object {
         const val TOKEN_KEY = "device-token"
+        const val PATH_BASE = "http://hub.invalid"
+        // Mirrors UNSAFE_PATH in tools/ghub-client.mjs.
+        val UNSAFE_PATH = Regex("\\\\|#|(^|/)\\.\\.?(/|$)|//|%(2f|5c)", RegexOption.IGNORE_CASE)
         val READ_PATTERN = Regex("^/api/mail/(peers|recipients|mesh|threads(/[^/]+)?|commands/[^/]+)$")
         val SEND_PATHS = setOf("/api/mail/messages", "/api/mail/mesh/sync")
     }

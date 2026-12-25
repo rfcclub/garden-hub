@@ -76,3 +76,50 @@ export function hubUrlAllowed(https: number, privateHost: number): number {
   if (privateHost >= 1) return 1
   return 0
 }
+
+// pathStable: may the shell forward a hub path as it classified it?
+//   normalized: 1 = the raw path carries a dot segment, a backslash, a fragment
+//               or an encoded separator, so its meaning changes when a URL
+//               parser resolves it.
+//   stable:     1 = the path a URL parser resolves is byte-identical to the raw
+//               path the shell classified.
+//   result:     1 = forward, 0 = refuse.
+// The shell classifies a path to decide whether the page may reach it, and then
+// the hub resolves that same path. `/api/mail/threads/../pairing/devices`
+// classifies as a mail read and arrives at the hub as pairing management, so
+// the path that is judged must be the path that is sent.
+// gdp: law changed_path_refused: result != 1 || normalized < 1
+// gdp: law unstable_path_refused: result != 1 || stable >= 1
+// gdp: law clean_path_forwarded: normalized >= 1 || stable < 1 || result == 1
+export function pathStable(normalized: number, stable: number): number {
+  if (normalized >= 1) return 0
+  if (stable < 1) return 0
+  return 1
+}
+
+// shellRequestAllowed: may the desktop shell answer this page request?
+//   originPresent: 1 = the request carries an Origin header.
+//   originMatches: 1 = that Origin is exactly the origin the shell listens on.
+//   clientHeader:  1 = the request carries the shell page's own client header,
+//                  which a cross-site page cannot add without a CORS preflight
+//                  (the shell never answers one).
+//   hostMatches:   1 = the Host header names the address the shell listens on
+//                  (a rebinding host does not).
+//   safeMethod:    1 = GET or HEAD, a method a browser sends without an Origin
+//                  header when the request is same-origin.
+//   result:        1 = answer, 0 = refuse.
+// A same-origin GET from the shell's own page carries no Origin header, so the
+// header and the host are what separate it from a cross-site no-cors GET. A
+// write always carries the Origin, so a write without one is never the page's.
+// gdp: law foreign_host_refused: result != 1 || hostMatches >= 1
+// gdp: law foreign_origin_refused: result != 1 || originPresent < 1 || originMatches >= 1
+// gdp: law write_needs_origin: result != 1 || originPresent >= 1 || safeMethod >= 1
+// gdp: law read_needs_client_header: result != 1 || originPresent >= 1 || safeMethod < 1 || clientHeader >= 1
+// gdp: law host_and_origin_allowed: hostMatches < 1 || originPresent < 1 || originMatches < 1 || result == 1
+// gdp: law host_and_client_header_allowed: hostMatches < 1 || originPresent >= 1 || safeMethod < 1 || clientHeader < 1 || result == 1
+export function shellRequestAllowed(originPresent: number, originMatches: number, clientHeader: number, hostMatches: number, safeMethod: number): number {
+  if (hostMatches < 1) return 0
+  if (originPresent >= 1) return originMatches >= 1 ? 1 : 0
+  if (safeMethod >= 1) return clientHeader >= 1 ? 1 : 0
+  return 0
+}

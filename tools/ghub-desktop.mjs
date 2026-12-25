@@ -26,6 +26,7 @@ import { spawn } from 'node:child_process';
 import { platform as osPlatform } from 'node:os';
 
 import { createClientBridge, ClientBridgeError } from './ghub-client.mjs';
+import { shellRequestAllowed } from './ghub-client-rules.ts';
 import { createSecureStore } from './ghub-secure-store.mjs';
 
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
@@ -78,10 +79,16 @@ function readBody(req) {
   });
 }
 
-function isLocalOrigin(origin, host) {
+function isShellOrigin(origin, expectedOrigin) {
   if (typeof origin !== 'string') return false;
-  return origin === `http://${host}`;
+  return origin === expectedOrigin;
 }
+
+// The page marks every shell call with this header. A same-origin GET omits
+// Origin, so the header is what separates the shell's own page from a
+// cross-site no-cors GET; a cross-site page cannot add it without a CORS
+// preflight, and this host never answers one.
+const CLIENT_HEADER = 'x-ghub-client';
 
 /**
  * The desktop client host: serves the client page on loopback and forwards its
@@ -103,6 +110,11 @@ export function createDesktopHost({
   fetchImpl = globalThis.fetch,
 } = {}) {
   const bridge = createClientBridge({ hubUrl, store, fetchImpl });
+  // The origin this host actually listens on. A Host header is chosen by the
+  // client, so comparing an Origin against it proves nothing; the authority
+  // comes from the bound address instead. Until the server is listening, the
+  // configured host and port are the authority.
+  let authority = `${host}:${port}`;
 
   const server = createServer(async (req, res) => {
     let url;
@@ -113,12 +125,31 @@ export function createDesktopHost({
       return;
     }
     const hostHeader = req.headers.host;
-
-    // A request with a foreign Origin is refused: this shell is same-origin only.
     const origin = req.headers.origin;
-    if (origin !== undefined && !isLocalOrigin(origin, hostHeader)) {
-      json(res, 403, { error: 'Forbidden', reason: 'invalid-origin' });
-      return;
+    const expectedOrigin = `http://${authority}`;
+
+    // Every shell API call comes from the shell's own page: the Host names the
+    // address this host listens on (a rebinding host does not), an Origin when
+    // present is exactly that origin (a cross-site GET or POST carries one),
+    // and a request without Origin carries the page's own client header.
+    if (url.pathname.startsWith('/api/')) {
+      const originPresent = origin !== undefined ? 1 : 0;
+      const originMatches = originPresent === 1 && isShellOrigin(origin, expectedOrigin) ? 1 : 0;
+      const clientHeader = req.headers[CLIENT_HEADER] !== undefined ? 1 : 0;
+      const hostMatches = typeof hostHeader === 'string'
+        && hostHeader.toLowerCase() === authority.toLowerCase() ? 1 : 0;
+      const safeMethod = req.method === 'GET' || req.method === 'HEAD' ? 1 : 0;
+      if (shellRequestAllowed(originPresent, originMatches, clientHeader, hostMatches, safeMethod) !== 1) {
+        // A foreign Origin and a write with no Origin are both refused as
+        // invalid-origin; a rebinding Host is invalid-host; a cross-site read
+        // (no Origin, no client header) is invalid-request.
+        const reason = (originPresent === 1 && originMatches !== 1) || (originPresent === 0 && safeMethod !== 1)
+          ? 'invalid-origin'
+          : hostMatches !== 1
+            ? 'invalid-host'
+            : 'invalid-request';
+        return json(res, 403, { error: 'Forbidden', reason });
+      }
     }
 
     if (url.pathname === '/api/client/status') {
@@ -128,21 +159,18 @@ export function createDesktopHost({
 
     if (url.pathname === '/api/client/unpair') {
       if (req.method !== 'POST') return json(res, 405, { error: 'Method not allowed' }, { Allow: 'POST' });
-      if (origin === undefined || !isLocalOrigin(origin, hostHeader)) {
-        return json(res, 403, { error: 'Forbidden', reason: 'invalid-origin' });
-      }
       bridge.forget();
       return json(res, 200, { source: 'available', paired: false });
     }
 
     // The page's hub calls: /api/hub/<hub path>. The bridge decides what may
-    // be forwarded and attaches the bearer token on the shell side.
-    if (url.pathname.startsWith('/api/hub/')) {
-      const hubPath = url.pathname.slice('/api/hub'.length) + (url.search || '');
+    // be forwarded and attaches the bearer token on the shell side. The raw
+    // request target is what the bridge judges, so a path that only becomes
+    // another route once resolved is refused rather than silently normalised.
+    const rawTarget = typeof req.url === 'string' ? req.url : '';
+    if (rawTarget.startsWith('/api/hub/')) {
+      const hubPath = rawTarget.slice('/api/hub'.length);
       const method = String(req.method ?? 'GET').toUpperCase();
-      if (method !== 'GET' && (origin === undefined || !isLocalOrigin(origin, hostHeader))) {
-        return json(res, 403, { error: 'Forbidden', reason: 'invalid-origin' });
-      }
       let body;
       if (method === 'POST') {
         let text;
@@ -195,8 +223,15 @@ export function createDesktopHost({
     listen() {
       return new Promise((resolve, reject) => {
         server.once('error', reject);
-        if (socketPath !== null) server.listen(socketPath, () => resolve(server.address()));
-        else server.listen(port, host, () => resolve(server.address()));
+        if (socketPath !== null) {
+          server.listen(socketPath, () => resolve(server.address()));
+          return;
+        }
+        server.listen(port, host, () => {
+          const address = server.address();
+          if (address && typeof address === 'object') authority = `${host}:${address.port}`;
+          resolve(address);
+        });
       });
     },
     close() {

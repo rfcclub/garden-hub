@@ -2,6 +2,8 @@ package com.anima.gardenhub
 
 import android.annotation.SuppressLint
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebView
@@ -11,6 +13,8 @@ import androidx.webkit.WebViewAssetLoader
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
 import org.json.JSONObject
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
 
 /**
  * Garden Hub chat for Android (#236).
@@ -26,6 +30,14 @@ import org.json.JSONObject
 class MainActivity : AppCompatActivity() {
     private lateinit var webView: WebView
     private lateinit var bridge: DeviceBridge
+
+    // DeviceBridge.handle does blocking HttpURLConnection I/O (15 s connect and
+    // read timeouts), so it never runs on the WebView/main thread: Android
+    // refuses network I/O there (NetworkOnMainThreadException / ANR) and a slow
+    // hub would freeze the page. One worker serialises the calls; the reply is
+    // posted back to the main thread with the request id it answers.
+    private val worker: ExecutorService = Executors.newSingleThreadExecutor()
+    private val mainHandler = Handler(Looper.getMainLooper())
 
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -66,8 +78,10 @@ class MainActivity : AppCompatActivity() {
             ) { _, message, _, isMainFrame, replyProxy ->
                 if (!isMainFrame) return@addWebMessageListener
                 val data = message.data ?: return@addWebMessageListener
-                val reply = handleMessage(data)
-                replyProxy.postMessage(reply.toString())
+                worker.execute {
+                    val reply = handleMessage(data)
+                    mainHandler.post { replyProxy.postMessage(reply.toString()) }
+                }
             }
         }
 
@@ -91,6 +105,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        worker.shutdownNow()
         webView.destroy()
         super.onDestroy()
     }
