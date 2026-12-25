@@ -1,0 +1,125 @@
+// The decision rules of the paired-device client shells (#236). The desktop
+// shell (tools/ghub-desktop.mjs) and the mobile shell hold the device token in
+// the operating system's secure storage and never hand it to the page they
+// display, so every request the page makes is judged here before it is
+// forwarded to the hub, and every response is judged before the page sees it.
+// ghub-desktop.mjs imports these functions, so the code gdp-wired proves is
+// the code that runs (Node 24+ strips the types).
+//
+// Every flag argument: >= 1 means true. result: 1 = yes, 0 = no.
+
+// proxyAllows: may the shell forward this page request to the hub?
+//   method:    0 = GET, 1 = POST.
+//   pathKind:  0 = mail read (GET /api/mail/...), 1 = mail send or Mesh sync
+//              (POST /api/mail/messages, POST /api/mail/mesh/sync),
+//              2 = pairing redeem (POST /api/pairing/redeem), 3 = anything else
+//              (pairing code issue, device list/revoke, other routes).
+//   hasToken:  1 = the shell holds a stored, unrevoked device token.
+//   result:    1 = forward, 0 = refuse.
+// The shell never holds the owner credential, so owner-only pairing management
+// is never forwarded; redeem is the one route that needs no token, because the
+// pairing code is the credential and the shell stores the token it returns.
+// gdp: law redeem_needs_no_token: pathKind != 2 || method != 1 || result == 1
+// gdp: law mail_read_needs_token: pathKind != 0 || result == 0 || hasToken >= 1
+// gdp: law mail_send_needs_token: pathKind != 1 || result == 0 || hasToken >= 1
+// gdp: law management_never_forwarded: pathKind != 3 || result == 0
+// gdp: law only_known_routes_forwarded: result != 1 || pathKind <= 2
+// gdp: law get_never_sends: method != 0 || result == 0 || pathKind == 0
+// gdp: law post_never_reads: pathKind != 0 || method == 0 || result == 0
+// gdp: law token_needed_for_mail: pathKind > 1 || hasToken >= 1 || result == 0
+export function proxyAllows(method: number, pathKind: number, hasToken: number): number {
+  if (pathKind === 2) return method === 1 ? 1 : 0
+  if (pathKind === 0) return method === 0 && hasToken >= 1 ? 1 : 0
+  if (pathKind === 1) return method === 1 && hasToken >= 1 ? 1 : 0
+  return 0
+}
+
+// tokenVisible: may this response body be handed to the page as it arrived?
+//   bodyHasToken: 1 = the response carries a device token (a successful redeem).
+//   result:       1 = the page may see the body, 0 = the shell must strip the
+//                 token and keep it in secure storage before showing anything.
+// gdp: law token_never_visible: result != 1 || bodyHasToken < 1
+// gdp: law clean_body_visible: bodyHasToken >= 1 || result == 1
+export function tokenVisible(bodyHasToken: number): number {
+  if (bodyHasToken >= 1) return 0
+  return 1
+}
+
+// storeDecision: what the shell does with a redeem response's token.
+//   status:    0 = redeem refused, 1 = redeem succeeded.
+//   hasToken:  1 = the body carries a usable device token.
+//   result:    0 = nothing stored, 1 = store the token in secure storage.
+// A refused redeem stores nothing, and a success without a token stores nothing.
+// gdp: law only_success_stores: result != 1 || status >= 1
+// gdp: law only_token_stores: result != 1 || hasToken >= 1
+// gdp: law success_stores: status < 1 || hasToken < 1 || result == 1
+export function storeDecision(status: number, hasToken: number): number {
+  if (status >= 1 && hasToken >= 1) return 1
+  return 0
+}
+
+// hubUrlAllowed: may the client talk to this hub URL?
+//   https:        1 = the URL uses https.
+//   privateHost:  1 = the host is loopback or a private-network address
+//                 (127.0.0.0/8, 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16,
+//                 ::1, fc00::/7, or a bare single-label host name).
+//   result:       1 = allow, 0 = refuse.
+// The hub's default listener is loopback over plain HTTP; a private-network
+// listener is the owner's decision. A public host over plain HTTP is refused,
+// because the device token would travel in the clear across the internet.
+// gdp: law https_always_allowed: https < 1 || result == 1
+// gdp: law plain_http_needs_private_host: result != 1 || https >= 1 || privateHost >= 1
+// gdp: law private_http_allowed: https >= 1 || privateHost < 1 || result == 1
+// gdp: law public_plain_refused: https >= 1 || privateHost >= 1 || result == 0
+export function hubUrlAllowed(https: number, privateHost: number): number {
+  if (https >= 1) return 1
+  if (privateHost >= 1) return 1
+  return 0
+}
+
+// pathStable: may the shell forward a hub path as it classified it?
+//   normalized: 1 = the raw path carries a dot segment, a backslash, a fragment
+//               or an encoded separator, so its meaning changes when a URL
+//               parser resolves it.
+//   stable:     1 = the path a URL parser resolves is byte-identical to the raw
+//               path the shell classified.
+//   result:     1 = forward, 0 = refuse.
+// The shell classifies a path to decide whether the page may reach it, and then
+// the hub resolves that same path. `/api/mail/threads/../pairing/devices`
+// classifies as a mail read and arrives at the hub as pairing management, so
+// the path that is judged must be the path that is sent.
+// gdp: law changed_path_refused: result != 1 || normalized < 1
+// gdp: law unstable_path_refused: result != 1 || stable >= 1
+// gdp: law clean_path_forwarded: normalized >= 1 || stable < 1 || result == 1
+export function pathStable(normalized: number, stable: number): number {
+  if (normalized >= 1) return 0
+  if (stable < 1) return 0
+  return 1
+}
+
+// shellRequestAllowed: may the desktop shell answer this page request?
+//   originPresent: 1 = the request carries an Origin header.
+//   originMatches: 1 = that Origin is exactly the origin the shell listens on.
+//   clientHeader:  1 = the request carries the shell page's own client header,
+//                  which a cross-site page cannot add without a CORS preflight
+//                  (the shell never answers one).
+//   hostMatches:   1 = the Host header names the address the shell listens on
+//                  (a rebinding host does not).
+//   safeMethod:    1 = GET or HEAD, a method a browser sends without an Origin
+//                  header when the request is same-origin.
+//   result:        1 = answer, 0 = refuse.
+// A same-origin GET from the shell's own page carries no Origin header, so the
+// header and the host are what separate it from a cross-site no-cors GET. A
+// write always carries the Origin, so a write without one is never the page's.
+// gdp: law foreign_host_refused: result != 1 || hostMatches >= 1
+// gdp: law foreign_origin_refused: result != 1 || originPresent < 1 || originMatches >= 1
+// gdp: law write_needs_origin: result != 1 || originPresent >= 1 || safeMethod >= 1
+// gdp: law read_needs_client_header: result != 1 || originPresent >= 1 || safeMethod < 1 || clientHeader >= 1
+// gdp: law host_and_origin_allowed: hostMatches < 1 || originPresent < 1 || originMatches < 1 || result == 1
+// gdp: law host_and_client_header_allowed: hostMatches < 1 || originPresent >= 1 || safeMethod < 1 || clientHeader < 1 || result == 1
+export function shellRequestAllowed(originPresent: number, originMatches: number, clientHeader: number, hostMatches: number, safeMethod: number): number {
+  if (hostMatches < 1) return 0
+  if (originPresent >= 1) return originMatches >= 1 ? 1 : 0
+  if (safeMethod >= 1) return clientHeader >= 1 ? 1 : 0
+  return 0
+}

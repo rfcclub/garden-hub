@@ -41,3 +41,15 @@ scenarios:
   - scenario: inbound-mesh-evidence-is-authenticated-unverified-frame-is-refused
     test: tests/colony-chat-236/colony-chat-236/orca.test.ts
     assertion: 'CHAT-236 mesh-unverified-frame'
+  - scenario: a-desktop-client-runs-on-windows-and-macos-from-one-source-desktop-client-pairs-and-sends
+    test: tests/colony-chat-236/colony-chat-236/orca.test.ts
+    assertion: 'CHAT-236 desktop-client-pairs'
+  - scenario: a-desktop-client-runs-on-windows-and-macos-from-one-source-desktop-client-refuses-owner-only-routes
+    test: tests/colony-chat-236/colony-chat-236/orca.test.ts
+    assertion: 'CHAT-236 desktop-client-refuses-owner-routes'
+  - scenario: an-android-client-is-a-first-class-client-android-client-keeps-the-token-encrypted
+    test: tests/colony-chat-236/colony-chat-236/orca.test.ts
+    assertion: 'CHAT-236 android-client-token-encrypted'
+  - scenario: a-client-talks-only-to-a-private-or-secure-hub-public-plain-http-hub-refused
+    test: tests/colony-chat-236/colony-chat-236/orca.test.ts
+    assertion: 'CHAT-236 public-plain-http-hub-refused'

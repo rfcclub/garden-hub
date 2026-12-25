@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+    <!-- The app talks only to the hub URL the owner configures, which is
+         normally a private-network address served over plain HTTP (the hub's
+         default listener is loopback-only; a private-network listener is
+         protected by the network's own access rules, as the issue states).
+         The device token is the app's only credential and travels only to
+         that URL. -->
+    <base-config cleartextTrafficPermitted="true" />
+</network-security-config>

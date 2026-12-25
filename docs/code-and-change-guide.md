@@ -46,6 +46,14 @@ merge pull requests.
   agent's sidecar), sending through the existing Mesh, reading the conversation's
   recorded delivery events and the hub's own inbox, and the gdp-wired-proven
   `meshStage` rule that decides which stage those events support.
+- [`tools/ghub-client.mjs`](../tools/ghub-client.mjs), [`tools/ghub-desktop.mjs`](../tools/ghub-desktop.mjs),
+  [`tools/ghub-secure-store.mjs`](../tools/ghub-secure-store.mjs) and
+  [`tools/ghub-client-rules.ts`](../tools/ghub-client-rules.ts), with the shared
+  client page in [`clients/shared/`](../clients/shared/) and the Android app in
+  [`android/`](../android/): the paired desktop (Windows and macOS) and Android
+  clients. The shell bridge keeps the device token in operating-system secure
+  storage and forwards only the routes the gdp-wired-proven `proxyAllows` rule
+  allows; the page never receives the token.
 - [`tools/ghub-transport.mjs`](../tools/ghub-transport.mjs) and
   [`tools/ghub-transport-host.mjs`](../tools/ghub-transport-host.mjs),
   [`ghub-transport-acp.mjs`](../tools/ghub-transport-acp.mjs),
