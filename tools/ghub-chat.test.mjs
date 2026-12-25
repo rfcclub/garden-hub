@@ -5,6 +5,7 @@
 // with gdp-wired; these tests drive the real functions the server imports.
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { request } from 'node:http';
 import { tmpdir } from 'node:os';
@@ -12,14 +13,15 @@ import { join } from 'node:path';
 import { JSDOM, VirtualConsole } from 'jsdom';
 
 import {
-  createDashboardMail, COLONY_RECIPIENT, UNAVAILABLE_DELIVERY_STATES,
+  createDashboardMail, COLONY_RECIPIENT, DashboardMailError, UNAVAILABLE_DELIVERY_STATES,
 } from './ghub-dashboard-mail.mjs';
 import { createDashboardServer } from './ghub-dashboard.mjs';
 import {
   createPairingStore, PAIRING_CODE_TTL_SECONDS, DEFAULT_WRONG_CODE_LIMIT,
 } from './ghub-pairing.mjs';
 import {
-  deliveryLevel, deviceUsable, fanoutCount, pairingAttemptAllowed, pairingRedeems,
+  chatAccess, deliveryLevel, deviceUsable, fanoutCommand, fanoutCount,
+  pairingAttemptAllowed, pairingRedeems,
 } from './ghub-chat-rules.ts';
 import { formatBits, qrMaskOf, qrMatrix, qrSvg, reedSolomonRemainder } from './ghub-qr.mjs';
 
@@ -617,6 +619,332 @@ test('CHAT-12: a fan-out over HTTP returns a result per recipient', async () => 
   } finally {
     await running.close();
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 5b. Fan-out idempotency (#236 review): a command id holds one command-level
+// snapshot, so a changed group or expanded recipient set is refused before any
+// send, a partial retry sends only what is missing, and concurrent replays
+// send once.
+// ---------------------------------------------------------------------------
+
+test('CHAT-13: a fan-out command id keeps one command-level payload and recipient snapshot', async () => {
+  const dir = makeTempDir();
+  try {
+    const mail = createDashboardMail({
+      mailDir: dir, actor: 'owner', peers: ['codex', 'claude', 'reviewer'], now: makeClock(),
+    });
+
+    // The command-level rule itself: a fresh command sends, a replay with the
+    // same payload replays, and a changed payload or recipient set is refused.
+    assert.equal(fanoutCommand(0, 1), 1, 'fresh command sends');
+    assert.equal(fanoutCommand(1, 1), 2, 'same payload replays the stored result');
+    assert.equal(fanoutCommand(1, 0), 0, 'changed payload or recipient set is refused');
+    for (const claimed of [0, 1, 2]) {
+      for (const same of [0, 1, 2]) {
+        const verdict = fanoutCommand(claimed, same);
+        if (claimed < 1) assert.equal(verdict, 1);
+        else if (same < 1) assert.equal(verdict, 0);
+        else assert.equal(verdict, 2);
+      }
+    }
+
+    const first = await mail.sendMessage({
+      commandId: 'cmd-fanout-snapshot', to: ['codex', 'claude'], body: 'stand-up',
+    });
+    assert.equal(first.duplicate, false);
+    assert.equal(first.results.length, 2);
+    const threadsAfterFirst = mail.listThreads({}).threads.length;
+    assert.equal(threadsAfterFirst, 2);
+
+    // Same command id, same payload and recipient set: a replay that sends nothing.
+    const replay = await mail.sendMessage({
+      commandId: 'cmd-fanout-snapshot', to: ['claude', 'codex'], body: 'stand-up',
+    });
+    assert.equal(replay.duplicate, true);
+    assert.equal(replay.results.length, 2);
+    assert.equal(mail.listThreads({}).threads.length, 2, 'a replay creates no new message');
+
+    // Same command id, expanded recipient set: refused before anything is sent.
+    await assert.rejects(
+      () => mail.sendMessage({
+        commandId: 'cmd-fanout-snapshot', to: ['codex', 'claude', 'reviewer'], body: 'stand-up',
+      }),
+      (error) => error instanceof DashboardMailError && error.status === 409 && error.reason === 'command-id-conflict',
+    );
+    assert.equal(mail.listThreads({}).threads.length, 2, 'a changed group creates no new message');
+
+    // Same command id, changed body: refused.
+    await assert.rejects(
+      () => mail.sendMessage({
+        commandId: 'cmd-fanout-snapshot', to: ['codex', 'claude'], body: 'different body',
+      }),
+      (error) => error instanceof DashboardMailError && error.status === 409 && error.reason === 'command-id-conflict',
+    );
+
+    // A command id already used for a single message cannot be reused for a fan-out.
+    await mail.sendMessage({ commandId: 'cmd-single-then-group', to: 'codex', body: 'one' });
+    await assert.rejects(
+      () => mail.sendMessage({ commandId: 'cmd-single-then-group', to: ['codex', 'claude'], body: 'one' }),
+      (error) => error instanceof DashboardMailError && error.status === 409 && error.reason === 'command-id-conflict',
+    );
+    // And a fan-out command id cannot be reused for a single message.
+    await assert.rejects(
+      () => mail.sendMessage({ commandId: 'cmd-fanout-snapshot', to: 'codex', body: 'stand-up' }),
+      (error) => error instanceof DashboardMailError && error.status === 409 && error.reason === 'command-id-conflict',
+    );
+    assert.equal(mail.listThreads({}).threads.length, 3, 'only the single message was added');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('CHAT-14: a partial fan-out retry sends only the recipient that was not recorded', async () => {
+  const dir = makeTempDir();
+  try {
+    const mail = createDashboardMail({
+      mailDir: dir, actor: 'owner', peers: ['codex', 'claude'], now: makeClock(),
+    });
+
+    const first = await mail.sendMessage({
+      commandId: 'cmd-partial', to: ['codex', 'claude'], body: 'partial delivery',
+    });
+    assert.equal(first.duplicate, false);
+    assert.equal(first.results.filter((entry) => entry.ok).length, 2);
+    assert.equal(mail.listThreads({}).threads.length, 2);
+
+    // Simulate a crash between the two recipient writes: codex is recorded and
+    // delivered, claude is neither recorded in the command snapshot nor stored.
+    const ledgerFile = join(dir, 'owner-mail-receipts.json');
+    const ledger = JSON.parse(readFileSync(ledgerFile, 'utf8'));
+    const claudeMessageId = first.results.find((entry) => entry.to === 'claude').receipt.outcome.message_id;
+    delete ledger.entries['cmd-partial'].results.claude;
+    delete ledger.entries['cmd-partial\u0000claude'];
+    writeFileSync(ledgerFile, `${JSON.stringify(ledger)}\n`, 'utf8');
+    rmSync(join(dir, 'messages', `${claudeMessageId}.json`));
+    assert.equal(mail.listThreads({}).threads.length, 1, 'only codex was stored before the crash');
+
+    // The retry with the same command id and payload sends only claude: the
+    // recorded recipient is reused and never sent twice.
+    const retry = await mail.sendMessage({
+      commandId: 'cmd-partial', to: ['codex', 'claude'], body: 'partial delivery',
+    });
+    assert.equal(retry.duplicate, true);
+    assert.equal(retry.results.length, 2);
+    assert.ok(retry.results.every((entry) => entry.ok), 'the retry completes the missing recipient');
+    assert.equal(
+      retry.results.find((entry) => entry.to === 'codex').receipt.outcome.message_id,
+      first.results.find((entry) => entry.to === 'codex').receipt.outcome.message_id,
+      'the recorded recipient keeps its original message',
+    );
+    const threads = mail.listThreads({}).threads;
+    const codexThread = threads.filter((thread) => thread.peer === 'codex');
+    assert.equal(codexThread.length, 1, 'codex received exactly one message across both attempts');
+    assert.equal(codexThread[0].message_count, 1);
+    const claudeThread = threads.filter((thread) => thread.peer === 'claude');
+    assert.equal(claudeThread.length, 1, 'claude received its one message on the retry');
+    assert.equal(claudeThread[0].message_count, 1);
+    assert.equal(threads.length, 2);
+
+    // A third replay sends nothing at all.
+    const replay = await mail.sendMessage({
+      commandId: 'cmd-partial', to: ['codex', 'claude'], body: 'partial delivery',
+    });
+    assert.equal(replay.duplicate, true);
+    assert.equal(mail.listThreads({}).threads.length, 2);
+    assert.equal(
+      mail.listThreads({}).threads.find((thread) => thread.peer === 'codex').message_count,
+      1,
+      'a full replay never resends a recorded recipient',
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('CHAT-15: concurrent replays of one fan-out send once and share the result', async () => {
+  const dir = makeTempDir();
+  try {
+    const mail = createDashboardMail({
+      mailDir: dir, actor: 'owner', peers: ['codex', 'claude'], now: makeClock(),
+    });
+
+    const [first, second] = await Promise.all([
+      mail.sendMessage({ commandId: 'cmd-concurrent', to: ['codex', 'claude'], body: 'once' }),
+      mail.sendMessage({ commandId: 'cmd-concurrent', to: ['codex', 'claude'], body: 'once' }),
+    ]);
+    assert.equal(first.id, second.id);
+    assert.equal(second.duplicate, true);
+    assert.equal(mail.listThreads({}).threads.length, 2, 'two recipients, two messages, never four');
+
+    // A concurrent replay with a different recipient set is refused.
+    const other = mail.sendMessage({ commandId: 'cmd-concurrent-2', to: ['codex', 'claude'], body: 'twice' });
+    await assert.rejects(
+      () => mail.sendMessage({ commandId: 'cmd-concurrent-2', to: ['codex'], body: 'twice' }),
+      (error) => error instanceof DashboardMailError && error.status === 409 && error.reason === 'command-id-conflict',
+    );
+    await other;
+    assert.equal(mail.listThreads({}).threads.length, 4);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 5c. Chat authentication (#236 review): the default no-token web view, a
+// revoked or invalid bearer, and a valid native client with no Origin.
+// ---------------------------------------------------------------------------
+
+test('CHAT-16: chat access follows the proven rule: valid credentials in, invalid credentials refused', async () => {
+  // The rule itself.
+  assert.equal(chatAccess(1, 0, 0, 0), 1, 'a valid device token authenticates');
+  assert.equal(chatAccess(0, 1, 0, 0), 1, 'a valid session authenticates');
+  assert.equal(chatAccess(0, 0, 0, 1), 1, 'the no-token web view is open');
+  assert.equal(chatAccess(0, 0, 1, 1), 0, 'an invalid credential is refused even when the web view is open');
+  assert.equal(chatAccess(0, 0, 0, 0), 0, 'anonymous is refused without the web view');
+  assert.equal(chatAccess(1, 0, 1, 0), 1, 'a valid credential wins over a failed one');
+
+  const dir = makeTempDir();
+  const pairingDir = makeTempDir('ghub-chat-pairing-');
+  const token = 'test-chat-owner-token-secret-xyz';
+  try {
+    // Default no-token web view on a private network.
+    const on = await startUnix({
+      eventsDir: dir, sessionToken: token, mailDir: dir, mailActor: 'owner', mailPeers: ['codex'],
+      pairingDir,
+      allowedHosts: ['hub.lan:47820'], allowedOrigins: ['https://hub.lan:47820'],
+    });
+    try {
+      const { socketPath } = on;
+      const host = { host: 'hub.lan:47820' };
+      const webPost = { ...host, origin: 'https://hub.lan:47820', 'content-type': 'application/json' };
+
+      // 1. Default: no credential at all uses the private-network web view.
+      const anonymousRead = await sendUnix(socketPath, '/api/mail/peers', { headers: host });
+      assert.equal(anonymousRead.status, 200);
+      const anonymousPost = await sendUnix(socketPath, '/api/mail/messages', {
+        method: 'POST', headers: webPost,
+        body: JSON.stringify({ commandId: 'cmd-web-default', to: 'codex', body: 'web view' }),
+      });
+      assert.equal(anonymousPost.status, 200);
+
+      // 2. An invalid bearer is refused, not treated as anonymous.
+      const badBearer = await sendUnix(socketPath, '/api/mail/peers', {
+        headers: { ...host, authorization: 'Bearer not-a-real-token-at-all-000000' },
+      });
+      assert.equal(badBearer.status, 401);
+      assert.equal(jsonOf(badBearer).reason, 'invalid-credentials');
+
+      // 3. A malformed authorization header is also an invalid credential.
+      const malformed = await sendUnix(socketPath, '/api/mail/peers', {
+        headers: { ...host, authorization: 'Bearer' },
+      });
+      assert.equal(malformed.status, 401);
+      assert.equal(jsonOf(malformed).reason, 'invalid-credentials');
+
+      // 4. An invalid bearer on a POST is refused too, even with the right Origin.
+      const badBearerPost = await sendUnix(socketPath, '/api/mail/messages', {
+        method: 'POST', headers: { ...webPost, authorization: 'Bearer not-a-real-token-at-all-000000' },
+        body: JSON.stringify({ commandId: 'cmd-web-bad-bearer', to: 'codex', body: 'nope' }),
+      });
+      assert.equal(badBearerPost.status, 401);
+      assert.equal(jsonOf(badBearerPost).reason, 'invalid-credentials');
+
+      // 5. Pairing management is owner-only: an invalid bearer is refused.
+      const badPairing = await sendUnix(socketPath, '/api/pairing/devices', {
+        headers: { ...host, authorization: 'Bearer not-a-real-token-at-all-000000' },
+      });
+      assert.equal(badPairing.status, 401);
+      assert.equal(jsonOf(badPairing).reason, 'invalid-credentials');
+
+      // 6. A valid native request: a paired device token, no browser Origin.
+      const issued = await sendUnix(socketPath, '/api/pairing/code', {
+        method: 'POST', headers: { ...host, authorization: `Bearer ${token}`, origin: 'https://hub.lan:47820' },
+        body: '{}',
+      });
+      assert.equal(issued.status, 200);
+      const redeemed = await sendUnix(socketPath, '/api/pairing/redeem', {
+        method: 'POST', headers: { ...host, origin: 'https://hub.lan:47820' },
+        body: JSON.stringify({ code: jsonOf(issued).code, label: 'Native desktop' }),
+      });
+      assert.equal(redeemed.status, 200);
+      const deviceToken = jsonOf(redeemed).token;
+
+      // A native client sends no Origin and still reads and sends.
+      const nativeRead = await sendUnix(socketPath, '/api/mail/recipients', {
+        headers: { ...host, authorization: `Bearer ${deviceToken}` },
+      });
+      assert.equal(nativeRead.status, 200);
+      const nativePost = await sendUnix(socketPath, '/api/mail/messages', {
+        method: 'POST',
+        headers: { ...host, authorization: `Bearer ${deviceToken}`, 'content-type': 'application/json' },
+        body: JSON.stringify({ commandId: 'cmd-native-1', to: 'codex', body: 'from the native client' }),
+      });
+      assert.equal(nativePost.status, 200);
+      assert.equal(jsonOf(nativePost).receipt.outcome.stage, 'accepted');
+
+      // A hostile Origin is refused even with a valid device token.
+      const hostile = await sendUnix(socketPath, '/api/mail/messages', {
+        method: 'POST',
+        headers: {
+          ...host, authorization: `Bearer ${deviceToken}`, origin: 'https://evil.example',
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({ commandId: 'cmd-native-hostile', to: 'codex', body: 'cross-site' }),
+      });
+      assert.equal(hostile.status, 403);
+      assert.equal(jsonOf(hostile).reason, 'invalid-origin');
+
+      // A POST with no Origin and no device token is still refused: a web POST
+      // needs the exact Origin, and an anonymous native POST has no credential.
+      const noOriginNoToken = await sendUnix(socketPath, '/api/mail/messages', {
+        method: 'POST', headers: { ...host, 'content-type': 'application/json' },
+        body: JSON.stringify({ commandId: 'cmd-no-origin-native', to: 'codex', body: 'who' }),
+      });
+      assert.equal(noOriginNoToken.status, 403);
+      assert.equal(jsonOf(noOriginNoToken).reason, 'invalid-origin');
+
+      // 7. Revoking the device stops it at once: the token is now an invalid
+      // credential, refused rather than falling back to the open web view.
+      const listed = await sendUnix(socketPath, '/api/pairing/devices', {
+        headers: { ...host, authorization: `Bearer ${token}` },
+      });
+      const device = jsonOf(listed).devices.find((entry) => entry.label === 'Native desktop');
+      const revoked = await sendUnix(socketPath, `/api/pairing/devices/${encodeURIComponent(device.id)}`, {
+        method: 'DELETE', headers: { ...host, authorization: `Bearer ${token}`, origin: 'https://hub.lan:47820' },
+      });
+      assert.equal(revoked.status, 200);
+      const afterRevoke = await sendUnix(socketPath, '/api/mail/peers', {
+        headers: { ...host, authorization: `Bearer ${deviceToken}` },
+      });
+      assert.equal(afterRevoke.status, 401);
+      assert.equal(jsonOf(afterRevoke).reason, 'invalid-credentials');
+    } finally {
+      await on.close();
+    }
+
+    // The no-token web view turned off: no credential is refused as missing.
+    const off = await startUnix({
+      eventsDir: dir, sessionToken: token, mailDir: dir, mailActor: 'owner', mailPeers: ['codex'],
+      pairingDir, chatNoTokenWeb: false,
+      allowedHosts: ['hub.lan:47820'], allowedOrigins: ['https://hub.lan:47820'],
+    });
+    try {
+      const missing = await sendUnix(off.socketPath, '/api/mail/peers', { headers: { host: 'hub.lan:47820' } });
+      assert.equal(missing.status, 401);
+      assert.equal(jsonOf(missing).reason, 'missing-session');
+      const invalid = await sendUnix(off.socketPath, '/api/mail/peers', {
+        headers: { host: 'hub.lan:47820', authorization: 'Bearer not-a-real-token-at-all-000000' },
+      });
+      assert.equal(invalid.status, 401);
+      assert.equal(jsonOf(invalid).reason, 'invalid-credentials');
+    } finally {
+      await off.close();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(pairingDir, { recursive: true, force: true });
   }
 });
 

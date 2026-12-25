@@ -52,6 +52,7 @@ import { readBody as readTransportBody } from './ghub-assignment-api.mjs';
 import { createDashboardMail, DashboardMailError } from './ghub-dashboard-mail.mjs';
 import { createPairingStore } from './ghub-pairing.mjs';
 import { qrSvg } from './ghub-qr.mjs';
+import { chatAccess } from './ghub-chat-rules.ts';
 import { createHarnessTransport } from './ghub-transport-harness.mjs';
 import { LAYOUT_SOURCES, createLayoutStore } from './ghub-workspace-layouts.mjs';
 import { TransportError } from './ghub-transport.mjs';
@@ -1754,13 +1755,18 @@ export function createDashboardServer(options = {}) {
   }
   // Pairing and device management need the owner: the dashboard session token,
   // a session cookie, or the no-token private-network web view when enabled.
+  // A credential that was presented and did not authenticate is never treated
+  // as anonymous: it is refused with 401 invalid-credentials even when the
+  // no-token web view is on (chatAccess).
   function ownerRequest(req) {
     const cookieResult = verifySessionCookie(req);
     if (cookieResult.ok) return { ok: true, via: 'session' };
     if (cookieResult.reason !== 'missing-session') return { ok: false, status: cookieResult.status, reason: cookieResult.reason };
     if (tokenMatches(req.headers.authorization, sessionToken)) return { ok: true, via: 'token' };
-    if (resolvedChatNoTokenWeb && remoteAuthEnabled) return { ok: true, via: 'private-network' };
-    return { ok: false, status: 401, reason: 'missing-session' };
+    const hasAuthHeader = typeof req.headers.authorization === 'string' && req.headers.authorization !== '';
+    const allowed = chatAccess(0, 0, hasAuthHeader ? 1 : 0, resolvedChatNoTokenWeb && remoteAuthEnabled ? 1 : 0);
+    if (allowed === 1) return { ok: true, via: 'private-network' };
+    return { ok: false, status: 401, reason: hasAuthHeader ? 'invalid-credentials' : 'missing-session' };
   }
 
   async function readJsonObject(req) {
@@ -1889,42 +1895,48 @@ export function createDashboardServer(options = {}) {
   }
 
   async function handleMailRequest(req, res, url, host, originHeader) {
-    if (req.method === 'POST' && url.pathname === '/api/mail/messages') {
-      if (originHeader === undefined || !isAllowedOrigin(originHeader, host, { requireHostMatch: true })) {
-        return json(res, 403, { error: 'Forbidden', reason: 'invalid-origin' });
-      }
-    } else if (originHeader !== undefined && !isAllowedOrigin(originHeader, host, { requireHostMatch: true })) {
+    // Who may use chat (#236). A paired desktop or mobile device presents its
+    // own bearer token; the web view reached over the private network needs no
+    // token when the owner turns that on, because the private network's access
+    // rules decide who reaches the port. The decision itself is the proven
+    // chatAccess rule: a valid credential is accepted, an explicitly presented
+    // credential that failed is refused (even when the no-token web view is
+    // on), and only a request with no credential at all falls back to the
+    // web view's setting.
+    const hasAuthHeader = typeof req.headers.authorization === 'string' && req.headers.authorization !== '';
+    const device = pairing === null ? null : deviceFromRequest(req);
+    const cookieResult = verifySessionCookie(req);
+    const sessionOk = cookieResult.ok || tokenMatches(req.headers.authorization, sessionToken);
+    const cookieBroken = !cookieResult.ok && cookieResult.reason !== 'missing-session';
+    const invalidCredential = !device && !sessionOk && (hasAuthHeader || cookieBroken);
+    const webAllowed = resolvedChatNoTokenWeb && remoteAuthEnabled;
+
+    // A native client sends no browser Origin; a valid paired device token is
+    // accepted without one, while a hostile Origin is refused for every
+    // request. A web POST still needs the exact Origin, so a cross-site form
+    // post cannot ride a cookie.
+    if (originHeader !== undefined && !isAllowedOrigin(originHeader, host, { requireHostMatch: true })) {
+      return json(res, 403, { error: 'Forbidden', reason: 'invalid-origin' });
+    }
+    if (req.method === 'POST' && url.pathname === '/api/mail/messages' && originHeader === undefined && device === null) {
       return json(res, 403, { error: 'Forbidden', reason: 'invalid-origin' });
     }
 
-    // Who may use chat (#236). A paired desktop or mobile device presents its
-    // own token; the web view reached over the private network needs no token
-    // when the owner turns that on, because the private network's access rules
-    // decide who reaches the port. Cross-site requests were refused above.
-    const device = pairing === null ? null : deviceFromRequest(req);
-    if (device === null) {
-      const cookieResult = verifySessionCookie(req);
-      if (!cookieResult.ok) {
-        if (cookieResult.reason !== 'missing-session') {
-          return json(res, cookieResult.status, {
-            error: cookieResult.error,
-            reason: cookieResult.reason,
-          });
-        }
-        if (!tokenMatches(req.headers.authorization, sessionToken)) {
-          const webAllowed = resolvedChatNoTokenWeb && remoteAuthEnabled;
-          if (!webAllowed) {
-            if (typeof sessionToken !== 'string' || sessionToken === '') {
-              return json(res, 503, { error: 'Mail requires an authenticated host', reason: 'auth-not-configured' });
-            }
-            const hasAuthHeader = typeof req.headers.authorization === 'string' && req.headers.authorization !== '';
-            return json(res, 401, {
-              error: 'Unauthorized',
-              reason: hasAuthHeader ? 'invalid-credentials' : 'missing-session',
-            }, { 'WWW-Authenticate': 'Bearer' });
-          }
-        }
+    const access = chatAccess(device ? 1 : 0, sessionOk ? 1 : 0, invalidCredential ? 1 : 0, webAllowed ? 1 : 0);
+    if (access !== 1) {
+      if (cookieBroken) {
+        return json(res, cookieResult.status, {
+          error: cookieResult.error,
+          reason: cookieResult.reason,
+        });
       }
+      if (!webAllowed && !invalidCredential && (typeof sessionToken !== 'string' || sessionToken === '')) {
+        return json(res, 503, { error: 'Mail requires an authenticated host', reason: 'auth-not-configured' });
+      }
+      return json(res, 401, {
+        error: 'Unauthorized',
+        reason: invalidCredential ? 'invalid-credentials' : 'missing-session',
+      }, { 'WWW-Authenticate': 'Bearer' });
     }
 
     const threadMatch = /^\/api\/mail\/threads\/([^/]+)$/.exec(url.pathname);

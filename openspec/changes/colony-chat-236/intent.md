@@ -1,4 +1,9 @@
-# Intent: colony chat (#236)
+# Intent: colony chat (part of #236)
+
+This is one part of #236: the dashboard's local chat surface over the existing mail
+store. Registered Hub identity, Mesh transport, authenticated inbound
+conversation/reply evidence and native clients are out of this part and listed
+under "Remaining integration" in `docs/dashboard.md`.
 
 Garden Hub becomes the chat interface for the whole colony: pick any agent or lane worker from
 the view that shows its status and send it a message, read replies in durable threads, and
@@ -19,4 +24,7 @@ address a group or the whole colony with a result per recipient.
 
 ## Non-Goals
 
-Running commands on an agent, approving issues or pull requests from chat, and attachments.
+Running commands on an agent, approving issues or pull requests from chat, and
+attachments. Also deferred out of this part of #236: the registered Hub identity,
+Mesh transport, authenticated inbound conversation/reply evidence, and native
+desktop and mobile clients.

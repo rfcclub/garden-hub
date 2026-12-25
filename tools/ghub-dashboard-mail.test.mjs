@@ -1122,13 +1122,16 @@ test('MAIL-CDP-1: headless Chrome phone viewport (390x844) sign-in -> Mail -> se
       injectedNode: Boolean(document.querySelector('#mail-xss')),
       windowFlag: window.mailXss,
       badge: document.querySelector('.mail-delivery-badge')?.textContent,
+      badgeState: document.querySelector('.mail-delivery-badge')?.dataset.state,
       historyText: document.getElementById('mail-thread-messages')?.textContent,
     })`);
     assert.equal(xssCheck.injectedNode, false);
     assert.equal(xssCheck.windowFlag, undefined);
-    assert.equal(xssCheck.badge, 'queued');
+    // The stage badge says accepted and never claims delivered (#236).
+    assert.equal(xssCheck.badge, 'accepted');
+    assert.equal(xssCheck.badgeState, 'queued');
     assert.match(xssCheck.historyText, /mail-store/);
-    assert.match(xssCheck.historyText, /not read, delivered, or answered/i);
+    assert.match(xssCheck.historyText, /accepted is not delivered, read or answered/i);
 
     // Acknowledge from peer store, then click Refresh and verify state transitions to acknowledged.
     const codexStore = createStore({ root: mailDir, actor: 'codex', peers: ['owner', 'codex', 'claude'] });
@@ -1138,11 +1141,13 @@ test('MAIL-CDP-1: headless Chrome phone viewport (390x844) sign-in -> Mail -> se
 
     await cdp.evaluate(`document.getElementById('mail-refresh').click()`);
     await cdp.waitForExpr(
-      `document.querySelector('.mail-delivery-badge')?.textContent === 'acknowledged'`,
+      `document.querySelector('.mail-delivery-badge')?.dataset.state === 'acknowledged'`,
       'acknowledged delivery badge after refresh',
     );
     const ackText = await cdp.evaluate(`document.getElementById('mail-thread-messages')?.textContent`);
     assert.match(ackText, /acknowledgement-file/);
+    const ackBadge = await cdp.evaluate(`document.querySelector('.mail-delivery-badge')?.textContent`);
+    assert.equal(ackBadge, 'accepted', 'acknowledged is still accepted, never delivered or read');
 
     // Send a reply in the thread.
     await cdp.evaluate(`(() => {

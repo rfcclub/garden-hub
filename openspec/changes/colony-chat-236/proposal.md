@@ -1,4 +1,10 @@
-# Colony chat (#236)
+# Colony chat (part of #236)
+
+This change is **Part of #236**, not the whole of it: it is the dashboard's local
+chat surface over the existing mail store. The registered Hub identity, Mesh
+transport, authenticated inbound conversation/reply evidence and native clients
+are not here; see "Remaining integration" in `docs/dashboard.md`. Nothing here
+is an operational colony chat on the mesh.
 
 Make Garden Hub the chat interface for the whole colony: address any agent or lane worker
 from the view that shows its status, read durable threads, message several at once with a

@@ -27,7 +27,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from '
 import { join } from 'node:path';
 import { createStore } from './ghub-mcp-store.mjs';
 import { assertCommandId, receiptFor, TransportHostError } from './ghub-transport-host.mjs';
-import { deliveryLevel, fanoutCount } from './ghub-chat-rules.ts';
+import { deliveryLevel, fanoutCommand, fanoutCount } from './ghub-chat-rules.ts';
 
 const LEDGER_FILE = 'owner-mail-receipts.json';
 const LEDGER_VERSION = 1;
@@ -394,8 +394,63 @@ export function createDashboardMail({
     return [candidate];
   }
 
+  // Fan-out idempotency (#236): a command id holds one command-level snapshot
+  // of the payload hash and the recipient set before any message is sent. A
+  // replay with the same payload reuses the recorded per-recipient results and
+  // sends nothing; a replay with a changed payload or a changed/expanded
+  // recipient set is refused as a conflict instead of creating new messages.
+  async function claimFanout({ id, payloadHash, recipients }) {
+    return withLedgerLock(() => {
+      const state = loadLedger();
+      const prefix = `${id}\u0000`;
+      const existing = state.entries[id];
+      if (existing) {
+        const verdict = fanoutCommand(1, existing.payload_hash === payloadHash ? 1 : 0);
+        if (verdict !== 2) fail(409, 'Command id already used with different payload', 'command-id-conflict');
+        return { claimed: true, entry: existing };
+      }
+      // A command id already used for a single message is a different command.
+      if (Object.keys(state.entries).some((key) => key.startsWith(prefix))) {
+        fail(409, 'Command id already used with different payload', 'command-id-conflict');
+      }
+      const entry = {
+        payload_hash: payloadHash,
+        recipients: [...recipients],
+        results: {},
+        receipt: null,
+      };
+      state.entries[id] = entry;
+      saveLedger(state);
+      return { claimed: false, entry };
+    });
+  }
+
+  // Only a completed send is recorded; a failed recipient stays unrecorded so a
+  // retry attempts it again, while an already-sent recipient is never sent
+  // twice. The command-level receipt is stored once, after the loop.
+  async function recordFanoutResult(id, to, result) {
+    return withLedgerLock(() => {
+      const state = loadLedger();
+      const entry = state.entries[id];
+      if (!entry || !to) return;
+      entry.results = entry.results && typeof entry.results === 'object' ? entry.results : {};
+      entry.results[to] = result;
+      saveLedger(state);
+    });
+  }
+
+  async function recordFanoutReceipt(id, receipt) {
+    return withLedgerLock(() => {
+      const state = loadLedger();
+      const entry = state.entries[id];
+      if (!entry) return;
+      entry.receipt = { ...receipt };
+      saveLedger(state);
+    });
+  }
+
   // One recipient: the existing single-message path, unchanged in behaviour.
-  async function sendOne({ id, to, body, threadId, replyTo, payloadHash, original, peerSet }) {
+  async function sendOne({ id, to, body, threadId, replyTo, payloadHash, original, peerSet, fanout = false }) {
     const store = storeFor(peerSet);
     const running = inflight.get(`${id}\u0000${to}`);
     if (running) {
@@ -407,7 +462,17 @@ export function createDashboardMail({
     }
 
     const task = (async () => {
-      const existing = await withLedgerLock(() => loadLedger().entries[`${id}\u0000${to}`] ?? null);
+      const existing = await withLedgerLock(() => {
+        const entries = loadLedger().entries;
+        // A command id claimed by a fan-out holds a command-level snapshot; a
+        // single send cannot reuse it. The fan-out itself passes its own
+        // snapshot through, so it is allowed to send its recipients.
+        const command = entries[id];
+        if (command && !fanout) {
+          fail(409, 'Command id already used with different payload', 'command-id-conflict');
+        }
+        return entries[`${id}\u0000${to}`] ?? null;
+      });
       if (existing) {
         if (existing.payload_hash !== payloadHash) {
           fail(409, 'Command id already used with different payload', 'command-id-conflict');
@@ -554,6 +619,12 @@ export function createDashboardMail({
 
     if (single) {
       const payloadHash = computePayloadHash(payloadBase);
+      // A command id already claimed by a fan-out (a command-level snapshot) is
+      // a different command: a single send may not reuse it.
+      const claimedByFanout = await withLedgerLock(() => Boolean(loadLedger().entries[id]));
+      if (claimedByFanout) {
+        fail(409, 'Command id already used with different payload', 'command-id-conflict');
+      }
       return sendOne({
         id,
         to: recipients[0],
@@ -567,13 +638,37 @@ export function createDashboardMail({
     }
 
     // Fan-out: one receipt per recipient, each reporting its own outcome. A
-    // failure for one recipient does not hide the others.
+    // failure for one recipient does not hide the others. The command-level
+    // snapshot is persisted before any send, so a replay with the same payload
+    // reuses the recorded results and a changed group or expanded recipient set
+    // is refused before anything is written.
     const fanoutHash = computePayloadHash(payloadBase);
+    // A concurrent replay of the same command waits for the first one and
+    // reuses its result instead of racing it; a concurrent replay with a
+    // different payload is refused before either sends anything.
+    const runningFanout = inflight.get(`${id}\u0000__fanout__`);
+    if (runningFanout) {
+      if (runningFanout.payloadHash !== fanoutHash) {
+        fail(409, 'Command id already used with different payload', 'command-id-conflict');
+      }
+      const finished = await runningFanout.promise;
+      return { ...finished, duplicate: true };
+    }
+    const task = (async () => {
+    const claim = await claimFanout({ id, payloadHash: fanoutHash, recipients });
+    const entry = claim.entry;
     const results = [];
     for (const recipient of recipients) {
       const perRecipientHash = computePayloadHash({
         to: recipient, body, threadId: resolvedThreadId, replyTo: normalizedReplyTo,
       });
+      const recorded = entry.results && Object.prototype.hasOwnProperty.call(entry.results, recipient)
+        ? entry.results[recipient]
+        : null;
+      if (recorded) {
+        results.push(recorded);
+        continue;
+      }
       const key = `${id}\u0000${recipient}`;
       const running = inflight.get(key);
       if (running && running.payloadHash !== perRecipientHash) {
@@ -589,13 +684,16 @@ export function createDashboardMail({
           payloadHash: perRecipientHash,
           original,
           peerSet,
+          fanout: true,
         });
-        results.push({
+        const result = {
           to: recipient,
           ok: true,
           receipt,
           delivery: { stage: 'accepted', state: 'queued', provenance: 'mail-store' },
-        });
+        };
+        results.push(result);
+        await recordFanoutResult(id, recipient, result);
       } catch (error) {
         if (error instanceof DashboardMailError && error.reason === 'command-id-conflict') throw error;
         results.push({
@@ -616,18 +714,25 @@ export function createDashboardMail({
       },
       clockIso(),
     );
+    const outcome = {
+      ...receipt.outcome,
+      count: results.length,
+      accepted: delivered.length,
+    };
+    await recordFanoutReceipt(id, { ...receipt, outcome }).catch(() => {});
     return {
       ...receipt,
-      duplicate: false,
+      duplicate: claim.claimed,
       fanout: true,
       results,
       payload_hash: fanoutHash,
-      outcome: {
-        ...receipt.outcome,
-        count: results.length,
-        accepted: delivered.length,
-      },
+      outcome,
     };
+    })();
+    inflight.set(`${id}\u0000__fanout__`, { payloadHash: fanoutHash, promise: task });
+    const settledFanout = () => { inflight.delete(`${id}\u0000__fanout__`); };
+    task.then(settledFanout, settledFanout);
+    return task;
   }
 
   function listThreads({ limit = DEFAULT_PAGE_LIMIT, cursor = null } = {}) {
@@ -751,7 +856,7 @@ export function createDashboardMail({
     const id = validateCommandId(commandId);
     const entries = loadLedger().entries;
     const exact = entries[id];
-    if (exact) return { ...exact.receipt };
+    if (exact && exact.receipt) return { ...exact.receipt };
     for (const [key, entry] of Object.entries(entries)) {
       if (key.startsWith(`${id}\u0000`) && entry && entry.receipt) return { ...entry.receipt };
     }
