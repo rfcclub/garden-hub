@@ -1,0 +1,7 @@
+scenarios:
+  - scenario: mesh-state-consistency-send-during-sync
+    test: tests/mesh-state-race-251/orca.test.ts
+    assertion: 'MESH-251 send during sync'
+  - scenario: mesh-state-consistency-overlapping-syncs
+    test: tests/mesh-state-race-251/orca.test.ts
+    assertion: 'MESH-251 overlapping syncs'

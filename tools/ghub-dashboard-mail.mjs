@@ -545,9 +545,17 @@ export function createDashboardMail({
   // Refresh Mesh evidence: read the hub's own inbox for inbound items, record
   // them as delivered messages, and re-read the recorded events of the tracked
   // conversations. Message text only ever lands in the mail store.
-  async function syncMesh({ waitMs } = {}) {
+  let meshSyncQueue = Promise.resolve();
+
+  function syncMesh(options = {}) {
+    const run = meshSyncQueue.then(() => syncMeshOnce(options));
+    meshSyncQueue = run.then(() => undefined, () => undefined);
+    return run;
+  }
+
+  async function syncMeshOnce({ waitMs } = {}) {
     if (!hasMesh) fail(503, 'Mesh transport is not configured', 'mesh-unavailable');
-    const state = loadMeshState();
+    let state = loadMeshState();
     let items = [];
     try {
       items = await meshTransport.inbox({
@@ -560,6 +568,8 @@ export function createDashboardMail({
       }
       fail(503, 'Mesh transport is unavailable', 'mesh-unavailable');
     }
+    // A send may have completed while the inbox request was pending.
+    state = loadMeshState();
     const list = Array.isArray(items) ? items : [];
     const store = storeNow();
 
@@ -627,20 +637,26 @@ export function createDashboardMail({
       }
     }
     state.inbox_cursor = cursor;
+    saveMeshState(state);
 
     // Re-read the recorded events of the most recent tracked conversations.
     const tracked = Object.entries(state.messages)
       .filter(([, entry]) => entry && typeof entry.conversation_id === 'string' && entry.conversation_id !== '')
       .sort((left, right) => String(right[1].accepted_at ?? '').localeCompare(String(left[1].accepted_at ?? '')))
       .slice(0, MAX_MESH_TRACKED);
-    for (const [messageId, entry] of tracked) {
+    for (const [messageId, trackedEntry] of tracked) {
       let stage;
       try {
-        stage = await meshTransport.stageFor(entry.conversation_id, { accepted: true });
+        stage = await meshTransport.stageFor(trackedEntry.conversation_id, { accepted: true });
       } catch {
         continue;
       }
       if (!stage || typeof stage !== 'object') continue;
+      // Commit each observation against the latest state, which may now
+      // contain additional sends. No await occurs between load and save.
+      state = loadMeshState();
+      const entry = state.messages[messageId];
+      if (!entry || entry.conversation_id !== trackedEntry.conversation_id) continue;
       entry.events = Array.isArray(stage.events) ? [...stage.events] : ['accepted'];
       if (typeof stage.observed_at === 'string' && stage.observed_at !== '') entry.observed_at = stage.observed_at;
       // Recorded replies are stored as messages in the mail store, never in
@@ -691,9 +707,8 @@ export function createDashboardMail({
         }
       }
       if (replyIds.length > 0) entry.reply_message_id = replyIds[replyIds.length - 1];
+      saveMeshState(state);
     }
-
-    saveMeshState(state);
     return {
       source: 'available',
       configured: true,

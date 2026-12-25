@@ -44,7 +44,7 @@ function sseResponse(frames) {
 // A fake Colony Mesh + identity-runtime: the same routes and shapes the real
 // gateway and identity-runtime answer with. Every request is recorded so a
 // test can assert what the hub actually sent and under whose identity.
-function fakeMesh({ meshId = 'garden-hub-garden-hub-1a2b3c4d@nams-mac', inbox = [], conversations = {} } = {}) {
+function fakeMesh({ meshId = 'garden-hub-garden-hub-1a2b3c4d@nams-mac', inbox = [], conversations = {}, recipient = 'codex-codex-9f8e7d6c@nams-mac' } = {}) {
   const calls = [];
   const sent = [];
   const reports = [];
@@ -70,7 +70,7 @@ function fakeMesh({ meshId = 'garden-hub-garden-hub-1a2b3c4d@nams-mac', inbox = 
     }
     if (parsed.pathname === '/identity-runtime/continuity/mesh/list') {
       return jsonResponse({
-        'codex-codex-9f8e7d6c@nams-mac': { status: 'online' },
+        [recipient]: { status: 'online' },
         'claude-claude-11223344@nams-mac': { status: 'offline' },
       });
     }
@@ -640,6 +640,92 @@ test('MESH-7: the Mesh routes report the hub identity and sync behind the chat a
     assert.equal(getSync.status, 405);
   } finally {
     await running.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('MESH-251: a send during a suspended sync keeps its conversation link', async () => {
+  const dir = makeTempDir();
+  try {
+    const recipient = 'worker-codex-1234abcd@example-host';
+    const mesh = fakeMesh({ recipient });
+    const transport = createMeshTransport({ fetchImpl: mesh.fetchImpl });
+    let enterInbox;
+    let releaseInbox;
+    const entered = new Promise((resolve) => { enterInbox = resolve; });
+    const release = new Promise((resolve) => { releaseInbox = resolve; });
+    const originalInbox = transport.inbox.bind(transport);
+    transport.inbox = async (options) => {
+      enterInbox();
+      await release;
+      return originalInbox(options);
+    };
+    const mail = createDashboardMail({
+      mailDir: dir, actor: 'owner',
+      peers: [recipient], meshTransport: transport,
+    });
+    const syncing = mail.syncMesh({ waitMs: 20 });
+    await entered;
+    let sent;
+    try {
+      sent = await mail.sendMessage({
+        commandId: 'cmd-concurrent-send', to: recipient, body: 'fixture',
+      });
+    } finally {
+      releaseInbox();
+      await syncing;
+    }
+    const state = JSON.parse(readFileSync(join(dir, 'mesh-deliveries.json'), 'utf8'));
+    assert.equal(state.messages[sent.outcome.message_id]?.conversation_id, sent.outcome.conversation_id);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('MESH-251: overlapping syncs and a send during stage lookup preserve state', async () => {
+  const dir = makeTempDir();
+  try {
+    const recipient = 'worker-codex-1234abcd@example-host';
+    const mesh = fakeMesh({ recipient });
+    const transport = createMeshTransport({ fetchImpl: mesh.fetchImpl });
+    const mail = createDashboardMail({ mailDir: dir, actor: 'owner',
+      peers: [recipient], meshTransport: transport });
+    const send = (commandId) => mail.sendMessage({ commandId,
+      to: recipient, body: 'fixture' });
+    const first = await send('cmd-first');
+    let enterStage;
+    let releaseStage;
+    const entered = new Promise((resolve) => { enterStage = resolve; });
+    const release = new Promise((resolve) => { releaseStage = resolve; });
+    const originalStage = transport.stageFor;
+    transport.stageFor = async (...args) => {
+      enterStage();
+      await release;
+      return originalStage(...args);
+    };
+    let inboxCalls = 0;
+    const originalInbox = transport.inbox;
+    transport.inbox = async (...args) => {
+      inboxCalls++;
+      return originalInbox(...args);
+    };
+    const syncing = mail.syncMesh({ waitMs: 20 });
+    await entered;
+    const anotherSync = mail.syncMesh({ waitMs: 20 });
+    let second;
+    let callsWhileSuspended;
+    try {
+      second = await send('cmd-second');
+      callsWhileSuspended = inboxCalls;
+    } finally {
+      releaseStage();
+      await Promise.all([syncing, anotherSync]);
+    }
+    assert.equal(callsWhileSuspended, 1);
+    const state = JSON.parse(readFileSync(join(dir, 'mesh-deliveries.json'), 'utf8'));
+    assert.equal(state.messages[first.outcome.message_id]?.conversation_id, 'conv-1');
+    assert.equal(state.messages[second.outcome.message_id]?.conversation_id, 'conv-2');
+  } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 });
