@@ -2099,12 +2099,20 @@ export function createDashboardServer(options = {}) {
       return void handlePairingRequest(req, res, url, host, origin);
     }
 
-    // Full-surface auth gate when remote allowlist is configured: every route
-    // outside the public auth surface requires a valid session cookie or Bearer
-    // sessionToken before any route handler runs. Chat routes carry their own
-    // rule (#236): a paired device token, or the no-token private-network web
-    // view when the owner enables it, so the gate does not close them.
-    if (remoteAuthEnabled && !url.pathname.startsWith('/api/mail/')) {
+    // Chat routes (#236) run their own proven access rule before the gate:
+    // a paired device token, a dashboard session, or the no-token
+    // private-network web view when the owner enables it. handleMailRequest
+    // refuses an explicitly presented invalid credential and refuses every
+    // anonymous request when chatNoTokenWeb is false, so the gate is not
+    // skipped for them.
+    if (url.pathname.startsWith('/api/mail/')) {
+      return void handleMailRequest(req, res, url, host, origin);
+    }
+
+    // Full-surface auth gate when remote allowlist is configured: every other
+    // route requires a valid session cookie or Bearer sessionToken before any
+    // route handler runs.
+    if (remoteAuthEnabled) {
       const cookieResult = verifySessionCookie(req);
       if (!cookieResult.ok) {
         if (cookieResult.reason !== 'missing-session') {
@@ -2121,10 +2129,6 @@ export function createDashboardServer(options = {}) {
           }, { 'WWW-Authenticate': 'Bearer' });
         }
       }
-    }
-
-    if (url.pathname.startsWith('/api/mail/')) {
-      return void handleMailRequest(req, res, url, host, origin);
     }
 
     if (approver && url.pathname === '/api/github/approve') {

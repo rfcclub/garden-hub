@@ -939,6 +939,33 @@ test('CHAT-16: chat access follows the proven rule: valid credentials in, invali
       });
       assert.equal(invalid.status, 401);
       assert.equal(jsonOf(invalid).reason, 'invalid-credentials');
+
+      // Every mail route is closed to anonymous callers when the no-token web
+      // view is off, including a POST carrying the exact Origin.
+      const webPost = {
+        host: 'hub.lan:47820', origin: 'https://hub.lan:47820', 'content-type': 'application/json',
+      };
+      for (const [method, path, body] of [
+        ['GET', '/api/mail/peers'],
+        ['GET', '/api/mail/recipients'],
+        ['GET', '/api/mail/threads'],
+        ['GET', '/api/mail/commands/cmd-x'],
+        ['POST', '/api/mail/messages', JSON.stringify({ commandId: 'cmd-off', to: 'codex', body: 'no' })],
+      ]) {
+        const res = await sendUnix(off.socketPath, path, { method, headers: webPost, body });
+        assert.equal(res.status, 401, `${method} ${path} is closed when chatNoTokenWeb is false`);
+        assert.equal(jsonOf(res).reason, 'missing-session', `${method} ${path}`);
+      }
+      // Pairing management is closed to anonymous callers too.
+      const pairingOff = await sendUnix(off.socketPath, '/api/pairing/devices', { headers: { host: 'hub.lan:47820' } });
+      assert.equal(pairingOff.status, 401);
+      assert.equal(jsonOf(pairingOff).reason, 'missing-session');
+
+      // A valid owner session still opens the same routes.
+      const owner = await sendUnix(off.socketPath, '/api/mail/peers', {
+        headers: { host: 'hub.lan:47820', authorization: `Bearer ${token}` },
+      });
+      assert.equal(owner.status, 200);
     } finally {
       await off.close();
     }
