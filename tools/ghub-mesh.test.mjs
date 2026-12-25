@@ -7,7 +7,7 @@
 // mail service import.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { request } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -504,6 +504,50 @@ test('MESH-9: two replies recorded in one Mesh conversation are both kept', asyn
     const bodies = history.messages.map((message) => message.body);
     assert.ok(bodies.includes('first half'), 'the earlier reply is kept');
     assert.ok(bodies.includes('second half'), 'the later reply is recorded');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('MESH-10: the inbox cursor skips an unrecordable frame but never past an item that failed to record', async () => {
+  const dir = makeTempDir();
+  try {
+    const mesh = fakeMesh({
+      inbox: [
+        {
+          cursor: 21, conversationId: 'conv-cursor', sender: 'mesh-service@local',
+          content: '[mesh from codex-codex-9f8e7d6c@nams-mac]\n',
+          createdAt: '2026-12-10T10:03:00.000Z',
+        },
+        {
+          cursor: 22, conversationId: 'conv-cursor', sender: 'mesh-service@local',
+          content: '[mesh from codex-codex-9f8e7d6c@nams-mac]\nkept later',
+          createdAt: '2026-12-10T10:04:00.000Z',
+        },
+      ],
+    });
+    const transport = createMeshTransport({ fetchImpl: mesh.fetchImpl, now: () => Date.parse('2026-12-10T10:00:00.000Z') });
+    const mail = createDashboardMail({
+      mailDir: dir, actor: 'owner', peers: [], meshTransport: transport,
+      now: () => new Date('2026-12-10T10:05:00.000Z'),
+    });
+
+    // The mail store cannot be written: the item's text must not be lost, so
+    // the cursor stays before it and the next sync retries it.
+    const blocked = join(dir, 'messages');
+    writeFileSync(blocked, 'not a directory');
+    const failed = await mail.syncMesh({ waitMs: 20 });
+    assert.equal(failed.inbound, 0);
+    assert.equal(failed.cursor, 21, 'the empty frame is behind the cursor; the unrecorded item is not');
+
+    rmSync(blocked, { force: true });
+    const synced = await mail.syncMesh({ waitMs: 20 });
+    assert.equal(synced.cursor, 22, 'both frames are now behind the cursor');
+    assert.equal(synced.inbound, 1, 'the empty frame is skipped; the real item is recorded');
+    const bodies = mail.listThreads({}).threads
+      .flatMap((thread) => mail.getThreadHistory(thread.thread_id).messages)
+      .map((message) => message.body);
+    assert.deepEqual(bodies, ['kept later']);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

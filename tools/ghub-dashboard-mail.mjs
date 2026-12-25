@@ -580,16 +580,26 @@ export function createDashboardMail({
     for (const item of list) {
       if (!item || typeof item !== 'object') continue;
       if (!Number.isSafeInteger(item.cursor) || item.cursor <= state.inbox_cursor) continue;
-      if (item.cursor > cursor) cursor = item.cursor;
       const from = typeof item.from === 'string' ? item.from : '';
       const body = typeof item.body === 'string' ? item.body : '';
-      if (!MESH_ID_PATTERN.test(from) || body === '') continue;
-      if (typeof item.conversationId !== 'string' || item.conversationId === '') continue;
+      // An item that can never be recorded is skipped, and the cursor moves
+      // past it so one malformed frame cannot stall the inbox forever.
+      if (!MESH_ID_PATTERN.test(from) || body === '') {
+        if (item.cursor > cursor) cursor = item.cursor;
+        continue;
+      }
+      if (typeof item.conversationId !== 'string' || item.conversationId === '') {
+        if (item.cursor > cursor) cursor = item.cursor;
+        continue;
+      }
       // One conversation can carry several inbound messages: the id carries
       // the item's cursor too, so a second message in the same conversation
       // is its own record and never collides with the first.
       const id = meshMessageId('mesh', item.conversationId, String(item.cursor));
-      if (id === null) continue;
+      if (id === null) {
+        if (item.cursor > cursor) cursor = item.cursor;
+        continue;
+      }
       const origin = typeof item.replyTo === 'string' ? origins.get(item.replyTo) ?? null : null;
       try {
         const result = store.recordInbound({
@@ -608,8 +618,12 @@ export function createDashboardMail({
           ...(typeof item.replyTo === 'string' && item.replyTo !== '' ? { reply_to: item.replyTo } : {}),
           received_at: typeof item.createdAt === 'string' && item.createdAt !== '' ? item.createdAt : clockIso(),
         };
+        if (item.cursor > cursor) cursor = item.cursor;
       } catch {
-        // A malformed inbound item is skipped, never fatal.
+        // The store could not record this item: stop here and leave the
+        // cursor before it, so the next sync retries it instead of losing its
+        // text permanently.
+        break;
       }
     }
     state.inbox_cursor = cursor;
