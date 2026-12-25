@@ -192,7 +192,7 @@ status. The owner previews it, approves it, and the dashboard restores it after
 a restart. Turn it on in the owner configuration:
 
 ```json
-"workspaceLayouts": { "file": "/home/owner/.config/garden-hub/layouts.json", "sources": ["works", "agents", "events"] }
+"workspaceLayouts": { "file": "/var/lib/garden-hub/layouts.json", "sources": ["works", "agents", "events"] }
 ```
 
 `file` must be an absolute path outside `GHUB_SESSION_WORKSPACE`; a file inside
