@@ -411,10 +411,10 @@ When configured with a session token and a mail store directory (`mailDir` / `GH
 - `GET /api/mail/peers` — configured recipient peers for the owner actor.
 - `GET /api/mail/threads?limit=20&cursor=...` — paginated threads scoped to messages where `from` or `to` is the owner actor, newest first. Reports `complete`, `incomplete_reasons` (`paginated`, `corrupt-records`), `dropped`, and `unavailable_states`.
 - `GET /api/mail/threads/:threadId?limit=20&cursor=...` — paginated message history for a thread in chronological order, scoped to the owner actor.
-- `POST /api/mail/messages` — sends a new message or thread reply (`{ commandId, to, body, threadId?, replyTo? }`). Requires an authenticated session (`ghub_session` cookie or `Authorization: Bearer <token>`) and an exact matching `Origin` header. Bodies are capped at 20,000 characters (32 KB request cap) and rejected specifically on `empty-body`, `body-too-long`, `self-addressed`, `invalid-recipient`, `recipient-mismatch`, `thread-mismatch`, or `409 command-id-conflict`.
+- `POST /api/mail/messages` — sends a new message, a group/colony fan-out (`to: [...]` or `to: "@colony"`), or a thread reply (`{ commandId, to, body, threadId?, replyTo? }`). Requires a valid credential (a dashboard session cookie, `Authorization: Bearer <sessionToken>`, a paired device token, or the no-token private-network web view when `chatNoTokenWeb` is on) and an exact matching `Origin` header — unless it presents a valid paired device token, which a native client may use without one. Bodies are capped at 20,000 characters (32 KB request cap) and rejected specifically on `empty-body`, `body-too-long`, `self-addressed`, `invalid-recipient`, `recipient-mismatch`, `thread-mismatch`, or `409 command-id-conflict`.
 - `GET /api/mail/commands/:commandId` — looks up the idempotent command receipt (`200` with `{ source: "available", receipt }`, or `404 receipt-not-found`). Receipts and the private receipt ledger (`owner-mail-receipts.json`, mode `0600`) never store message bodies or credentials.
 
-**Honest delivery states & provenance:** Every message reports a `delivery` object (`state`, `provenance`, `observed_at`) backed strictly by recorded evidence:
+**Honest delivery states & provenance:** Every message reports a `delivery` object (`state`, `provenance`, `observed_at`, and a `stage` from the issue's vocabulary — see "Colony chat and device pairing" below) backed strictly by recorded evidence:
 
 | State | Provenance | Meaning |
 | --- | --- | --- |
