@@ -37,7 +37,10 @@ cd android && ./gradlew assembleDebug
 
 The hub URL is set at launch (`--es hubUrl http://HUB:47820`) or defaults to
 `http://127.0.0.1:47820` (reach a desktop hub through `adb reverse tcp:47820
-tcp:47820`).
+tcp:47820`). The launcher activity is exported, so a launch intent may only name
+the hub while the device is still unpaired: once it holds a device token the
+stored hub URL is used and an intent extra is ignored, so no other app can
+repoint the token at a host of its choosing.
 
 ## Tests
 

@@ -245,24 +245,52 @@ export function createDesktopHost({
  * window on macOS and an installed Chromium/Edge in app mode elsewhere; never
  * a browser tab, so there is no address bar or shared profile.
  */
-export function openWindow(url, { platform = osPlatform(), spawnImpl = spawn } = {}) {
+export async function openWindow(url, { platform = osPlatform(), spawnImpl = spawn } = {}) {
   if (platform === 'darwin') {
     const script = `tell application "System Events" to open location ${JSON.stringify(url)}`;
-    spawnImpl('osascript', ['-e', script], { detached: true, stdio: 'ignore', windowsHide: true }).unref();
-    return { opened: true, via: 'macos-open-location' };
+    if (await spawnQuietly(spawnImpl, 'osascript', ['-e', script])) {
+      return { opened: true, via: 'macos-open-location' };
+    }
+    return { opened: false, via: null };
   }
   const candidates = platform === 'win32'
     ? [['msedge', ['--app=' + url]], ['chrome', ['--app=' + url]]]
     : [['chromium', ['--app=' + url]], ['google-chrome', ['--app=' + url]]];
   for (const [command, args] of candidates) {
-    try {
-      spawnImpl(command, args, { detached: true, stdio: 'ignore', windowsHide: true }).unref();
-      return { opened: true, via: command };
-    } catch {
-      // try the next candidate
-    }
+    if (await spawnQuietly(spawnImpl, command, args)) return { opened: true, via: command };
   }
   return { opened: false, via: null };
+}
+
+// child_process.spawn reports a missing executable through an asynchronous
+// 'error' event, not a throw, so an unhandled listener would terminate the
+// whole host process and the fallback candidates would never be tried. Wait
+// for the 'spawn' event to confirm the window opened; an 'error' event (or a
+// synchronous throw) means this candidate is unavailable.
+function spawnQuietly(spawnImpl, command, args) {
+  return new Promise((resolve) => {
+    let child;
+    try {
+      child = spawnImpl(command, args, { detached: true, stdio: 'ignore', windowsHide: true });
+    } catch {
+      resolve(false);
+      return;
+    }
+    if (!child || typeof child.on !== 'function') {
+      if (child && typeof child.unref === 'function') child.unref();
+      resolve(true);
+      return;
+    }
+    let settled = false;
+    const settle = (opened) => {
+      if (settled) return;
+      settled = true;
+      if (opened && typeof child.unref === 'function') child.unref();
+      resolve(opened);
+    };
+    child.once('error', () => settle(false));
+    child.once('spawn', () => settle(true));
+  });
 }
 
 function parseArgs(argv) {
@@ -283,7 +311,7 @@ async function main() {
   const url = `http://127.0.0.1:${address.port}/`;
   console.log(`Garden Hub desktop: ${url}`);
   if (args.window) {
-    const opened = openWindow(url);
+    const opened = await openWindow(url);
     if (!opened.opened) console.log('No app window could be opened; paste the URL above into a browser.');
   }
 }

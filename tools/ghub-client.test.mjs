@@ -12,6 +12,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { request } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { EventEmitter } from 'node:events';
 import { JSDOM, VirtualConsole } from 'jsdom';
 
 import {
@@ -552,39 +553,81 @@ test('CLIENT-6c: the bridge refuses a path that resolves to another route than i
   assert.equal(calls[0].url, 'http://127.0.0.1:47820/api/mail/threads?limit=20');
 });
 
-test('CLIENT-7: the desktop window uses the system window on macOS and an installed app window elsewhere', () => {
+test('CLIENT-7: the desktop window uses the system window on macOS and an installed app window elsewhere', async () => {
   const spawned = [];
   const spawnImpl = (command, args) => {
     spawned.push({ command, args });
     return { unref() {} };
   };
-  const mac = openWindow('http://127.0.0.1:47830/', { platform: 'darwin', spawnImpl });
+  const mac = await openWindow('http://127.0.0.1:47830/', { platform: 'darwin', spawnImpl });
   assert.equal(mac.opened, true);
   assert.equal(spawned.at(-1).command, 'osascript');
   assert.ok(spawned.at(-1).args.join(' ').includes('http://127.0.0.1:47830/'));
 
   // Windows: Edge (or Chrome) in app mode, never a tab in the shared profile.
-  const win = openWindow('http://127.0.0.1:47830/', { platform: 'win32', spawnImpl });
+  const win = await openWindow('http://127.0.0.1:47830/', { platform: 'win32', spawnImpl });
   assert.equal(win.opened, true);
   assert.equal(spawned.at(-1).command, 'msedge');
   assert.deepEqual(spawned.at(-1).args, ['--app=http://127.0.0.1:47830/']);
 
   // A failed spawn falls through to the next candidate, then reports honestly.
+  // child_process.spawn reports a missing executable through an asynchronous
+  // 'error' event, so the fallback has to survive that, not only a throw.
   const attempts = [];
   const failing = (command, args) => {
     attempts.push(command);
     if (command === 'msedge') throw new Error('not installed');
     return { unref() {} };
   };
-  const fallback = openWindow('http://127.0.0.1:47830/', { platform: 'win32', spawnImpl: failing });
+  const fallback = await openWindow('http://127.0.0.1:47830/', { platform: 'win32', spawnImpl: failing });
   assert.equal(fallback.opened, true);
   assert.equal(fallback.via, 'chrome');
   assert.deepEqual(attempts, ['msedge', 'chrome']);
 
-  const none = openWindow('http://127.0.0.1:47830/', {
+  const none = await openWindow('http://127.0.0.1:47830/', {
     platform: 'win32', spawnImpl: () => { throw new Error('not installed'); },
   });
   assert.deepEqual(none, { opened: false, via: null });
+
+  // A real missing executable is an async 'error' event: it must not crash the
+  // host, and the next candidate is still tried.
+  const emitters = [];
+  const asyncFail = (command, args) => {
+    attempts.push(command);
+    const child = new EventEmitter();
+    child.unref = () => {};
+    emitters.push({ command, child });
+    return child;
+  };
+  attempts.length = 0;
+  const pending = openWindow('http://127.0.0.1:47830/', { platform: 'win32', spawnImpl: asyncFail });
+  assert.deepEqual(attempts, ['msedge']);
+  emitters.at(-1).child.emit('error', new Error('spawn msedge ENOENT'));
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.deepEqual(attempts, ['msedge', 'chrome'], 'the error event falls through to the next candidate');
+  emitters.at(-1).child.emit('spawn');
+  const recovered = await pending;
+  assert.deepEqual(recovered, { opened: true, via: 'chrome' });
+
+  // Every candidate missing: the async error on each one is absorbed and the
+  // host reports that no window could be opened instead of dying.
+  attempts.length = 0;
+  emitters.length = 0;
+  let settled = null;
+  openWindow('http://127.0.0.1:47830/', { platform: 'win32', spawnImpl: asyncFail })
+    .then((value) => { settled = value; });
+  // Each candidate fails with an async 'error' event; the host moves on to the
+  // next one and finally reports that no window could be opened.
+  for (let i = 0; i < 20 && settled === null; i++) {
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const fresh = emitters.filter((entry) => !entry.emitted);
+    for (const entry of fresh) {
+      entry.emitted = true;
+      entry.child.emit('error', new Error('ENOENT'));
+    }
+  }
+  assert.deepEqual(settled, { opened: false, via: null });
+  assert.deepEqual(attempts, ['msedge', 'chrome']);
 });
 
 // ---------------------------------------------------------------------------
@@ -648,6 +691,14 @@ test('CLIENT-8: the Android client keeps its token in EncryptedSharedPreferences
   const offloaded = listener.indexOf('worker.execute');
   assert.ok(offloaded !== -1 && inline > offloaded,
     'handleMessage runs inside the worker executor, never inline in the listener');
+
+  // A launch intent may not repoint an already-paired app: the launcher
+  // activity is exported, so any installed app could otherwise hand it a
+  // hostile hub URL and the stored device token would travel there as Bearer.
+  assert.match(activity, /!DeviceBridge\(applicationContext, storedHub\)\.paired\(\)/);
+  assert.match(activity, /val hubUrl = if \(requestedAllowed\) requestedHub!! else storedHub/);
+  assert.equal(/val hubUrl = intent\?\.getStringExtra\(\"hubUrl\"\)/.test(activity), false,
+    'an intent extra is never taken as the hub URL unconditionally');
 
   // The Android bridge resolves a path before judging it, like the desktop
   // bridge: a dot segment cannot classify as mail and arrive as management.

@@ -42,10 +42,19 @@ class MainActivity : AppCompatActivity() {
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        val hubUrl = intent?.getStringExtra("hubUrl")
-            ?: getSharedPreferences("garden-hub", MODE_PRIVATE).getString("hubUrl", null)
-            ?: "http://127.0.0.1:47820"
-        getSharedPreferences("garden-hub", MODE_PRIVATE).edit().putString("hubUrl", hubUrl).apply()
+        val prefs = getSharedPreferences("garden-hub", MODE_PRIVATE)
+        val storedHub = prefs.getString("hubUrl", null) ?: DEFAULT_HUB_URL
+        val requestedHub = intent?.getStringExtra("hubUrl")
+        // Once this device holds a token, an external intent may never repoint
+        // the app: the launcher activity is exported, so any installed app
+        // could otherwise start it with a hostile hub URL and the stored device
+        // token would travel there as a bearer credential. A launch intent may
+        // only name the hub while the device is still unpaired.
+        val requestedAllowed = requestedHub != null
+            && !DeviceBridge(applicationContext, storedHub).paired()
+            && runCatching { DeviceBridge(applicationContext, requestedHub) }.isSuccess
+        val hubUrl = if (requestedAllowed) requestedHub!! else storedHub
+        if (hubUrl != storedHub) prefs.edit().putString("hubUrl", hubUrl).apply()
 
         bridge = DeviceBridge(applicationContext, hubUrl)
         val assetLoader = WebViewAssetLoader.Builder()
@@ -108,5 +117,9 @@ class MainActivity : AppCompatActivity() {
         worker.shutdownNow()
         webView.destroy()
         super.onDestroy()
+    }
+
+    private companion object {
+        const val DEFAULT_HUB_URL = "http://127.0.0.1:47820"
     }
 }
