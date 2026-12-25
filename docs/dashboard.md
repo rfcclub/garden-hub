@@ -385,6 +385,7 @@ with an explicit reason.
 - `POST /api/session`, `GET /api/session`, `POST /api/session/logout` - same-origin session cookie exchange, status check, and revocation/logout.
 - `GET /api/sessions` - the read-only session list (slice 1). Accepts `Authorization: Bearer <token>` or a valid `ghub_session` cookie; see [Sessions](sessions.md#sessions-read-only-slice-1).
 - `GET /api/mail/peers`, `GET /api/mail/threads`, `GET /api/mail/threads/:threadId`, `GET /api/mail/commands/:commandId`, `POST /api/mail/messages` - authenticated owner mail & chat endpoints backed by `ghub-mcp-store.mjs`; see "Owner mail & chat" below.
+- `GET /api/mail/mesh`, `POST /api/mail/mesh/sync` - the hub's Colony Mesh identity and the inbox/event sync behind the same chat access rule; see "Colony chat and device pairing" below.
 - `GET /api/events?limit=60&cursor=...` - bounded pages of the event log, newest first. Only `ts`, `type`, `agent` and `project` cross the boundary; event payloads are never returned.
 - `GET /api/works?limit=60&cursor=...` - bounded pages of blocked work, newest first. The cursor tracks a position in the ordering, not a snapshot: rows inserted or moved ahead of the cursor can be missed in that walk, and previously returned rows moved behind it can be repeated.
 - `GET /api/queue` - a read-only owner queue. It matches blocked reasons against `ownerActionable` and repositories against the allowlist, ignoring repository case. Unknown or future update times sort first, then the oldest updates, with rowid as a tie-breaker. The first 100 matches are returned; `truncated` marks further matches. The page refreshes every 60 seconds by default.
@@ -424,14 +425,14 @@ When configured with a session token and a mail store directory (`mailDir` / `GH
 | `failed` | `transport-receipt` | A linked transport receipt reported failure. |
 | `unknown` | `acknowledgement-file` | Acknowledgement file is corrupt or unreadable. |
 
-`delivered`, `read` and `answered` are never claimed and are explicitly returned in `unavailable_states: ["delivered", "read", "answered"]`. On a dropped connection or timeout during `POST /api/mail/messages`, the dashboard UI does not blindly retry `POST`; it marks the send outcome uncertain, keeps the draft and `commandId`, and reconciles against `GET /api/mail/commands/:commandId`.
+Without a Mesh transport, `delivered`, `read` and `answered` are never claimed and are explicitly returned in `unavailable_states: ["delivered", "read", "answered"]`. With a Mesh transport they are claimed only from a Mesh conversation's recorded events (see "Colony chat and device pairing" below). On a dropped connection or timeout during `POST /api/mail/messages`, the dashboard UI does not blindly retry `POST`; it marks the send outcome uncertain, keeps the draft and `commandId`, and reconciles against `GET /api/mail/commands/:commandId`.
 
-### Colony chat and device pairing (part of #236)
+### Colony chat and device pairing (#236)
 
-This is one part of #236, not the whole of it: it is the dashboard's local chat
-surface over the existing mail store. What #236 asks for that this part does
-**not** do is listed under "Remaining integration" below; nothing here should be
-read as an operational colony chat on the mesh.
+The dashboard's chat surface over the existing mail store, and — when a Mesh
+transport is configured — over the existing Colony Mesh under the hub's own
+registered identity. Native desktop and mobile clients are still deferred (see
+"Still remaining from #236" below).
 
 The Mail view is the colony's chat interface. With `mailDir` configured, any
 agent or lane worker the status view has observed is addressable from the same
@@ -440,10 +441,12 @@ group, or the whole colony (`@colony`). A group or colony message is one
 message per recipient and reports a result for each recipient.
 
 **Delivery state.** Each message shows what really happened to it:
-`accepted`, `delivered`, `read`, `answered` or `unavailable`. Only `accepted`
-has an evidence path, so `delivered`, `read` and `answered` are listed in
-`unavailable_states` and never claimed. Accepted is not delivered: a message is
-queued in the local mail store and nothing here proves it reached a recipient.
+`accepted`, `delivered`, `read`, `answered` or `unavailable`. Accepted is not
+delivered: a message queued in the local mail store, or merely accepted by the
+Mesh, proves nothing reached a recipient. Without a Mesh transport only
+`accepted` has an evidence path, so `delivered`, `read` and `answered` are listed
+in `unavailable_states` and never claimed. With a Mesh transport they are claimed
+only from the conversation's recorded events.
 
 **Message text** is stored only in the local mail store, bounded by size
 (`MAX_BODY_CHARS`), age and count (retention prunes on each send). Bodies never
@@ -499,32 +502,56 @@ unrecorded, so a retry sends only what is missing, and a recipient that
 succeeded is never sent twice. Concurrent replays of the same command wait on
 the first and share its result.
 
-**Recipients.** `GET /api/mail/recipients` lists configured peers plus the
-agents and lane workers the status view observed, each with the reachability it
-saw. Messages travel through the existing local mail store; there is no second
-delivery path.
+**Recipients.** `GET /api/mail/recipients` lists configured peers, the agents
+and lane workers the status view observed, and any Colony Mesh installation
+address the hub has resolved or that wrote to it, each with the reachability it
+saw.
 
-**Remaining integration (not in this part of #236).** #236 also calls for the
-registered Hub identity, Mesh transport, and authenticated inbound
-conversation/reply evidence, plus native desktop and mobile clients. None of
-those is here yet:
+**Colony Mesh transport.** When a Mesh transport is configured (`meshUrl` /
+`GHUB_MESH_URL` or `meshIdentityUrl` / `GHUB_MESH_IDENTITY_URL`, with
+`meshAgent` / `GHUB_MESH_AGENT` defaulting to `garden-hub`), messages travel
+through the existing Colony Mesh — there is no second delivery path:
 
-- Messages are written to the local mail store only. They are not sent over the
-  Mesh, so a recipient on another machine does not receive them until a later
-  part connects the store to the Mesh.
-- There is no registered Hub identity; pairing issues a local device token, not
-  a Mesh-authenticated identity.
-- Inbound replies and conversation evidence are not authenticated: a message
-  from a peer is a mail-store record, and its `delivered`, `read` and `answered`
-  stages stay unavailable until a later part records that evidence.
-- Native desktop and mobile clients are deferred; the pairing routes and the
-  QR payload are the contract they will use.
+- The hub joins Mesh under its **own registered identity** through
+  identity-runtime's join, never an agent's sidecar or credential, and sends
+  each message as itself. A recipient sees the hub's own Mesh ID as the sender.
+- A message is written to the local mail store first, then sent over Mesh by
+  message id (Mesh's own idempotency reuses the conversation on a retry). A
+  Mesh failure never loses the local message: its stage simply stays `accepted`.
+- **Delivery evidence** is read back from the conversation's recorded events
+  over the hub's own inbox capability: `delivered`, `visible`, `replied`,
+  `failed`. `accepted` is still not delivered — only a recorded report raises
+  the stage, and a reply requires a recorded `replied` event. The decision is
+  the proven `meshStage` rule in `tools/ghub-mesh-rules.ts`.
+- **Inbound items** are read from the hub's own Mesh inbox. Mesh writes the
+  verified `[mesh from <mesh ID>]` (or `[mesh reply from <mesh ID> re
+  conversation_id=<id>]`) first line itself, so arrival is authenticated
+  evidence; a frame without that line is refused. An inbound item is recorded in
+  the mail store and its sender becomes addressable, so the owner can reply over
+  the Mesh. Its stage is still `accepted`: nobody reported seeing or answering
+  it.
+- The Mesh state file (`mesh-deliveries.json`) keeps only ids, addresses, event
+  types and the inbox cursor — never message text and never a credential.
+  Message text only ever lands in the local mail store.
+
+`GET /api/mail/mesh` reports the hub's Mesh identity, resolved addresses and
+inbox cursor (no credential, no message text). `POST /api/mail/mesh/sync` reads
+the inbox and re-reads the tracked conversations' events, behind the same chat
+access rule and exact-`Origin` requirement as `POST /api/mail/messages`.
+
+**Still remaining from #236.** Native desktop (Windows and macOS) and mobile
+(Android) clients are deferred; the pairing routes and the QR payload are the
+contract they will use. Offline/busy agent queueing waits on the Mesh supporting
+it.
 
 **Proven rules.** The pairing, wrong-code rate limit, device-token, chat-access,
 delivery-stage and fan-out command decisions live in `tools/ghub-chat-rules.ts`
-and are proven with gdp-wired (24 laws), with a broken variant refused in
-`tests/fixtures/gdp/broken-chat-rules.ts`. The server, pairing store and mail
-service import those functions, so the proven code is the code that runs.
+(24 laws) and the Mesh delivery-stage decision lives in
+`tools/ghub-mesh-rules.ts` (8 laws), proven with gdp-wired, with broken variants
+refused in `tests/fixtures/gdp/broken-chat-rules.ts` and
+`tests/fixtures/gdp/broken-mesh-rules.ts`. The server, pairing store, mail
+service and Mesh transport import those functions, so the proven code is the
+code that runs.
 
 ### Work database schema
 

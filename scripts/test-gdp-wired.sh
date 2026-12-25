@@ -99,4 +99,17 @@ if [ "$fanout_broken_rc" -ne 1 ] || ! grep -q "1 broken" <<<"$fanout_broken_out"
   echo "$fanout_broken_out"; echo "ERROR: broken fan-out rule was not refused" >&2; exit 1
 fi
 
+echo "==> Colony Mesh delivery-stage rules (expect 8 proven)"
+mesh_out="$(gdp-wired check --no-propose tools/ghub-mesh-rules.ts 2>&1)" || { echo "$mesh_out"; exit 1; }
+grep -q "8 of 8 stated laws proven" <<<"$mesh_out" || { echo "$mesh_out"; echo "ERROR: mesh rules not proven" >&2; exit 1; }
+
+echo "==> Negative control: Mesh stage rule that ignores a recorded reply (expect broken)"
+set +e
+mesh_broken_out="$(gdp-wired check --no-propose tests/fixtures/gdp/broken-mesh-rules.ts 2>&1)"
+mesh_broken_rc=$?
+set -e
+if [ "$mesh_broken_rc" -ne 1 ] || ! grep -q "1 broken" <<<"$mesh_broken_out"; then
+  echo "$mesh_broken_out"; echo "ERROR: broken mesh rule was not refused" >&2; exit 1
+fi
+
 echo "gdp-wired self-test passed."

@@ -1,0 +1,645 @@
+// Colony Mesh transport for colony chat (#236): the hub's own registered Mesh
+// identity, messages travelling through the existing Mesh, and authenticated
+// inbound conversation/reply evidence. Run: node --test tools/ghub-mesh.test.mjs
+//
+// The delivery-stage decision lives in tools/ghub-mesh-rules.ts and is proven
+// with gdp-wired; these tests drive the real functions the transport and the
+// mail service import.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { request } from 'node:http';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+import { createDashboardMail } from './ghub-dashboard-mail.mjs';
+import { createDashboardServer } from './ghub-dashboard.mjs';
+import {
+  MESH_STAGE_NAMES, createMeshTransport, meshStageName, parseInboxFrame, resolveMeshTarget, stageFromEvents,
+} from './ghub-mesh-transport.mjs';
+import { meshStage } from './ghub-mesh-rules.ts';
+
+function makeTempDir(prefix = 'ghub-mesh-test-') {
+  return mkdtempSync(join(tmpdir(), prefix));
+}
+
+function jsonResponse(body, status = 200) {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { 'content-type': 'application/json' },
+  });
+}
+
+function sseResponse(frames) {
+  const encoder = new TextEncoder();
+  const stream = new ReadableStream({
+    start(controller) {
+      for (const frame of frames) controller.enqueue(encoder.encode(frame));
+      controller.close();
+    },
+  });
+  return new Response(stream, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+}
+
+// A fake Colony Mesh + identity-runtime: the same routes and shapes the real
+// gateway and identity-runtime answer with. Every request is recorded so a
+// test can assert what the hub actually sent and under whose identity.
+function fakeMesh({ meshId = 'garden-hub-garden-hub-1a2b3c4d@nams-mac', inbox = [], conversations = {} } = {}) {
+  const calls = [];
+  const sent = [];
+  const reports = [];
+  const state = { inbox: [...inbox], conversations: { ...conversations } };
+
+  const fetchImpl = async (url, options = {}) => {
+    const parsed = new URL(String(url));
+    const body = options.body ? JSON.parse(options.body) : null;
+    calls.push({ method: options.method ?? 'GET', path: parsed.pathname, body, headers: options.headers ?? {} });
+
+    if (parsed.pathname === '/identity-runtime/garden-hub/join') {
+      return jsonResponse({
+        leaseId: 'lease-1',
+        sessionToken: 'session-token-secret',
+        expiresAt: Date.now() + 30 * 60 * 1000,
+        meshEnrollment: {
+          status: 'enrolled',
+          meshId,
+          heartbeatCredential: 'inbox-capability-secret',
+          leaseExpiresAt: Date.now() + 30 * 60 * 1000,
+        },
+      });
+    }
+    if (parsed.pathname === '/identity-runtime/continuity/mesh/list') {
+      return jsonResponse({
+        'codex-codex-9f8e7d6c@nams-mac': { status: 'online' },
+        'claude-claude-11223344@nams-mac': { status: 'offline' },
+      });
+    }
+    if (parsed.pathname === '/identity-runtime/continuity/mesh/send') {
+      sent.push(body);
+      const target = body.target;
+      const id = `conv-${sent.length}`;
+      return jsonResponse({
+        results: { [target]: { status: 'accepted', conversationId: id } },
+      });
+    }
+    if (parsed.pathname.endsWith('/heartbeat')) {
+      return jsonResponse({ ok: true });
+    }
+    if (parsed.pathname === '/a2a') {
+      if (body && body.method === 'tasks/get') {
+        reports.push(body);
+        const conversation = state.conversations[body.params.conversationId];
+        return jsonResponse({
+          jsonrpc: '2.0', id: body.id,
+          result: { id: body.params.conversationId, events: conversation ?? [] },
+        });
+      }
+      return jsonResponse({ jsonrpc: '2.0', id: body?.id ?? null, error: { code: -32601, message: 'unknown' } });
+    }
+    if (parsed.pathname === '/a2a/inbox/events') {
+      const after = Number(parsed.searchParams.get('after') ?? '0');
+      const frames = state.inbox
+        .filter((item) => item.cursor > after)
+        .map((item) => `id: ${item.cursor}\nevent: inbound\ndata: ${JSON.stringify(item)}\n\n`);
+      return sseResponse(frames);
+    }
+    return jsonResponse({ error: 'not found' }, 404);
+  };
+
+  return { fetchImpl, calls, sent, reports, state, meshId };
+}
+
+// ---------------------------------------------------------------------------
+// 1. Proven delivery-stage rule, driven through the real functions
+// ---------------------------------------------------------------------------
+
+test('MESH-1: the proven meshStage rule decides the stage; accepted is not delivered', () => {
+  // Every combination: a stage above accepted needs its recorded evidence.
+  for (const accepted of [0, 1]) {
+    for (const delivered of [0, 1]) {
+      for (const visible of [0, 1]) {
+        for (const replied of [0, 1]) {
+          for (const failed of [0, 1]) {
+            const level = meshStage(accepted, delivered, visible, replied, failed);
+            assert.ok(level >= 0 && level <= 4, 'level is in range');
+            const name = meshStageName(accepted, delivered, visible, replied, failed);
+            assert.equal(name, MESH_STAGE_NAMES[level]);
+            if (level === 1) assert.ok(delivered >= 1 || visible >= 1 || replied >= 1, 'delivered needs evidence');
+            if (level === 2) assert.ok(visible >= 1, 'read needs visible');
+            if (level === 3) assert.ok(replied >= 1, 'answered needs a reply');
+            if (level === 4) assert.ok(failed >= 1, 'unavailable needs a failure');
+            if (accepted >= 1 && !delivered && !visible && !replied && !failed) {
+              assert.equal(level, 0, 'accepted with no report is not delivered');
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // stageFromEvents: only the recorded event types raise the stage.
+  assert.equal(stageFromEvents([]).stage, 'accepted');
+  assert.equal(stageFromEvents([{ type: 'accepted' }]).stage, 'accepted');
+  assert.equal(stageFromEvents([{ type: 'delivered' }]).stage, 'delivered');
+  assert.equal(stageFromEvents([{ type: 'delivered' }, { type: 'visible' }]).stage, 'read');
+  assert.equal(stageFromEvents([{ type: 'visible' }, { type: 'replied', content: 'done', createdAt: '2026-12-10T10:05:00.000Z' }]).stage, 'answered');
+  assert.equal(stageFromEvents([{ type: 'delivery_failed' }]).stage, 'unavailable');
+  assert.equal(stageFromEvents([{ type: 'failed' }]).stage, 'unavailable');
+
+  // A recorded reply carries its text and time, read from the conversation.
+  const answered = stageFromEvents([
+    { type: 'accepted' }, { type: 'delivered' }, { type: 'visible' },
+    { type: 'replied', content: 'on it', createdAt: '2026-12-10T10:05:00.000Z' },
+  ]);
+  assert.equal(answered.stage, 'answered');
+  assert.deepEqual(answered.reply, { content: 'on it', at: '2026-12-10T10:05:00.000Z' });
+  assert.equal(answered.observed_at, '2026-12-10T10:05:00.000Z');
+});
+
+// ---------------------------------------------------------------------------
+// 2. The hub's own registered Mesh identity
+// ---------------------------------------------------------------------------
+
+test('MESH-2: the hub joins Mesh under its own identity and sends as itself, never as an agent', async () => {
+  const mesh = fakeMesh();
+  const transport = createMeshTransport({
+    agent: 'garden-hub',
+    harness: 'garden-hub',
+    cwd: '/hub',
+    machine: 'nams-mac.local',
+    fetchImpl: mesh.fetchImpl,
+    now: () => Date.parse('2026-12-10T10:00:00.000Z'),
+  });
+
+  const sent = await transport.send({
+    to: 'codex-codex-9f8e7d6c@nams-mac',
+    content: 'stand-up in five',
+    messageId: 'msg-1',
+  });
+  assert.equal(sent.status, 'accepted');
+  assert.equal(sent.conversationId, 'conv-1');
+  assert.equal(sent.meshId, 'codex-codex-9f8e7d6c@nams-mac');
+
+  // The join was the hub's own identity with its own installation metadata.
+  const join = mesh.calls.find((call) => call.path.endsWith('/join'));
+  assert.ok(join, 'the hub joined Mesh');
+  assert.equal(join.path, '/identity-runtime/garden-hub/join');
+  assert.equal(join.body.clientId, 'garden-hub');
+  assert.equal(join.body.mesh.harness, 'garden-hub');
+  assert.equal(join.body.mesh.machine, 'nams-mac');
+  assert.equal(join.body.mesh.cwd, '/hub');
+
+  // The send went through the hub's continuity grant with the hub's own mesh
+  // ID as `from`: a recipient sees the true sender.
+  assert.equal(mesh.sent.length, 1);
+  assert.equal(mesh.sent[0].from, mesh.meshId);
+  assert.equal(mesh.sent[0].target, 'codex-codex-9f8e7d6c@nams-mac');
+  assert.equal(mesh.sent[0].content, 'stand-up in five');
+  assert.equal(mesh.sent[0].messageId, 'msg-1');
+  const sendCall = mesh.calls.find((call) => call.path.endsWith('/mesh/send'));
+  assert.equal(sendCall.body.leaseId, 'lease-1');
+  assert.equal(sendCall.body.sessionToken, 'session-token-secret');
+
+  // A bare agent name resolves to its online mesh ID; an offline one does not.
+  const directory = await transport.list();
+  assert.equal(resolveMeshTarget('codex', directory), 'codex-codex-9f8e7d6c@nams-mac');
+  assert.equal(resolveMeshTarget('claude', directory), null, 'offline agent is not addressed');
+  assert.equal(resolveMeshTarget('nobody', directory), null);
+
+  // An unknown recipient is reported unavailable, never accepted.
+  const missing = await transport.send({ to: 'nobody', content: 'hello', messageId: 'msg-2' });
+  assert.equal(missing.status, 'unavailable');
+  assert.equal(missing.conversationId, null);
+});
+
+test('MESH-3: the Mesh inbox trusts only the verified sender line, and delivery evidence is read back', async () => {
+  // Mesh writes the `[mesh from <mesh ID>]` first line itself. A frame whose
+  // first line is not that line has no trusted sender.
+  const verified = parseInboxFrame(
+    'id: 4\nevent: inbound\ndata: {"cursor":4,"conversationId":"c-1","sender":"mesh-service@local","content":"[mesh from codex-codex-9f8e7d6c@nams-mac]\\nhello","createdAt":"2026-12-10T10:01:00.000Z"}\n\n',
+  );
+  assert.equal(verified.cursor, 4);
+  assert.equal(verified.from, 'codex-codex-9f8e7d6c@nams-mac');
+  assert.equal(verified.body, 'hello');
+
+  const reply = parseInboxFrame(
+    'id: 5\nevent: inbound\ndata: {"cursor":5,"conversationId":"c-2","content":"[mesh reply from claude-claude-11223344@nams-mac re conversation_id=conv-1]\\nall done"}\n\n',
+  );
+  assert.equal(reply.from, 'claude-claude-11223344@nams-mac');
+  assert.equal(reply.replyTo, 'conv-1');
+  assert.equal(reply.body, 'all done');
+
+  // A spoofed sender line or a malformed frame is refused.
+  assert.equal(parseInboxFrame('data: {"cursor":6,"conversationId":"c-3","content":"hello from me"}'), null);
+  assert.equal(parseInboxFrame('data: not-json'), null);
+  assert.equal(parseInboxFrame('event: error\ndata: {"message":"no"}'), null);
+
+  const mesh = fakeMesh({
+    inbox: [
+      { cursor: 4, conversationId: 'c-1', sender: 'mesh-service@local', content: '[mesh from codex-codex-9f8e7d6c@nams-mac]\nhello', createdAt: '2026-12-10T10:01:00.000Z' },
+    ],
+    conversations: {
+      'conv-1': [
+        { sequence: 1, type: 'accepted', content: 'stand-up', createdAt: '2026-12-10T10:00:00.000Z' },
+        { sequence: 2, type: 'delivered', content: null, createdAt: '2026-12-10T10:00:30.000Z' },
+      ],
+    },
+  });
+  const transport = createMeshTransport({ fetchImpl: mesh.fetchImpl, now: () => Date.parse('2026-12-10T10:00:00.000Z') });
+
+  const items = await transport.inbox({ after: 0, waitMs: 50 });
+  assert.equal(items.length, 1);
+  assert.equal(items[0].from, 'codex-codex-9f8e7d6c@nams-mac');
+  assert.equal(items[0].body, 'hello');
+
+  // Delivery evidence is read from the recorded conversation, with the hub's
+  // own inbox capability as the bearer.
+  const stage = await transport.stageFor('conv-1');
+  assert.equal(stage.stage, 'delivered');
+  assert.equal(stage.provenance, 'mesh-conversation');
+  const tasksGet = mesh.reports.find((rpc) => rpc.method === 'tasks/get');
+  assert.equal(tasksGet.params.conversationId, 'conv-1');
+  const a2aCall = mesh.calls.find((call) => call.path === '/a2a');
+  assert.equal(a2aCall.headers.authorization, 'Bearer inbox-capability-secret');
+});
+
+// ---------------------------------------------------------------------------
+// 3. Mail service over the Mesh: evidence-backed stages, text never leaks
+// ---------------------------------------------------------------------------
+
+test('MESH-4: a message travels through Mesh and its stage comes from recorded events, not from acceptance', async () => {
+  const dir = makeTempDir();
+  try {
+    const mesh = fakeMesh();
+    const transport = createMeshTransport({ fetchImpl: mesh.fetchImpl, now: () => Date.parse('2026-12-10T10:00:00.000Z') });
+    const mail = createDashboardMail({
+      mailDir: dir,
+      actor: 'owner',
+      peers: ['codex-codex-9f8e7d6c@nams-mac'],
+      meshTransport: transport,
+      now: () => new Date('2026-12-10T10:00:00.000Z'),
+    });
+
+    const sent = await mail.sendMessage({
+      commandId: 'cmd-mesh-1',
+      to: 'codex-codex-9f8e7d6c@nams-mac',
+      body: 'secret plan for the colony',
+    });
+    assert.equal(sent.outcome.stage, 'accepted');
+    assert.equal(sent.outcome.mesh_status, 'accepted');
+    assert.equal(sent.outcome.conversation_id, 'conv-1');
+
+    // Accepted is not delivered: nothing reported yet.
+    let history = mail.getThreadHistory(sent.outcome.thread_id);
+    assert.equal(history.messages[0].delivery.stage, 'accepted');
+    assert.equal(history.messages[0].delivery.provenance, 'mesh-conversation');
+    assert.deepEqual(history.unavailable_states, [], 'Mesh supplies delivered/read/answered evidence');
+
+    // The recipient reports delivered, then visible, then a reply.
+    mesh.state.conversations['conv-1'] = [
+      { sequence: 1, type: 'accepted', createdAt: '2026-12-10T10:00:00.000Z' },
+      { sequence: 2, type: 'delivered', createdAt: '2026-12-10T10:00:30.000Z' },
+    ];
+    let synced = await mail.syncMesh({ waitMs: 20 });
+    assert.equal(synced.tracked, 1);
+    history = mail.getThreadHistory(sent.outcome.thread_id);
+    assert.equal(history.messages[0].delivery.stage, 'delivered');
+
+    mesh.state.conversations['conv-1'].push(
+      { sequence: 3, type: 'visible', createdAt: '2026-12-10T10:01:00.000Z' },
+      { sequence: 4, type: 'replied', content: 'on it now', createdAt: '2026-12-10T10:02:00.000Z' },
+    );
+    await mail.syncMesh({ waitMs: 20 });
+    history = mail.getThreadHistory(sent.outcome.thread_id);
+    assert.equal(history.messages[0].delivery.stage, 'answered');
+    assert.equal(history.messages.length, 2, 'the reply is stored in the same thread');
+    assert.equal(history.messages[1].body, 'on it now');
+    assert.equal(history.messages[1].reply_to, sent.outcome.message_id);
+
+    // Message text never enters the Mesh state file, the ledger or the receipt.
+    const meshState = readFileSync(join(dir, 'mesh-deliveries.json'), 'utf8');
+    assert.equal(meshState.includes('secret plan'), false);
+    assert.equal(meshState.includes('on it now'), false);
+    assert.equal(meshState.includes('inbox-capability-secret'), false);
+    assert.equal(meshState.includes('session-token-secret'), false);
+    const ledger = readFileSync(join(dir, 'owner-mail-receipts.json'), 'utf8');
+    assert.equal(ledger.includes('secret plan'), false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('MESH-5: an inbound Mesh item is recorded as delivered evidence and can be answered', async () => {
+  const dir = makeTempDir();
+  try {
+    const mesh = fakeMesh({
+      inbox: [
+        {
+          cursor: 7, conversationId: 'conv-in', sender: 'mesh-service@local',
+          content: '[mesh from codex-codex-9f8e7d6c@nams-mac]\nneed the release notes',
+          createdAt: '2026-12-10T10:03:00.000Z',
+        },
+      ],
+    });
+    const transport = createMeshTransport({ fetchImpl: mesh.fetchImpl, now: () => Date.parse('2026-12-10T10:00:00.000Z') });
+    const mail = createDashboardMail({
+      mailDir: dir, actor: 'owner', peers: [], meshTransport: transport,
+      now: () => new Date('2026-12-10T10:04:00.000Z'),
+    });
+
+    const synced = await mail.syncMesh({ waitMs: 20 });
+    assert.equal(synced.inbound, 1);
+    assert.equal(synced.cursor, 7);
+
+    // The inbound message is in the thread list, with authenticated arrival
+    // evidence but still only accepted (nobody reported seeing it).
+    const threads = mail.listThreads({});
+    assert.equal(threads.threads.length, 1);
+    const inbound = threads.threads[0].latest_message;
+    assert.equal(inbound.from, 'codex-codex-9f8e7d6c@nams-mac');
+    assert.equal(inbound.body, 'need the release notes');
+    assert.equal(inbound.delivery.stage, 'accepted');
+    assert.equal(inbound.delivery.provenance, 'mesh-inbox');
+
+    // A second sync does not duplicate the item: the cursor advanced.
+    const again = await mail.syncMesh({ waitMs: 20 });
+    assert.equal(again.inbound, 0);
+    assert.equal(mail.listThreads({}).threads[0].message_count, 1);
+
+    // The sender is now addressable, so the owner can reply over the Mesh.
+    const recipients = mail.listRecipients();
+    assert.ok(recipients.recipients.some((entry) => entry.id === 'codex-codex-9f8e7d6c@nams-mac'));
+    const reply = await mail.sendMessage({
+      commandId: 'cmd-mesh-reply',
+      replyTo: inbound.id,
+      body: 'here they are',
+    });
+    assert.equal(reply.outcome.to, 'codex-codex-9f8e7d6c@nams-mac');
+    assert.equal(reply.outcome.mesh_status, 'accepted');
+    assert.equal(mesh.sent.length, 1);
+    assert.equal(mesh.sent[0].from, mesh.meshId);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('MESH-6: an unreachable Mesh never loses the local message; its stage stays accepted', async () => {
+  const dir = makeTempDir();
+  try {
+    const failing = {
+      agent: 'garden-hub',
+      async send() { throw new Error('connection refused'); },
+      async inbox() { throw new Error('connection refused'); },
+      async stageFor() { throw new Error('connection refused'); },
+    };
+    const mail = createDashboardMail({
+      mailDir: dir, actor: 'owner', peers: ['codex-codex-9f8e7d6c@nams-mac'], meshTransport: failing,
+      now: () => new Date('2026-12-10T10:00:00.000Z'),
+    });
+    const sent = await mail.sendMessage({
+      commandId: 'cmd-mesh-down',
+      to: 'codex-codex-9f8e7d6c@nams-mac',
+      body: 'are you there',
+    });
+    assert.equal(sent.outcome.stage, 'accepted');
+    assert.equal(sent.outcome.mesh_status, 'unavailable');
+    const history = mail.getThreadHistory(sent.outcome.thread_id);
+    assert.equal(history.messages[0].delivery.stage, 'accepted');
+    assert.equal(history.messages[0].delivery.provenance, 'mail-store');
+
+    await assert.rejects(
+      () => mail.syncMesh({ waitMs: 20 }),
+      (error) => error.status === 503,
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('MESH-8: two messages in one Mesh conversation are both kept, not collapsed into one id', async () => {
+  const dir = makeTempDir();
+  try {
+    const mesh = fakeMesh({
+      inbox: [
+        {
+          cursor: 11, conversationId: 'conv-multi', sender: 'mesh-service@local',
+          content: '[mesh from codex-codex-9f8e7d6c@nams-mac]\nfirst question',
+          createdAt: '2026-12-10T10:03:00.000Z',
+        },
+        {
+          cursor: 12, conversationId: 'conv-multi', sender: 'mesh-service@local',
+          content: '[mesh from codex-codex-9f8e7d6c@nams-mac]\nsecond question',
+          createdAt: '2026-12-10T10:04:00.000Z',
+        },
+      ],
+    });
+    const transport = createMeshTransport({ fetchImpl: mesh.fetchImpl, now: () => Date.parse('2026-12-10T10:00:00.000Z') });
+    const mail = createDashboardMail({
+      mailDir: dir, actor: 'owner', peers: [], meshTransport: transport,
+      now: () => new Date('2026-12-10T10:05:00.000Z'),
+    });
+
+    const synced = await mail.syncMesh({ waitMs: 20 });
+    assert.equal(synced.inbound, 2, 'both items in one conversation are recorded');
+    assert.equal(synced.cursor, 12);
+
+    const bodies = mail.listThreads({}).threads
+      .flatMap((thread) => mail.getThreadHistory(thread.thread_id).messages)
+      .map((message) => message.body)
+      .sort();
+    assert.deepEqual(bodies, ['first question', 'second question']);
+
+    // A third item in the same conversation, seen later, is also kept.
+    mesh.state.inbox.push({
+      cursor: 13, conversationId: 'conv-multi', sender: 'mesh-service@local',
+      content: '[mesh from codex-codex-9f8e7d6c@nams-mac]\nthird question',
+      createdAt: '2026-12-10T10:06:00.000Z',
+    });
+    const third = await mail.syncMesh({ waitMs: 20 });
+    assert.equal(third.inbound, 1);
+    assert.equal(third.cursor, 13);
+    const all = mail.listThreads({}).threads
+      .flatMap((thread) => mail.getThreadHistory(thread.thread_id).messages)
+      .map((message) => message.body);
+    assert.ok(all.includes('third question'));
+
+    // Re-syncing the same cursor adds nothing: a duplicate is still a duplicate.
+    const again = await mail.syncMesh({ waitMs: 20 });
+    assert.equal(again.inbound, 0);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('MESH-9: two replies recorded in one Mesh conversation are both kept', async () => {
+  const dir = makeTempDir();
+  try {
+    const mesh = fakeMesh();
+    const transport = createMeshTransport({ fetchImpl: mesh.fetchImpl, now: () => Date.parse('2026-12-10T10:00:00.000Z') });
+    const mail = createDashboardMail({
+      mailDir: dir, actor: 'owner', peers: ['codex-codex-9f8e7d6c@nams-mac'], meshTransport: transport,
+      now: () => new Date('2026-12-10T10:00:00.000Z'),
+    });
+    const sent = await mail.sendMessage({
+      commandId: 'cmd-mesh-two-replies',
+      to: 'codex-codex-9f8e7d6c@nams-mac',
+      body: 'please send both halves',
+    });
+    const conversationId = sent.outcome.conversation_id;
+    mesh.state.conversations[conversationId] = [
+      { sequence: 1, type: 'accepted', createdAt: '2026-12-10T10:00:00.000Z' },
+      { sequence: 2, type: 'replied', content: 'first half', createdAt: '2026-12-10T10:02:00.000Z' },
+    ];
+    await mail.syncMesh({ waitMs: 20 });
+    let history = mail.getThreadHistory(sent.outcome.thread_id);
+    assert.equal(history.messages.length, 2);
+    assert.ok(history.messages.some((message) => message.body === 'first half'));
+
+    // A later reply in the same conversation arrives as its own message.
+    mesh.state.conversations[conversationId].push(
+      { sequence: 3, type: 'replied', content: 'second half', createdAt: '2026-12-10T10:05:00.000Z' },
+    );
+    await mail.syncMesh({ waitMs: 20 });
+    history = mail.getThreadHistory(sent.outcome.thread_id);
+    const bodies = history.messages.map((message) => message.body);
+    assert.ok(bodies.includes('first half'), 'the earlier reply is kept');
+    assert.ok(bodies.includes('second half'), 'the later reply is recorded');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('MESH-10: the inbox cursor skips an unrecordable frame but never past an item that failed to record', async () => {
+  const dir = makeTempDir();
+  try {
+    const mesh = fakeMesh({
+      inbox: [
+        {
+          cursor: 21, conversationId: 'conv-cursor', sender: 'mesh-service@local',
+          content: '[mesh from codex-codex-9f8e7d6c@nams-mac]\n',
+          createdAt: '2026-12-10T10:03:00.000Z',
+        },
+        {
+          cursor: 22, conversationId: 'conv-cursor', sender: 'mesh-service@local',
+          content: '[mesh from codex-codex-9f8e7d6c@nams-mac]\nkept later',
+          createdAt: '2026-12-10T10:04:00.000Z',
+        },
+      ],
+    });
+    const transport = createMeshTransport({ fetchImpl: mesh.fetchImpl, now: () => Date.parse('2026-12-10T10:00:00.000Z') });
+    const mail = createDashboardMail({
+      mailDir: dir, actor: 'owner', peers: [], meshTransport: transport,
+      now: () => new Date('2026-12-10T10:05:00.000Z'),
+    });
+
+    // The mail store cannot be written: the item's text must not be lost, so
+    // the cursor stays before it and the next sync retries it.
+    const blocked = join(dir, 'messages');
+    writeFileSync(blocked, 'not a directory');
+    const failed = await mail.syncMesh({ waitMs: 20 });
+    assert.equal(failed.inbound, 0);
+    assert.equal(failed.cursor, 21, 'the empty frame is behind the cursor; the unrecorded item is not');
+
+    rmSync(blocked, { force: true });
+    const synced = await mail.syncMesh({ waitMs: 20 });
+    assert.equal(synced.cursor, 22, 'both frames are now behind the cursor');
+    assert.equal(synced.inbound, 1, 'the empty frame is skipped; the real item is recorded');
+    const bodies = mail.listThreads({}).threads
+      .flatMap((thread) => mail.getThreadHistory(thread.thread_id).messages)
+      .map((message) => message.body);
+    assert.deepEqual(bodies, ['kept later']);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 4. HTTP routes: the Mesh identity and sync behind the chat access rule
+// ---------------------------------------------------------------------------
+
+function sendUnix(socketPath, path, { method = 'GET', headers = {}, body } = {}) {
+  return new Promise((resolve, reject) => {
+    const req = request(
+      { socketPath, path, method, headers: { host: '127.0.0.1:47820', ...headers } },
+      (res) => {
+        let data = '';
+        res.setEncoding('utf8');
+        res.on('data', (chunk) => { data += chunk; });
+        res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, body: data }));
+      },
+    );
+    req.on('error', reject);
+    if (body !== undefined) req.write(body);
+    req.end();
+  });
+}
+
+async function startUnix(options) {
+  const server = createDashboardServer(options);
+  const socketPath = join(makeTempDir('ghub-mesh-sock-'), 's');
+  await new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(socketPath, resolve);
+  });
+  return { socketPath, close: () => new Promise((resolve) => server.close(resolve)) };
+}
+
+test('MESH-7: the Mesh routes report the hub identity and sync behind the chat access rule', async () => {
+  const dir = makeTempDir();
+  const token = 'test-mesh-owner-token-secret-xyz';
+  const mesh = fakeMesh({
+    inbox: [
+      {
+        cursor: 2, conversationId: 'conv-http', sender: 'mesh-service@local',
+        content: '[mesh from codex-codex-9f8e7d6c@nams-mac]\nhello over http',
+        createdAt: '2026-12-10T10:01:00.000Z',
+      },
+    ],
+  });
+  const transport = createMeshTransport({ fetchImpl: mesh.fetchImpl, now: () => Date.parse('2026-12-10T10:00:00.000Z') });
+  const running = await startUnix({
+    eventsDir: dir, sessionToken: token, mailDir: dir, mailActor: 'owner',
+    mailPeers: ['codex-codex-9f8e7d6c@nams-mac'],
+    meshTransport: transport,
+    allowedHosts: ['hub.lan:47820'], allowedOrigins: ['https://hub.lan:47820'],
+    now: () => new Date('2026-12-10T10:00:00.000Z'),
+  });
+  try {
+    const { socketPath } = running;
+    const host = { host: 'hub.lan:47820' };
+    const auth = { ...host, authorization: `Bearer ${token}` };
+
+    // On the private-network web view the identity read needs no token (the
+    // owner's decision), and it never returns a credential.
+    const info = await sendUnix(socketPath, '/api/mail/mesh', { headers: host });
+    assert.equal(info.status, 200);
+    const body = JSON.parse(info.body);
+    assert.equal(body.configured, true);
+    assert.equal(body.agent, 'garden-hub');
+    assert.equal(info.body.includes('secret'), false, 'no credential is returned');
+
+    // An anonymous sync is refused: the no-token web view still needs the exact
+    // Origin, and a native client needs a paired device token.
+    const noOrigin = await sendUnix(socketPath, '/api/mail/mesh/sync', { method: 'POST', headers: host });
+    assert.equal(noOrigin.status, 403);
+    assert.equal(JSON.parse(noOrigin.body).reason, 'invalid-origin');
+
+    const synced = await sendUnix(socketPath, '/api/mail/mesh/sync', {
+      method: 'POST', headers: { ...auth, origin: 'https://hub.lan:47820' },
+    });
+    assert.equal(synced.status, 200);
+    assert.equal(JSON.parse(synced.body).inbound, 1);
+
+    // The message is visible in threads with the authenticated inbound stage.
+    const threads = JSON.parse((await sendUnix(socketPath, '/api/mail/threads', { headers: auth })).body);
+    assert.equal(threads.threads.length, 1);
+    assert.equal(threads.threads[0].latest_message.delivery.provenance, 'mesh-inbox');
+
+    // Wrong method is refused.
+    const getSync = await sendUnix(socketPath, '/api/mail/mesh/sync', { headers: auth });
+    assert.equal(getSync.status, 405);
+  } finally {
+    await running.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

@@ -12,9 +12,13 @@
 //   - 'failed'          (linked transport receipt reporting failure)
 //   - 'unknown'         (corrupt acknowledgement file)
 // Each message also carries a `stage` from the issue's vocabulary: accepted,
-// delivered, read, answered, unavailable. Only 'accepted' has an evidence path,
-// so that is all a message ever claims; 'delivered', 'read' and 'answered' are
-// listed in unavailable_states and never returned as a stage.
+// delivered, read, answered, unavailable. Without a Mesh transport only
+// 'accepted' has an evidence path, so that is all a message ever claims and
+// 'delivered', 'read' and 'answered' are listed in unavailable_states. With a
+// Mesh transport the message travels through the existing Mesh and the stage
+// comes from the conversation's recorded events (ghub-mesh-transport.mjs), so
+// delivered, read and answered are claimed only when a recipient reported
+// them. Accepted is not delivered either way.
 //
 // Fan-out (#236) sends one message per recipient, each with its own receipt
 // and its own delivery state. A message is addressed to a configured peer or
@@ -28,15 +32,25 @@ import { join } from 'node:path';
 import { createStore } from './ghub-mcp-store.mjs';
 import { assertCommandId, receiptFor, TransportHostError } from './ghub-transport-host.mjs';
 import { deliveryLevel, fanoutCommand, fanoutCount } from './ghub-chat-rules.ts';
+import { MeshTransportError, meshStageName } from './ghub-mesh-transport.mjs';
 
 const LEDGER_FILE = 'owner-mail-receipts.json';
 const LEDGER_VERSION = 1;
+// Where the Mesh conversation id of each sent message and the inbox cursor are
+// kept. No message text is stored here: only ids and times.
+const MESH_FILE = 'mesh-deliveries.json';
+const MESH_VERSION = 1;
+// A Mesh installation address: agent-installation@machine. It is what the hub
+// addresses over the Mesh, so an agent that wrote to the hub can be answered.
+const MESH_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}@[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const MAX_BODY_CHARS = 20_000;
 const DEFAULT_PAGE_LIMIT = 20;
 const MAX_PAGE_LIMIT = 100;
 const SAFE_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const CURSOR_PATTERN = /^[A-Za-z0-9_-]{1,512}$/;
 const MAX_FANOUT = 64;
+// The most Mesh conversations whose recorded events are re-read in one sync.
+const MAX_MESH_TRACKED = 50;
 const DEFAULT_RETENTION_DAYS = 30;
 const DEFAULT_MAX_STORED_MESSAGES = 2000;
 export const UNAVAILABLE_DELIVERY_STATES = Object.freeze(['delivered', 'read', 'answered']);
@@ -142,6 +156,19 @@ function readLedgerFile(path) {
   }
 }
 
+// A stable mail-store id for one Mesh item or reply. The conversation id and
+// the item's own identity (cursor or reply sequence) are both part of the id,
+// so two items in one conversation never collide; a combined id that would
+// exceed the safe-identifier length is shortened by a digest of itself rather
+// than dropped.
+function meshMessageId(prefix, conversationId, suffix) {
+  const raw = `${prefix}-${conversationId}-${suffix}`;
+  if (SAFE_ID_PATTERN.test(raw) && !raw.includes('..')) return raw;
+  const digest = createHash('sha256').update(raw).digest('hex').slice(0, 32);
+  const id = `${prefix}-${digest}`;
+  return SAFE_ID_PATTERN.test(id) && !id.includes('..') ? id : null;
+}
+
 function computePayloadHash({ to, body, threadId, replyTo }) {
   return createHash('sha256')
     .update(JSON.stringify({
@@ -182,12 +209,34 @@ function findLinkedTransportReceipt(messageId, receipts) {
   return null;
 }
 
+// The Mesh delivery state: which Mesh conversation each sent message id got,
+// the Mesh address each recipient name resolved to, and the inbox cursor. No
+// message text, no credential: only ids, addresses and a cursor.
+function readMeshState(path) {
+  if (!existsSync(path)) return { version: MESH_VERSION, messages: {}, inbound: {}, addresses: {}, inbox_cursor: 0 };
+  try {
+    const stored = JSON.parse(readFileSync(path, 'utf8'));
+    if (!stored || typeof stored !== 'object' || Array.isArray(stored)) return null;
+    if (stored.version !== MESH_VERSION) return null;
+    if (!stored.messages || typeof stored.messages !== 'object' || Array.isArray(stored.messages)) return null;
+    if (!stored.addresses || typeof stored.addresses !== 'object' || Array.isArray(stored.addresses)) return null;
+    if (!Number.isSafeInteger(stored.inbox_cursor) || stored.inbox_cursor < 0) return null;
+    if (stored.inbound !== undefined
+      && (!stored.inbound || typeof stored.inbound !== 'object' || Array.isArray(stored.inbound))) return null;
+    if (stored.inbound === undefined) stored.inbound = {};
+    return stored;
+  } catch {
+    return null;
+  }
+}
+
 export function createDashboardMail({
   mailDir,
   actor = 'owner',
   peers = [],
   transportHost = null,
   recipientProvider = null,
+  meshTransport = null,
   retentionDays = DEFAULT_RETENTION_DAYS,
   maxStoredMessages = DEFAULT_MAX_STORED_MESSAGES,
   now = () => new Date(),
@@ -213,6 +262,8 @@ export function createDashboardMail({
       listThreads: unavailable,
       getThreadHistory: unavailable,
       getReceipt: unavailable,
+      meshInfo: () => ({ source: 'available', configured: false, agent: null, addresses: {}, cursor: 0, tracked: 0 }),
+      syncMesh: async () => unavailable(),
     };
   }
 
@@ -251,6 +302,13 @@ export function createDashboardMail({
   function currentPeers() {
     const set = new Set(configuredPeers);
     for (const name of providerNames()) set.add(name);
+    // A Mesh installation address the hub has resolved (or that wrote to the
+    // hub) can be answered, so it is a valid recipient for a reply.
+    if (hasMesh) {
+      for (const address of Object.keys(meshAddresses())) {
+        if (MESH_ID_PATTERN.test(address)) set.add(address);
+      }
+    }
     return set;
   }
 
@@ -291,6 +349,381 @@ export function createDashboardMail({
     writeJsonAtomically(ledgerPath(), state);
   }
 
+  // ---------------------------------------------------------------------
+  // Colony Mesh transport (#236). Messages travel through the existing Mesh
+  // under the hub's own registered identity (ghub-mesh-transport.mjs); no
+  // second delivery path. The Mesh state file keeps only ids, addresses and
+  // the event types a conversation recorded — never message text, never a
+  // credential. The stage a message may claim is always computed from those
+  // recorded events through the proven meshStageName rule, so accepted stays
+  // accepted until a recipient reports delivered, visible or replied.
+  // ---------------------------------------------------------------------
+  const hasMesh = meshTransport !== null && meshTransport !== undefined;
+  if (hasMesh) {
+    if (typeof meshTransport !== 'object'
+      || typeof meshTransport.send !== 'function'
+      || typeof meshTransport.inbox !== 'function'
+      || typeof meshTransport.stageFor !== 'function') {
+      throw new Error('meshTransport must provide send, inbox and stageFor');
+    }
+  }
+
+  function meshStatePath() {
+    return join(normalizedMailDir, MESH_FILE);
+  }
+
+  function loadMeshState() {
+    const state = readMeshState(meshStatePath());
+    if (state === null) fail(503, 'Mesh delivery state unavailable', 'mesh-state-corrupt');
+    return state;
+  }
+
+  function saveMeshState(state) {
+    ensureDir(normalizedMailDir);
+    writeJsonAtomically(meshStatePath(), state);
+  }
+
+  function unavailableStages() {
+    return hasMesh ? [] : [...UNAVAILABLE_DELIVERY_STATES];
+  }
+
+  // The Mesh address of a recipient, if one was ever resolved for it. Inbound
+  // senders are remembered too, so a message from the Mesh can be answered.
+  function meshAddresses() {
+    if (!hasMesh) return {};
+    try {
+      return loadMeshState().addresses;
+    } catch {
+      return {};
+    }
+  }
+
+  function meshDelivery(message) {
+    if (!hasMesh) return null;
+    let state;
+    try {
+      state = loadMeshState();
+    } catch {
+      return {
+        stage: 'unavailable',
+        state: 'unknown',
+        provenance: 'mesh-conversation',
+        observed_at: null,
+      };
+    }
+    const entry = state.messages[message.id];
+    if (!entry || typeof entry !== 'object') return null;
+    if (typeof entry.conversation_id !== 'string' || entry.conversation_id === '') {
+      // Mesh accepted nothing for this message: it stays accepted by the hub
+      // and never claims a delivery stage.
+      return null;
+    }
+    const types = new Set(Array.isArray(entry.events) ? entry.events : []);
+    const stage = meshStageName(
+      1,
+      types.has('delivered') ? 1 : 0,
+      types.has('visible') ? 1 : 0,
+      types.has('replied') ? 1 : 0,
+      types.has('failed') || types.has('delivery_failed') ? 1 : 0,
+    );
+    return {
+      stage,
+      state: stage === 'unavailable' ? 'failed' : stage === 'accepted' ? 'accepted' : stage,
+      provenance: 'mesh-conversation',
+      observed_at: typeof entry.observed_at === 'string' && entry.observed_at !== ''
+        ? entry.observed_at
+        : (typeof entry.accepted_at === 'string' ? entry.accepted_at : message.createdAt),
+      conversation_id: entry.conversation_id,
+      ...(typeof entry.mesh_id === 'string' && entry.mesh_id !== '' ? { mesh_id: entry.mesh_id } : {}),
+      ...(typeof entry.reply_message_id === 'string' ? { reply_message_id: entry.reply_message_id } : {}),
+    };
+  }
+
+  // An inbound item that arrived through the Mesh inbox. Mesh wrote the
+  // verified `[mesh from <mesh ID>]` sender line itself, so arrival is
+  // authenticated evidence that the item reached the hub. It is still only
+  // accepted: no recipient reported seeing or answering it.
+  function meshInbound(message) {
+    if (!hasMesh) return null;
+    let state;
+    try {
+      state = loadMeshState();
+    } catch {
+      return null;
+    }
+    const entry = state.inbound[message.id];
+    if (!entry || typeof entry !== 'object') return null;
+    return {
+      stage: 'accepted',
+      state: 'received',
+      provenance: 'mesh-inbox',
+      observed_at: typeof entry.received_at === 'string' && entry.received_at !== ''
+        ? entry.received_at
+        : message.createdAt,
+      ...(typeof entry.from === 'string' && entry.from !== '' ? { mesh_id: entry.from } : {}),
+      ...(typeof entry.conversation_id === 'string' && entry.conversation_id !== ''
+        ? { conversation_id: entry.conversation_id }
+        : {}),
+    };
+  }
+
+  // A fan-out recipient's delivery: the Mesh conversation's stage when the
+  // message travelled over Mesh, otherwise accepted (queued in the store).
+  function fanoutDeliveryFor(receipt) {
+    const messageId = receipt && receipt.outcome && typeof receipt.outcome.message_id === 'string'
+      ? receipt.outcome.message_id
+      : null;
+    if (messageId !== null) {
+      const mesh = meshDelivery({ id: messageId, createdAt: receipt.recorded_at });
+      if (mesh !== null) return mesh;
+    }
+    return { stage: 'accepted', state: 'queued', provenance: 'mail-store' };
+  }
+
+  // Send one stored message over the Mesh as the hub. A transport failure is
+  // reported, never fatal: the message is already in the local mail store and
+  // its stage stays accepted.
+  async function sendOverMesh({ to, body, messageId }) {
+    if (!hasMesh) return null;
+    let outcome;
+    try {
+      outcome = await meshTransport.send({ to, content: body, messageId });
+    } catch (error) {
+      return {
+        status: 'unavailable',
+        reason: error instanceof MeshTransportError ? (error.reason ?? 'mesh-unavailable') : 'mesh-unavailable',
+      };
+    }
+    if (outcome && outcome.status === 'accepted' && typeof outcome.conversationId === 'string' && outcome.conversationId !== '') {
+      return {
+        status: 'accepted',
+        conversation_id: outcome.conversationId,
+        ...(typeof outcome.meshId === 'string' && outcome.meshId !== '' ? { mesh_id: outcome.meshId } : {}),
+      };
+    }
+    return {
+      status: 'unavailable',
+      ...(outcome && typeof outcome.meshId === 'string' && outcome.meshId !== '' ? { mesh_id: outcome.meshId } : {}),
+    };
+  }
+
+  function recordMeshSend({ messageId, threadId, to, outcome }) {
+    if (!outcome) return;
+    try {
+      const state = loadMeshState();
+      const at = clockIso();
+      if (outcome.status === 'accepted') {
+        state.messages[messageId] = {
+          conversation_id: outcome.conversation_id,
+          ...(outcome.mesh_id ? { mesh_id: outcome.mesh_id } : {}),
+          to,
+          thread_id: threadId,
+          accepted_at: at,
+          observed_at: at,
+          events: ['accepted'],
+        };
+        if (outcome.mesh_id) state.addresses[to] = outcome.mesh_id;
+      } else {
+        state.messages[messageId] = {
+          conversation_id: null,
+          ...(outcome.mesh_id ? { mesh_id: outcome.mesh_id } : {}),
+          to,
+          thread_id: threadId,
+          accepted_at: at,
+          observed_at: null,
+          events: [],
+          mesh_status: 'unavailable',
+        };
+        if (outcome.mesh_id) state.addresses[to] = outcome.mesh_id;
+      }
+      saveMeshState(state);
+    } catch {
+      // A Mesh state write failure must never lose the local message.
+    }
+  }
+
+  // Refresh Mesh evidence: read the hub's own inbox for inbound items, record
+  // them as delivered messages, and re-read the recorded events of the tracked
+  // conversations. Message text only ever lands in the mail store.
+  async function syncMesh({ waitMs } = {}) {
+    if (!hasMesh) fail(503, 'Mesh transport is not configured', 'mesh-unavailable');
+    const state = loadMeshState();
+    let items = [];
+    try {
+      items = await meshTransport.inbox({
+        after: state.inbox_cursor,
+        ...(waitMs === undefined ? {} : { waitMs }),
+      });
+    } catch (error) {
+      if (error instanceof MeshTransportError) {
+        fail(503, 'Mesh transport is unavailable', error.reason ?? 'mesh-unavailable');
+      }
+      fail(503, 'Mesh transport is unavailable', 'mesh-unavailable');
+    }
+    const list = Array.isArray(items) ? items : [];
+    const store = storeNow();
+
+    // Which sent message a Mesh conversation belongs to, so a reply lands in
+    // the same thread and answers the right message.
+    const origins = new Map();
+    for (const [messageId, entry] of Object.entries(state.messages)) {
+      if (entry && typeof entry.conversation_id === 'string' && entry.conversation_id !== '') {
+        origins.set(entry.conversation_id, {
+          messageId,
+          threadId: typeof entry.thread_id === 'string' ? entry.thread_id : undefined,
+        });
+      }
+    }
+
+    let inbound = 0;
+    let cursor = state.inbox_cursor;
+    for (const item of list) {
+      if (!item || typeof item !== 'object') continue;
+      if (!Number.isSafeInteger(item.cursor) || item.cursor <= state.inbox_cursor) continue;
+      const from = typeof item.from === 'string' ? item.from : '';
+      const body = typeof item.body === 'string' ? item.body : '';
+      // An item that can never be recorded is skipped, and the cursor moves
+      // past it so one malformed frame cannot stall the inbox forever.
+      if (!MESH_ID_PATTERN.test(from) || body === '') {
+        if (item.cursor > cursor) cursor = item.cursor;
+        continue;
+      }
+      if (typeof item.conversationId !== 'string' || item.conversationId === '') {
+        if (item.cursor > cursor) cursor = item.cursor;
+        continue;
+      }
+      // One conversation can carry several inbound messages: the id carries
+      // the item's cursor too, so a second message in the same conversation
+      // is its own record and never collides with the first.
+      const id = meshMessageId('mesh', item.conversationId, String(item.cursor));
+      if (id === null) {
+        if (item.cursor > cursor) cursor = item.cursor;
+        continue;
+      }
+      const origin = typeof item.replyTo === 'string' ? origins.get(item.replyTo) ?? null : null;
+      try {
+        const result = store.recordInbound({
+          id,
+          from,
+          body: body.slice(0, MAX_BODY_CHARS),
+          ...(origin && origin.threadId ? { threadId: origin.threadId } : {}),
+          ...(origin ? { replyTo: origin.messageId } : {}),
+          ...(typeof item.createdAt === 'string' && item.createdAt !== '' ? { createdAt: item.createdAt } : {}),
+        });
+        if (!result.duplicate) inbound += 1;
+        state.addresses[from] = from;
+        state.inbound[id] = {
+          from,
+          conversation_id: item.conversationId,
+          ...(typeof item.replyTo === 'string' && item.replyTo !== '' ? { reply_to: item.replyTo } : {}),
+          received_at: typeof item.createdAt === 'string' && item.createdAt !== '' ? item.createdAt : clockIso(),
+        };
+        if (item.cursor > cursor) cursor = item.cursor;
+      } catch {
+        // The store could not record this item: stop here and leave the
+        // cursor before it, so the next sync retries it instead of losing its
+        // text permanently.
+        break;
+      }
+    }
+    state.inbox_cursor = cursor;
+
+    // Re-read the recorded events of the most recent tracked conversations.
+    const tracked = Object.entries(state.messages)
+      .filter(([, entry]) => entry && typeof entry.conversation_id === 'string' && entry.conversation_id !== '')
+      .sort((left, right) => String(right[1].accepted_at ?? '').localeCompare(String(left[1].accepted_at ?? '')))
+      .slice(0, MAX_MESH_TRACKED);
+    for (const [messageId, entry] of tracked) {
+      let stage;
+      try {
+        stage = await meshTransport.stageFor(entry.conversation_id, { accepted: true });
+      } catch {
+        continue;
+      }
+      if (!stage || typeof stage !== 'object') continue;
+      entry.events = Array.isArray(stage.events) ? [...stage.events] : ['accepted'];
+      if (typeof stage.observed_at === 'string' && stage.observed_at !== '') entry.observed_at = stage.observed_at;
+      // Recorded replies are stored as messages in the mail store, never in
+      // the Mesh state file; only their ids are kept here. One conversation
+      // can carry several replies, so each gets its own id from the reply's
+      // sequence (or time when the conversation recorded none) and none is
+      // dropped.
+      const recorded = Array.isArray(stage.replies) && stage.replies.length > 0
+        ? stage.replies
+        : (stage.reply && typeof stage.reply.content === 'string' && stage.reply.content !== ''
+          ? [stage.reply]
+          : []);
+      const replyIds = [];
+      for (const reply of recorded) {
+        if (!reply || typeof reply.content !== 'string' || reply.content === '') continue;
+        // A reply's identity: its recorded sequence when the conversation
+        // recorded one, else its time, else a digest of its own text so an
+        // undated reply is still kept exactly once.
+        let suffix = Number.isSafeInteger(reply.sequence) ? `s${reply.sequence}` : null;
+        if (suffix === null && typeof reply.at === 'string' && reply.at !== '') {
+          suffix = reply.at.replace(/[^A-Za-z0-9]/g, '');
+        }
+        if (suffix === null || suffix === '') {
+          suffix = `h${createHash('sha256').update(reply.content).digest('hex').slice(0, 16)}`;
+        }
+        const replyId = meshMessageId('mesh-reply', entry.conversation_id, suffix);
+        if (replyId === null) continue;
+        const replyFrom = typeof entry.mesh_id === 'string' && MESH_ID_PATTERN.test(entry.mesh_id) ? entry.mesh_id : entry.to;
+        try {
+          store.recordInbound({
+            id: replyId,
+            from: replyFrom,
+            body: reply.content.slice(0, MAX_BODY_CHARS),
+            ...(typeof entry.thread_id === 'string' && entry.thread_id !== '' ? { threadId: entry.thread_id } : {}),
+            replyTo: messageId,
+            ...(typeof reply.at === 'string' && reply.at !== '' ? { createdAt: reply.at } : {}),
+          });
+          replyIds.push(replyId);
+          state.inbound[replyId] = {
+            from: replyFrom,
+            conversation_id: entry.conversation_id,
+            reply_to: entry.conversation_id,
+            received_at: typeof reply.at === 'string' && reply.at !== '' ? reply.at : clockIso(),
+          };
+        } catch {
+          // The reply text could not be recorded; the stage still reflects
+          // the recorded event.
+        }
+      }
+      if (replyIds.length > 0) entry.reply_message_id = replyIds[replyIds.length - 1];
+    }
+
+    saveMeshState(state);
+    return {
+      source: 'available',
+      configured: true,
+      agent: typeof meshTransport.agent === 'string' ? meshTransport.agent : null,
+      inbound,
+      cursor: state.inbox_cursor,
+      tracked: tracked.length,
+    };
+  }
+
+  function meshInfo() {
+    if (!hasMesh) {
+      return { source: 'available', configured: false, agent: null, addresses: {}, cursor: 0, tracked: 0 };
+    }
+    let state;
+    try {
+      state = loadMeshState();
+    } catch {
+      return { source: 'unavailable', configured: true, agent: meshTransport.agent ?? null, reason: 'mesh-state-corrupt' };
+    }
+    return {
+      source: 'available',
+      configured: true,
+      agent: typeof meshTransport.agent === 'string' ? meshTransport.agent : null,
+      addresses: { ...state.addresses },
+      cursor: state.inbox_cursor,
+      tracked: Object.keys(state.messages).length,
+    };
+  }
+
   const inflight = new Map();
   let ledgerQueue = Promise.resolve();
 
@@ -306,6 +739,15 @@ export function createDashboardMail({
   // refinements) has an evidence path, so delivered/read/answered are never
   // claimed. `state` and `provenance` keep the finer-grained, existing names.
   function deliveryFor(message, transportReceipts) {
+    // A message that travelled through Colony Mesh is judged by its recorded
+    // conversation events, through the proven meshStage rule: accepted until a
+    // recipient reported delivered, visible or replied.
+    const mesh = meshDelivery(message);
+    if (mesh !== null) return mesh;
+    // An inbound message reached the hub through the Mesh inbox: Mesh wrote the
+    // verified sender line itself, so arrival is authenticated evidence.
+    const inbound = meshInbound(message);
+    if (inbound !== null) return inbound;
     const ack = storeNow().readAcknowledgement(message.id, message.to);
     if (ack && ack.corrupt === true) {
       return {
@@ -489,6 +931,13 @@ export function createDashboardMail({
             ...(replyTo === null ? {} : { replyTo }),
           });
 
+      // The message travels through the existing Colony Mesh when a transport
+      // is wired. The Mesh call is idempotent by message id, so a retry after a
+      // crash reuses the same conversation instead of sending twice. A Mesh
+      // failure never loses the local message: its stage simply stays accepted.
+      const meshOutcome = await sendOverMesh({ to: msg.to, body, messageId: msg.id });
+      if (meshOutcome) recordMeshSend({ messageId: msg.id, threadId: msg.threadId, to: msg.to, outcome: meshOutcome });
+
       const at = clockIso();
       const receipt = receiptFor(
         `${id}\u0000${to}`,
@@ -499,6 +948,12 @@ export function createDashboardMail({
           to: msg.to,
           status: 'queued',
           stage: 'accepted',
+          ...(meshOutcome
+            ? {
+                mesh_status: meshOutcome.status,
+                ...(meshOutcome.conversation_id ? { conversation_id: meshOutcome.conversation_id } : {}),
+              }
+            : {}),
         },
         at,
       );
@@ -690,7 +1145,7 @@ export function createDashboardMail({
           to: recipient,
           ok: true,
           receipt,
-          delivery: { stage: 'accepted', state: 'queued', provenance: 'mail-store' },
+          delivery: fanoutDeliveryFor(receipt),
         };
         results.push(result);
         await recordFanoutResult(id, recipient, result);
@@ -802,7 +1257,7 @@ export function createDashboardMail({
       complete: next === null && dropped === 0,
       incomplete_reasons,
       dropped,
-      unavailable_states: [...UNAVAILABLE_DELIVERY_STATES],
+      unavailable_states: unavailableStages(),
     };
   }
 
@@ -848,7 +1303,7 @@ export function createDashboardMail({
       complete: next === null && dropped === 0,
       incomplete_reasons,
       dropped,
-      unavailable_states: [...UNAVAILABLE_DELIVERY_STATES],
+      unavailable_states: unavailableStages(),
     };
   }
 
@@ -879,6 +1334,13 @@ export function createDashboardMail({
     const recipients = [];
     for (const peer of recipientPeers) {
       recipients.push({ id: peer, name: peer, kind: 'peer', online: null, state: 'unknown' });
+    }
+    // Mesh installation addresses the hub has resolved (or that wrote to the
+    // hub) are addressable too, so a reply can be sent to whoever wrote in.
+    for (const address of Object.keys(meshAddresses())) {
+      if (!MESH_ID_PATTERN.test(address)) continue;
+      if (recipients.some((entry) => entry.id === address)) continue;
+      recipients.push({ id: address, name: address, kind: 'mesh', online: null, state: 'unknown' });
     }
     if (typeof recipientProvider === 'function') {
       let value = [];
@@ -913,7 +1375,7 @@ export function createDashboardMail({
       actor: normalizedActor,
       colony: COLONY_RECIPIENT,
       recipients,
-      unavailable_states: [...UNAVAILABLE_DELIVERY_STATES],
+      unavailable_states: unavailableStages(),
     };
   }
 
@@ -928,5 +1390,7 @@ export function createDashboardMail({
     listThreads,
     getThreadHistory,
     getReceipt,
+    meshInfo,
+    syncMesh,
   };
 }

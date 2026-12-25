@@ -40,6 +40,12 @@ merge pull requests.
   and [`tools/ghub-chat-rules.ts`](../tools/ghub-chat-rules.ts): device pairing
   (single-use expiring codes, digests only, revocation, wrong-code rate limit),
   the pairing QR encoder, and the gdp-wired-proven chat rules the server imports.
+- [`tools/ghub-mesh-transport.mjs`](../tools/ghub-mesh-transport.mjs) and
+  [`tools/ghub-mesh-rules.ts`](../tools/ghub-mesh-rules.ts): the hub's own
+  registered Colony Mesh identity (joined through identity-runtime, never an
+  agent's sidecar), sending through the existing Mesh, reading the conversation's
+  recorded delivery events and the hub's own inbox, and the gdp-wired-proven
+  `meshStage` rule that decides which stage those events support.
 - [`tools/ghub-transport.mjs`](../tools/ghub-transport.mjs) and
   [`tools/ghub-transport-host.mjs`](../tools/ghub-transport-host.mjs),
   [`ghub-transport-acp.mjs`](../tools/ghub-transport-acp.mjs),

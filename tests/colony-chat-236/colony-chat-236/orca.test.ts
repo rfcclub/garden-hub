@@ -36,3 +36,27 @@ test('CHAT-236 cross-site-refused', () => {
 test('CHAT-236 retention-prunes', () => {
   expect(() => runNodeCase('tools/ghub-chat.test.mjs', 'CHAT-9: retention prunes stored message text by age and count')).not.toThrow();
 });
+
+test('CHAT-236 hub-mesh-identity', () => {
+  expect(() => runNodeCase('tools/ghub-mesh.test.mjs', 'MESH-2: the hub joins Mesh under its own identity and sends as itself, never as an agent')).not.toThrow();
+});
+
+test('CHAT-236 mesh-transport', () => {
+  expect(() => runNodeCase('tools/ghub-mesh.test.mjs', 'MESH-4: a message travels through Mesh and its stage comes from recorded events, not from acceptance')).not.toThrow();
+});
+
+test('CHAT-236 mesh-inbound-evidence', () => {
+  expect(() => runNodeCase('tools/ghub-mesh.test.mjs', 'MESH-5: an inbound Mesh item is recorded as delivered evidence and can be answered')).not.toThrow();
+});
+
+test('CHAT-236 mesh-stage-rules', () => {
+  expect(() => runNodeCase('tools/ghub-mesh.test.mjs', 'MESH-1: the proven meshStage rule decides the stage; accepted is not delivered')).not.toThrow();
+});
+
+test('CHAT-236 mesh-unverified-frame', () => {
+  expect(() => runNodeCase('tools/ghub-mesh.test.mjs', 'MESH-3: the Mesh inbox trusts only the verified sender line, and delivery evidence is read back')).not.toThrow();
+});
+
+test('CHAT-236 mesh-accepted-not-delivered', () => {
+  expect(() => runNodeCase('tools/ghub-mesh.test.mjs', 'MESH-4: a message travels through Mesh and its stage comes from recorded events, not from acceptance')).not.toThrow();
+});
