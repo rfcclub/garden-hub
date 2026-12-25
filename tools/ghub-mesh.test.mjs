@@ -416,6 +416,99 @@ test('MESH-6: an unreachable Mesh never loses the local message; its stage stays
   }
 });
 
+test('MESH-8: two messages in one Mesh conversation are both kept, not collapsed into one id', async () => {
+  const dir = makeTempDir();
+  try {
+    const mesh = fakeMesh({
+      inbox: [
+        {
+          cursor: 11, conversationId: 'conv-multi', sender: 'mesh-service@local',
+          content: '[mesh from codex-codex-9f8e7d6c@nams-mac]\nfirst question',
+          createdAt: '2026-12-10T10:03:00.000Z',
+        },
+        {
+          cursor: 12, conversationId: 'conv-multi', sender: 'mesh-service@local',
+          content: '[mesh from codex-codex-9f8e7d6c@nams-mac]\nsecond question',
+          createdAt: '2026-12-10T10:04:00.000Z',
+        },
+      ],
+    });
+    const transport = createMeshTransport({ fetchImpl: mesh.fetchImpl, now: () => Date.parse('2026-12-10T10:00:00.000Z') });
+    const mail = createDashboardMail({
+      mailDir: dir, actor: 'owner', peers: [], meshTransport: transport,
+      now: () => new Date('2026-12-10T10:05:00.000Z'),
+    });
+
+    const synced = await mail.syncMesh({ waitMs: 20 });
+    assert.equal(synced.inbound, 2, 'both items in one conversation are recorded');
+    assert.equal(synced.cursor, 12);
+
+    const bodies = mail.listThreads({}).threads
+      .flatMap((thread) => mail.getThreadHistory(thread.thread_id).messages)
+      .map((message) => message.body)
+      .sort();
+    assert.deepEqual(bodies, ['first question', 'second question']);
+
+    // A third item in the same conversation, seen later, is also kept.
+    mesh.state.inbox.push({
+      cursor: 13, conversationId: 'conv-multi', sender: 'mesh-service@local',
+      content: '[mesh from codex-codex-9f8e7d6c@nams-mac]\nthird question',
+      createdAt: '2026-12-10T10:06:00.000Z',
+    });
+    const third = await mail.syncMesh({ waitMs: 20 });
+    assert.equal(third.inbound, 1);
+    assert.equal(third.cursor, 13);
+    const all = mail.listThreads({}).threads
+      .flatMap((thread) => mail.getThreadHistory(thread.thread_id).messages)
+      .map((message) => message.body);
+    assert.ok(all.includes('third question'));
+
+    // Re-syncing the same cursor adds nothing: a duplicate is still a duplicate.
+    const again = await mail.syncMesh({ waitMs: 20 });
+    assert.equal(again.inbound, 0);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('MESH-9: two replies recorded in one Mesh conversation are both kept', async () => {
+  const dir = makeTempDir();
+  try {
+    const mesh = fakeMesh();
+    const transport = createMeshTransport({ fetchImpl: mesh.fetchImpl, now: () => Date.parse('2026-12-10T10:00:00.000Z') });
+    const mail = createDashboardMail({
+      mailDir: dir, actor: 'owner', peers: ['codex-codex-9f8e7d6c@nams-mac'], meshTransport: transport,
+      now: () => new Date('2026-12-10T10:00:00.000Z'),
+    });
+    const sent = await mail.sendMessage({
+      commandId: 'cmd-mesh-two-replies',
+      to: 'codex-codex-9f8e7d6c@nams-mac',
+      body: 'please send both halves',
+    });
+    const conversationId = sent.outcome.conversation_id;
+    mesh.state.conversations[conversationId] = [
+      { sequence: 1, type: 'accepted', createdAt: '2026-12-10T10:00:00.000Z' },
+      { sequence: 2, type: 'replied', content: 'first half', createdAt: '2026-12-10T10:02:00.000Z' },
+    ];
+    await mail.syncMesh({ waitMs: 20 });
+    let history = mail.getThreadHistory(sent.outcome.thread_id);
+    assert.equal(history.messages.length, 2);
+    assert.ok(history.messages.some((message) => message.body === 'first half'));
+
+    // A later reply in the same conversation arrives as its own message.
+    mesh.state.conversations[conversationId].push(
+      { sequence: 3, type: 'replied', content: 'second half', createdAt: '2026-12-10T10:05:00.000Z' },
+    );
+    await mail.syncMesh({ waitMs: 20 });
+    history = mail.getThreadHistory(sent.outcome.thread_id);
+    const bodies = history.messages.map((message) => message.body);
+    assert.ok(bodies.includes('first half'), 'the earlier reply is kept');
+    assert.ok(bodies.includes('second half'), 'the later reply is recorded');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 // ---------------------------------------------------------------------------
 // 4. HTTP routes: the Mesh identity and sync behind the chat access rule
 // ---------------------------------------------------------------------------

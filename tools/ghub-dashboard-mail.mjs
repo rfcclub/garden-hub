@@ -156,6 +156,19 @@ function readLedgerFile(path) {
   }
 }
 
+// A stable mail-store id for one Mesh item or reply. The conversation id and
+// the item's own identity (cursor or reply sequence) are both part of the id,
+// so two items in one conversation never collide; a combined id that would
+// exceed the safe-identifier length is shortened by a digest of itself rather
+// than dropped.
+function meshMessageId(prefix, conversationId, suffix) {
+  const raw = `${prefix}-${conversationId}-${suffix}`;
+  if (SAFE_ID_PATTERN.test(raw) && !raw.includes('..')) return raw;
+  const digest = createHash('sha256').update(raw).digest('hex').slice(0, 32);
+  const id = `${prefix}-${digest}`;
+  return SAFE_ID_PATTERN.test(id) && !id.includes('..') ? id : null;
+}
+
 function computePayloadHash({ to, body, threadId, replyTo }) {
   return createHash('sha256')
     .update(JSON.stringify({
@@ -572,8 +585,11 @@ export function createDashboardMail({
       const body = typeof item.body === 'string' ? item.body : '';
       if (!MESH_ID_PATTERN.test(from) || body === '') continue;
       if (typeof item.conversationId !== 'string' || item.conversationId === '') continue;
-      const id = `mesh-${item.conversationId}`;
-      if (!SAFE_ID_PATTERN.test(id) || id.includes('..')) continue;
+      // One conversation can carry several inbound messages: the id carries
+      // the item's cursor too, so a second message in the same conversation
+      // is its own record and never collides with the first.
+      const id = meshMessageId('mesh', item.conversationId, String(item.cursor));
+      if (id === null) continue;
       const origin = typeof item.replyTo === 'string' ? origins.get(item.replyTo) ?? null : null;
       try {
         const result = store.recordInbound({
@@ -613,33 +629,54 @@ export function createDashboardMail({
       if (!stage || typeof stage !== 'object') continue;
       entry.events = Array.isArray(stage.events) ? [...stage.events] : ['accepted'];
       if (typeof stage.observed_at === 'string' && stage.observed_at !== '') entry.observed_at = stage.observed_at;
-      // A recorded reply is stored as a message in the mail store, never in
-      // the Mesh state file; only its id is kept here.
-      if (stage.reply && typeof stage.reply.content === 'string' && stage.reply.content !== '') {
-        const replyId = `mesh-reply-${entry.conversation_id}`;
-        if (SAFE_ID_PATTERN.test(replyId) && !replyId.includes('..')) {
-          try {
-            store.recordInbound({
-              id: replyId,
-              from: typeof entry.mesh_id === 'string' && MESH_ID_PATTERN.test(entry.mesh_id) ? entry.mesh_id : entry.to,
-              body: stage.reply.content.slice(0, MAX_BODY_CHARS),
-              ...(typeof entry.thread_id === 'string' && entry.thread_id !== '' ? { threadId: entry.thread_id } : {}),
-              replyTo: messageId,
-              ...(typeof stage.reply.at === 'string' && stage.reply.at !== '' ? { createdAt: stage.reply.at } : {}),
-            });
-            entry.reply_message_id = replyId;
-            state.inbound[replyId] = {
-              from: typeof entry.mesh_id === 'string' && MESH_ID_PATTERN.test(entry.mesh_id) ? entry.mesh_id : entry.to,
-              conversation_id: entry.conversation_id,
-              reply_to: entry.conversation_id,
-              received_at: typeof stage.reply.at === 'string' && stage.reply.at !== '' ? stage.reply.at : clockIso(),
-            };
-          } catch {
-            // The reply text could not be recorded; the stage still reflects
-            // the recorded event.
-          }
+      // Recorded replies are stored as messages in the mail store, never in
+      // the Mesh state file; only their ids are kept here. One conversation
+      // can carry several replies, so each gets its own id from the reply's
+      // sequence (or time when the conversation recorded none) and none is
+      // dropped.
+      const recorded = Array.isArray(stage.replies) && stage.replies.length > 0
+        ? stage.replies
+        : (stage.reply && typeof stage.reply.content === 'string' && stage.reply.content !== ''
+          ? [stage.reply]
+          : []);
+      const replyIds = [];
+      for (const reply of recorded) {
+        if (!reply || typeof reply.content !== 'string' || reply.content === '') continue;
+        // A reply's identity: its recorded sequence when the conversation
+        // recorded one, else its time, else a digest of its own text so an
+        // undated reply is still kept exactly once.
+        let suffix = Number.isSafeInteger(reply.sequence) ? `s${reply.sequence}` : null;
+        if (suffix === null && typeof reply.at === 'string' && reply.at !== '') {
+          suffix = reply.at.replace(/[^A-Za-z0-9]/g, '');
+        }
+        if (suffix === null || suffix === '') {
+          suffix = `h${createHash('sha256').update(reply.content).digest('hex').slice(0, 16)}`;
+        }
+        const replyId = meshMessageId('mesh-reply', entry.conversation_id, suffix);
+        if (replyId === null) continue;
+        const replyFrom = typeof entry.mesh_id === 'string' && MESH_ID_PATTERN.test(entry.mesh_id) ? entry.mesh_id : entry.to;
+        try {
+          store.recordInbound({
+            id: replyId,
+            from: replyFrom,
+            body: reply.content.slice(0, MAX_BODY_CHARS),
+            ...(typeof entry.thread_id === 'string' && entry.thread_id !== '' ? { threadId: entry.thread_id } : {}),
+            replyTo: messageId,
+            ...(typeof reply.at === 'string' && reply.at !== '' ? { createdAt: reply.at } : {}),
+          });
+          replyIds.push(replyId);
+          state.inbound[replyId] = {
+            from: replyFrom,
+            conversation_id: entry.conversation_id,
+            reply_to: entry.conversation_id,
+            received_at: typeof reply.at === 'string' && reply.at !== '' ? reply.at : clockIso(),
+          };
+        } catch {
+          // The reply text could not be recorded; the stage still reflects
+          // the recorded event.
         }
       }
+      if (replyIds.length > 0) entry.reply_message_id = replyIds[replyIds.length - 1];
     }
 
     saveMeshState(state);

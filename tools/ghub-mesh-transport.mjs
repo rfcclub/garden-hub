@@ -58,16 +58,24 @@ export function stageFromEvents(events, { accepted = true } = {}) {
     types.has('replied') ? 1 : 0,
     types.has('failed') || types.has('delivery_failed') ? 1 : 0,
   );
-  const replied = list.find((event) => event && event.type === 'replied') ?? null;
+  // Every recorded reply, in the order the conversation recorded them: one
+  // conversation can carry several, and each is its own message in the mail
+  // store, so none may be dropped.
+  const replies = list
+    .filter((event) => event && event.type === 'replied' && typeof event.content === 'string')
+    .map((event, index) => ({
+      content: event.content,
+      at: typeof event.createdAt === 'string' ? event.createdAt : null,
+      sequence: Number.isSafeInteger(event.sequence) ? event.sequence : index,
+    }));
   return {
     stage,
     state: stage === 'unavailable' ? 'failed' : stage === 'accepted' ? 'accepted' : stage,
     provenance: 'mesh-conversation',
     observed_at: latestEventAt(list),
     events: [...types].sort(),
-    reply: replied && typeof replied.content === 'string'
-      ? { content: replied.content, at: typeof replied.createdAt === 'string' ? replied.createdAt : null }
-      : null,
+    reply: replies.length > 0 ? { content: replies[0].content, at: replies[0].at } : null,
+    replies,
   };
 }
 
