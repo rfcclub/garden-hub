@@ -13,6 +13,7 @@ import { request } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { EventEmitter } from 'node:events';
+import { spawn } from 'node:child_process';
 import { JSDOM, VirtualConsole } from 'jsdom';
 
 import {
@@ -628,6 +629,24 @@ test('CLIENT-7: the desktop window uses the system window on macOS and an instal
   }
   assert.deepEqual(settled, { opened: false, via: null });
   assert.deepEqual(attempts, ['msedge', 'chrome']);
+
+  // The real child_process.spawn reports a missing executable through its
+  // asynchronous 'error' event, not a throw: drive it for real so the host
+  // survives and reports honestly instead of dying on an unhandled error.
+  const realAttempts = [];
+  const missing = (command, args, options) => {
+    realAttempts.push(command);
+    return spawn(join(tmpdir(), 'ghub-no-such-browser'), args, options);
+  };
+  const realMissing = await openWindow('http://127.0.0.1:47830/', { platform: 'win32', spawnImpl: missing });
+  assert.deepEqual(realMissing, { opened: false, via: null });
+  assert.deepEqual(realAttempts, ['msedge', 'chrome'], 'both candidates are tried after a real ENOENT');
+
+  // And a real executable that does spawn is confirmed through its 'spawn'
+  // event before the window is reported open.
+  const present = (command, args, options) => spawn(process.execPath, ['-e', '0'], options);
+  const realOpened = await openWindow('http://127.0.0.1:47830/', { platform: 'win32', spawnImpl: present });
+  assert.deepEqual(realOpened, { opened: true, via: 'msedge' });
 });
 
 // ---------------------------------------------------------------------------
