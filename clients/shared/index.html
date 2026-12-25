@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="dark">
+  <title>Garden Hub Chat</title>
+  <link rel="stylesheet" href="/client.css">
+</head>
+<body>
+  <header>
+    <h1>Garden Hub</h1>
+    <span id="connection" class="badge" role="status" aria-live="polite">Checking hub…</span>
+  </header>
+  <main>
+    <section id="pairing" class="panel pairing" aria-labelledby="pairing-heading" hidden>
+      <h2 id="pairing-heading">Pair this device</h2>
+      <p class="muted">Scan the QR code the hub shows, or type its code. The code works once and expires in 10 minutes. There are no accounts or passwords.</p>
+      <form id="pairing-form" novalidate>
+        <label for="pairing-code">Pairing code</label>
+        <input id="pairing-code" name="code" autocomplete="off" spellcheck="false" placeholder="XXXX-XXXX-XXXX">
+        <label for="pairing-label">Device name</label>
+        <input id="pairing-label" name="label" autocomplete="off" placeholder="My laptop">
+        <button type="submit" id="pairing-submit" class="primary">Pair</button>
+      </form>
+      <p id="pairing-status" class="status muted" role="status" aria-live="polite"></p>
+    </section>
+
+    <section id="chat" class="panel chat" aria-labelledby="chat-heading" hidden>
+      <div class="row chat-head">
+        <h2 id="chat-heading">Colony chat</h2>
+        <button type="button" id="unpair">Unpair</button>
+      </div>
+
+      <form id="compose-form" class="compose" novalidate>
+        <label for="recipient">Recipient</label>
+        <select id="recipient" name="to"></select>
+        <fieldset class="group">
+          <legend>Or address several at once</legend>
+          <div id="group-list" class="group-list"></div>
+          <label class="colony"><input type="checkbox" id="group-colony"> Whole colony</label>
+        </fieldset>
+        <label for="compose-body">Message</label>
+        <textarea id="compose-body" name="body" rows="3" placeholder="Write a message…"></textarea>
+        <div class="row compose-actions">
+          <span id="compose-count" class="muted">0 / 20,000</span>
+          <button type="submit" id="send" class="primary">Send</button>
+        </div>
+        <p id="compose-status" class="status muted" role="status" aria-live="polite"></p>
+      </form>
+      <ul id="fanout-results" class="results" hidden></ul>
+
+      <section aria-labelledby="threads-heading">
+        <h2 id="threads-heading">Threads</h2>
+        <p id="threads-status" class="muted" role="status" aria-live="polite">Loading threads…</p>
+        <div id="threads" class="threads"></div>
+      </section>
+
+      <section aria-labelledby="history-heading">
+        <h2 id="history-heading">Conversation</h2>
+        <p id="history-status" class="muted" role="status" aria-live="polite">Choose a thread.</p>
+        <ol id="messages" class="messages"></ol>
+        <form id="reply-form" class="compose" hidden novalidate>
+          <label for="reply-body">Reply</label>
+          <textarea id="reply-body" name="body" rows="2" placeholder="Write a reply…"></textarea>
+          <div class="row compose-actions">
+            <span id="reply-count" class="muted">0 / 20,000</span>
+            <button type="submit" id="reply-send" class="primary">Reply</button>
+          </div>
+          <p id="reply-status" class="status muted" role="status" aria-live="polite"></p>
+        </form>
+      </section>
+    </section>
+  </main>
+  <script src="/client.js" defer></script>
+</body>
+</html>

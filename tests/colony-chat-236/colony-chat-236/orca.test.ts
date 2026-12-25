@@ -60,3 +60,19 @@ test('CHAT-236 mesh-unverified-frame', () => {
 test('CHAT-236 mesh-accepted-not-delivered', () => {
   expect(() => runNodeCase('tools/ghub-mesh.test.mjs', 'MESH-4: a message travels through Mesh and its stage comes from recorded events, not from acceptance')).not.toThrow();
 });
+
+test('CHAT-236 desktop-client-pairs', () => {
+  expect(() => runNodeCase('tools/ghub-client.test.mjs', 'CLIENT-6: the desktop host serves the client page and proxies its hub calls with the stored token')).not.toThrow();
+});
+
+test('CHAT-236 desktop-client-refuses-owner-routes', () => {
+  expect(() => runNodeCase('tools/ghub-client.test.mjs', 'CLIENT-3: the bridge pairs, keeps the token out of the page, and forwards only allowed routes')).not.toThrow();
+});
+
+test('CHAT-236 android-client-token-encrypted', () => {
+  expect(() => runNodeCase('tools/ghub-client.test.mjs', 'CLIENT-8: the Android client keeps its token in EncryptedSharedPreferences and forwards only allowed routes')).not.toThrow();
+});
+
+test('CHAT-236 public-plain-http-hub-refused', () => {
+  expect(() => runNodeCase('tools/ghub-client.test.mjs', 'CLIENT-5: a public hub over plain HTTP is refused; private and https hosts are allowed')).not.toThrow();
+});

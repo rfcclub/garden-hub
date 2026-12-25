@@ -112,4 +112,17 @@ if [ "$mesh_broken_rc" -ne 1 ] || ! grep -q "1 broken" <<<"$mesh_broken_out"; th
   echo "$mesh_broken_out"; echo "ERROR: broken mesh rule was not refused" >&2; exit 1
 fi
 
+echo "==> Paired client rules (expect 17 proven)"
+client_out="$(gdp-wired check --no-propose tools/ghub-client-rules.ts 2>&1)" || { echo "$client_out"; exit 1; }
+grep -q "17 of 17 stated laws proven" <<<"$client_out" || { echo "$client_out"; echo "ERROR: client rules not proven" >&2; exit 1; }
+
+echo "==> Negative control: client rule that exposes a token or forwards management (expect broken)"
+set +e
+client_broken_out="$(gdp-wired check --no-propose tests/fixtures/gdp/broken-client-rules.ts 2>&1)"
+client_broken_rc=$?
+set -e
+if [ "$client_broken_rc" -ne 1 ] || ! grep -q "1 broken\|broken" <<<"$client_broken_out"; then
+  echo "$client_broken_out"; echo "ERROR: broken client rule was not refused" >&2; exit 1
+fi
+
 echo "gdp-wired self-test passed."

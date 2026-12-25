@@ -84,3 +84,28 @@ The hub SHALL accept an inbound Mesh item as evidence only when Mesh wrote its v
 #### Scenario: unverified frame is refused
 - WHEN a frame carries no verified sender line
 - THEN it is refused and no message is recorded
+
+### Requirement: A desktop client runs on Windows and macOS from one source
+The hub's paired-device bridge SHALL back a desktop client host that serves the client page on loopback and forwards only the mail routes the proven client rule allows, keeping the device token in the operating system's secure storage and never in the page.
+
+#### Scenario: desktop client pairs and sends
+- WHEN the desktop client pairs with a hub code and then sends a message
+- THEN the token is stored in secure storage, never reaches the page, and the message is accepted
+
+#### Scenario: desktop client refuses owner-only routes
+- WHEN the page asks the desktop host for a pairing management route
+- THEN the shell refuses it and nothing reaches the hub
+
+### Requirement: An Android client is a first-class client
+The Android app SHALL load the shared client page from its own assets, keep its device token in Android Keystore-backed encrypted storage, and forward only the routes the proven client rule allows.
+
+#### Scenario: android client keeps the token encrypted
+- WHEN the Android client pairs with a hub code
+- THEN the token is stored in EncryptedSharedPreferences and stripped from the response the page sees
+
+### Requirement: A client talks only to a private or secure hub
+The client shells SHALL refuse a public hub reached over plain HTTP, allowing https anywhere and plain HTTP only to loopback or a private-network host.
+
+#### Scenario: public plain-http hub refused
+- WHEN the configured hub URL is a public host over plain HTTP
+- THEN the client refuses it before any request is made

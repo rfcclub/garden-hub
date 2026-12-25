@@ -1,10 +1,10 @@
 # Tasks
 
 This change is the Mesh-connected chat surface of #236: the dashboard's chat
-over the existing mail store, and over the existing Colony Mesh under the hub's
-own registered identity. Native desktop (Windows and macOS) and mobile (Android)
-clients, and offline/busy agent queueing, remain; see "Still remaining from
-#236" in `docs/dashboard.md`.
+over the existing mail store, over the existing Colony Mesh under the hub's own
+registered identity, and the paired desktop (Windows and macOS) and Android
+clients. Offline/busy agent queueing remains; see "Still remaining from #236"
+in `docs/dashboard.md`.
 
 - [x] Pairing store with single-use expiring codes, digests only, revocation and rate limit.
 - [x] Proven rules in `tools/ghub-chat-rules.ts` with a broken negative control.
@@ -19,4 +19,10 @@ clients, and offline/busy agent queueing, remain; see "Still remaining from
 - [x] The hub's own registered Mesh identity (`tools/ghub-mesh-transport.mjs`); messages travel through the existing Mesh as the hub, never an agent's sidecar or credential.
 - [x] Authenticated inbound conversation/reply evidence from the hub's own Mesh inbox and the conversation's recorded events; the proven `meshStage` rule decides the stage (`tools/ghub-mesh-rules.ts`), with a broken negative control.
 - [x] Tests in `tools/ghub-mesh.test.mjs`.
-- [ ] Still remaining from #236: native desktop (Windows and macOS) and mobile (Android) clients; offline/busy agent queueing once the Mesh supports it.
+- [x] Paired-client rules (`proxyAllows`, `tokenVisible`, `storeDecision`, `hubUrlAllowed`) proven in `tools/ghub-client-rules.ts` with a broken negative control.
+- [x] Operating system secure storage for the device token (`tools/ghub-secure-store.mjs`: Keychain, DPAPI, libsecret).
+- [x] Shared client bridge that keeps the token out of the page (`tools/ghub-client.mjs`).
+- [x] Desktop client host for Windows and macOS from one source (`tools/ghub-desktop.mjs`) and the shared client page (`clients/shared/`).
+- [x] Android client app (`android/`: WebView, WebMessage bridge, EncryptedSharedPreferences).
+- [x] Tests in `tools/ghub-client.test.mjs`.
+- [ ] Still remaining from #236: offline/busy agent queueing once the Mesh supports it (identity-runtime's continuity send does not yet forward an expiry or priority).

@@ -1,0 +1,414 @@
+// Garden Hub chat client (#236): the page shared by the desktop and mobile
+// shells. It never talks to the hub directly and never holds a device token.
+//
+// The page asks its shell for every request:
+//   desktop  fetch() to the shell's own loopback origin: /api/client/* and
+//            /api/hub/<hub path>; the shell attaches the token on its side.
+//   android  the shell injects a WebMessage port named `ghubPort`; a request
+//            is one JSON message and the reply resolves by id.
+// Remote text is inserted as text, never as HTML.
+'use strict';
+
+(function main() {
+  const $ = (selector) => document.querySelector(selector);
+  const MAX_BODY_CHARS = 20_000;
+  const state = {
+    paired: false,
+    hubUrl: '',
+    recipients: [],
+    group: new Set(),
+    colony: false,
+    threads: [],
+    selectedThreadId: null,
+    selectedPeer: null,
+    messages: [],
+    unavailableStates: [],
+    composeCommandId: null,
+    replyCommandId: null,
+  };
+
+  function element(tag, text, className) {
+    const node = document.createElement(tag);
+    if (text !== undefined && text !== null) node.textContent = String(text);
+    if (className) node.className = className;
+    return node;
+  }
+
+  function setStatus(selector, text, kind = '') {
+    const node = $(selector);
+    if (!node) return;
+    node.textContent = text;
+    node.classList.toggle('error', kind === 'error');
+  }
+
+  function newCommandId(prefix) {
+    if (window.crypto && typeof window.crypto.randomUUID === 'function') {
+      return `${prefix}-${window.crypto.randomUUID()}`;
+    }
+    return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+  }
+
+  // ---- shell transport -------------------------------------------------
+  // A WebMessage port injected by the Android shell. Every request is one
+  // JSON message; the shell answers with `{ id, status, body }`.
+  const port = (() => {
+    const injected = window.ghubPort;
+    if (!injected || typeof injected.postMessage !== 'function' || typeof injected.addMessageListener !== 'function') {
+      return null;
+    }
+    const pending = new Map();
+    let nextId = 1;
+    injected.addMessageListener((event) => {
+      let message;
+      try {
+        message = JSON.parse(event.data);
+      } catch {
+        return;
+      }
+      const entry = pending.get(message && message.id);
+      if (!entry) return;
+      pending.delete(message.id);
+      entry(message);
+    });
+    return {
+      request(method, path, body) {
+        const id = nextId++;
+        return new Promise((resolve) => {
+          pending.set(id, resolve);
+          injected.postMessage(JSON.stringify({ id, method, path, body: body ?? null }));
+        });
+      },
+    };
+  })();
+
+  async function call(path, { method = 'GET', body = null } = {}) {
+    if (port) {
+      const reply = await port.request(method, path, body);
+      const status = typeof reply.status === 'number' ? reply.status : 0;
+      const payload = reply.body && typeof reply.body === 'object' ? reply.body : null;
+      return { ok: status >= 200 && status < 300, status, body: payload };
+    }
+    const init = { method, credentials: 'same-origin', headers: { accept: 'application/json' } };
+    if (body !== null) {
+      init.headers['content-type'] = 'application/json';
+      init.body = JSON.stringify(body);
+    }
+    let response;
+    try {
+      response = await fetch(path, init);
+    } catch {
+      return { ok: false, status: 0, body: null, unreachable: true };
+    }
+    let payload = null;
+    try {
+      payload = await response.json();
+    } catch {
+      payload = null;
+    }
+    return { ok: response.ok, status: response.status, body: payload };
+  }
+
+  async function hub(path, options) {
+    const result = await call(`/api/hub${path}`, options);
+    if (result.status === 401 && result.body && result.body.reason === 'pairing-required') {
+      state.paired = false;
+      renderPairing();
+      setStatus('#pairing-status', 'Pairing required: the hub refused this device token. Pair again with a new code.', 'error');
+    }
+    return result;
+  }
+
+  // ---- rendering -------------------------------------------------------
+
+  function stageLabel(delivery) {
+    if (!delivery || typeof delivery !== 'object') return 'accepted';
+    return typeof delivery.stage === 'string' && delivery.stage ? delivery.stage : 'accepted';
+  }
+
+  function deliveryNote(delivery) {
+    const stage = stageLabel(delivery);
+    if (stage === 'accepted') return 'accepted — not delivered';
+    const provenance = delivery && typeof delivery.provenance === 'string' ? delivery.provenance : 'unknown';
+    return `${stage} · ${provenance}`;
+  }
+
+  function renderConnection() {
+    const node = $('#connection');
+    if (!node) return;
+    if (!state.paired) {
+      node.textContent = state.hubUrl ? `Not paired · hub ${state.hubUrl}` : 'Not paired';
+      return;
+    }
+    node.textContent = state.hubUrl ? `Paired · hub ${state.hubUrl}` : 'Paired';
+  }
+
+  function renderPairing() {
+    const pairing = $('#pairing');
+    const chat = $('#chat');
+    if (pairing) pairing.hidden = state.paired;
+    if (chat) chat.hidden = !state.paired;
+    renderConnection();
+  }
+
+  function renderRecipients() {
+    const select = $('#recipient');
+    if (select) {
+      const previous = select.value;
+      select.replaceChildren();
+      for (const entry of state.recipients) {
+        const option = element('option', entry.name || entry.id);
+        option.value = entry.id;
+        select.append(option);
+      }
+      if (previous && state.recipients.some((entry) => entry.id === previous)) select.value = previous;
+    }
+    const groupList = $('#group-list');
+    if (groupList) {
+      groupList.replaceChildren();
+      for (const entry of state.recipients) {
+        const label = element('label', undefined, 'group-item');
+        const box = document.createElement('input');
+        box.type = 'checkbox';
+        box.value = entry.id;
+        box.checked = state.group.has(entry.id);
+        box.addEventListener('change', () => {
+          if (box.checked) state.group.add(entry.id);
+          else state.group.delete(entry.id);
+        });
+        label.append(box, element('span', entry.name || entry.id));
+        groupList.append(label);
+      }
+    }
+  }
+
+  function renderThreads() {
+    const list = $('#threads');
+    if (!list) return;
+    list.replaceChildren();
+    if (!state.threads.length) {
+      list.append(element('p', 'No conversations yet.', 'muted'));
+      return;
+    }
+    for (const thread of state.threads) {
+      const item = element('button', undefined, 'thread');
+      item.type = 'button';
+      if (thread.thread_id === state.selectedThreadId) item.setAttribute('aria-current', 'true');
+      const peer = thread.peer || thread.thread_id;
+      const latest = thread.latest_message && typeof thread.latest_message.body === 'string'
+        ? thread.latest_message.body.slice(0, 80)
+        : '';
+      item.append(element('span', peer, 'thread-peer'), element('small', latest));
+      item.addEventListener('click', () => { void openThread(thread.thread_id, peer); });
+      list.append(item);
+    }
+  }
+
+  function renderMessages() {
+    const list = $('#messages');
+    if (!list) return;
+    list.replaceChildren();
+    for (const message of state.messages) {
+      const card = element('article', undefined, 'message');
+      const meta = element('div', undefined, 'meta');
+      meta.append(
+        element('span', `${message.from || 'unknown'} → ${message.to || 'unknown'}`),
+        element('span', deliveryNote(message.delivery)),
+      );
+      const body = element('p', message.body == null ? '' : String(message.body));
+      const delivery = message.delivery || {};
+      const stage = element('span', stageLabel(delivery), 'stage');
+      stage.dataset.stage = stageLabel(delivery);
+      card.append(meta, body, stage);
+      list.append(card);
+    }
+  }
+
+  // ---- data ------------------------------------------------------------
+
+  async function refreshStatus() {
+    const result = await call('/api/client/status');
+    if (result.ok && result.body) {
+      state.paired = result.body.paired === true;
+      state.hubUrl = typeof result.body.hub_url === 'string' ? result.body.hub_url : '';
+    }
+    renderPairing();
+    if (state.paired) await refreshChat();
+  }
+
+  async function refreshChat() {
+    const recipients = await hub('/api/mail/recipients');
+    if (recipients.ok && recipients.body && Array.isArray(recipients.body.recipients)) {
+      state.recipients = recipients.body.recipients;
+      if (Array.isArray(recipients.body.unavailable_states)) state.unavailableStates = recipients.body.unavailable_states;
+      renderRecipients();
+    }
+    const threads = await hub('/api/mail/threads');
+    if (threads.ok && threads.body && Array.isArray(threads.body.threads)) {
+      state.threads = threads.body.threads;
+      renderThreads();
+      setStatus('#threads-status', state.threads.length ? `${state.threads.length} thread(s).` : 'No conversations yet.');
+    }
+  }
+
+  async function openThread(threadId, peer) {
+    state.selectedThreadId = threadId;
+    state.selectedPeer = peer || null;
+    state.replyCommandId = null;
+    const history = await hub(`/api/mail/threads/${encodeURIComponent(threadId)}`);
+    if (history.ok && history.body && Array.isArray(history.body.messages)) {
+      state.messages = history.body.messages;
+      renderMessages();
+      setStatus('#history-status', `${state.messages.length} message(s).`);
+      const replyForm = $('#reply-form');
+      if (replyForm) replyForm.hidden = false;
+      renderThreads();
+    }
+  }
+
+  function recipientsForSend() {
+    if (state.colony) return '@colony';
+    if (state.group.size > 0) return [...state.group];
+    const select = $('#recipient');
+    const single = select ? select.value.trim() : '';
+    return single === '' ? null : single;
+  }
+
+  function renderFanout(results) {
+    const fanoutList = $('#fanout-results');
+    if (!fanoutList || !Array.isArray(results)) return;
+    fanoutList.replaceChildren();
+    for (const entry of results) {
+      const stage = stageLabel(entry.delivery);
+      const item = element('li', `${entry.to}: ${stage}`);
+      if (stage === 'accepted') item.append(element('span', ' — not delivered', 'muted'));
+      fanoutList.append(item);
+    }
+    fanoutList.hidden = results.length === 0;
+  }
+
+  async function sendMessage(event) {
+    event.preventDefault();
+    const bodyField = $('#compose-body');
+    const body = bodyField ? bodyField.value : '';
+    const to = recipientsForSend();
+    if (to === null || body.trim() === '') {
+      setStatus('#compose-status', 'Choose a recipient and write a message.', 'error');
+      return;
+    }
+    state.composeCommandId = state.composeCommandId || newCommandId('client');
+    const result = await hub('/api/mail/messages', {
+      method: 'POST',
+      body: { commandId: state.composeCommandId, to, body },
+    });
+    if (!result.ok) {
+      setStatus('#compose-status', `Send failed: ${(result.body && result.body.reason) || result.status}`, 'error');
+      return;
+    }
+    state.composeCommandId = null;
+    if (bodyField) bodyField.value = '';
+    if (result.body && Array.isArray(result.body.results)) renderFanout(result.body.results);
+    setStatus('#compose-status', 'Sent. Accepted is not delivered: the stage rises only from recorded evidence.');
+    await refreshChat();
+  }
+
+  async function sendReply(event) {
+    event.preventDefault();
+    if (!state.selectedThreadId) return;
+    const bodyField = $('#reply-body');
+    const body = bodyField ? bodyField.value : '';
+    if (body.trim() === '') {
+      setStatus('#reply-status', 'Write a reply first.', 'error');
+      return;
+    }
+    state.replyCommandId = state.replyCommandId || newCommandId('reply');
+    // A reply answers the last message in the thread, so the hub records the
+    // reply-to link and keeps the conversation in one durable thread.
+    const last = state.messages.length > 0 ? state.messages[state.messages.length - 1] : null;
+    const result = await hub('/api/mail/messages', {
+      method: 'POST',
+      body: {
+        commandId: state.replyCommandId,
+        to: state.selectedPeer || undefined,
+        body,
+        threadId: state.selectedThreadId,
+        ...(last && typeof last.id === 'string' ? { replyTo: last.id } : {}),
+      },
+    });
+    if (!result.ok) {
+      setStatus('#reply-status', `Reply failed: ${(result.body && result.body.reason) || result.status}`, 'error');
+      return;
+    }
+    state.replyCommandId = null;
+    if (bodyField) bodyField.value = '';
+    setStatus('#reply-status', 'Reply sent.');
+    await openThread(state.selectedThreadId, state.selectedPeer);
+    await refreshChat();
+  }
+
+  async function pair(event) {
+    event.preventDefault();
+    const codeField = $('#pairing-code');
+    const labelField = $('#pairing-label');
+    const code = codeField ? codeField.value.trim() : '';
+    if (code === '') {
+      setStatus('#pairing-status', 'Enter the pairing code shown on the hub.', 'error');
+      return;
+    }
+    const label = labelField && labelField.value.trim() !== '' ? labelField.value.trim() : 'Garden Hub client';
+    const result = await call('/api/hub/api/pairing/redeem', { method: 'POST', body: { code, label } });
+    if (!result.ok || !result.body || result.body.paired !== true) {
+      const reason = result.body && result.body.reason ? result.body.reason : 'pairing-refused';
+      setStatus('#pairing-status', `Pairing refused: ${reason}`, 'error');
+      return;
+    }
+    if (codeField) codeField.value = '';
+    state.paired = true;
+    renderPairing();
+    setStatus('#pairing-status', 'Paired. This device now has its own token in secure storage.');
+    await refreshChat();
+  }
+
+  async function unpair() {
+    const result = await call('/api/client/unpair', { method: 'POST', body: {} });
+    if (result.ok) {
+      state.paired = false;
+      state.threads = [];
+      state.messages = [];
+      state.selectedThreadId = null;
+      renderPairing();
+      renderThreads();
+      renderMessages();
+    }
+  }
+
+  function updateCounter(textarea, counter) {
+    if (!textarea || !counter) return;
+    const length = textarea.value.length;
+    counter.textContent = `${length.toLocaleString('en-US')} / ${MAX_BODY_CHARS.toLocaleString('en-US')}`;
+  }
+
+  const pairingForm = $('#pairing-form');
+  if (pairingForm) pairingForm.addEventListener('submit', (event) => { void pair(event); });
+  const composeForm = $('#compose-form');
+  if (composeForm) composeForm.addEventListener('submit', (event) => { void sendMessage(event); });
+  const replyForm = $('#reply-form');
+  if (replyForm) replyForm.addEventListener('submit', (event) => { void sendReply(event); });
+  const unpairButton = $('#unpair');
+  if (unpairButton) unpairButton.addEventListener('click', () => { void unpair(); });
+
+  const colonyBox = $('#group-colony');
+  if (colonyBox) {
+    colonyBox.addEventListener('change', () => { state.colony = colonyBox.checked; });
+  }
+
+  const composeBody = $('#compose-body');
+  if (composeBody) {
+    composeBody.addEventListener('input', () => updateCounter(composeBody, $('#compose-count')));
+  }
+  const replyBody = $('#reply-body');
+  if (replyBody) {
+    replyBody.addEventListener('input', () => updateCounter(replyBody, $('#reply-count')));
+  }
+
+  void refreshStatus();
+})();

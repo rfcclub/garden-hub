@@ -1,0 +1,97 @@
+package com.anima.gardenhub
+
+import android.annotation.SuppressLint
+import android.os.Bundle
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import androidx.appcompat.app.AppCompatActivity
+import androidx.webkit.WebViewAssetLoader
+import androidx.webkit.WebViewCompat
+import androidx.webkit.WebViewFeature
+import org.json.JSONObject
+
+/**
+ * Garden Hub chat for Android (#236).
+ *
+ * The client page is served from the app's own assets under
+ * `https://appassets.androidplatform.net/` (WebViewAssetLoader), so it is a
+ * normal same-origin page with no file access. It never reaches the hub
+ * directly: it talks to the shell over a WebMessage port named `ghubPort`, and
+ * [DeviceBridge] forwards only the routes the proven client rule allows,
+ * attaching the device token kept in Android Keystore-backed
+ * EncryptedSharedPreferences. The token never reaches the page.
+ */
+class MainActivity : AppCompatActivity() {
+    private lateinit var webView: WebView
+    private lateinit var bridge: DeviceBridge
+
+    @SuppressLint("SetJavaScriptEnabled")
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        val hubUrl = intent?.getStringExtra("hubUrl")
+            ?: getSharedPreferences("garden-hub", MODE_PRIVATE).getString("hubUrl", null)
+            ?: "http://127.0.0.1:47820"
+        getSharedPreferences("garden-hub", MODE_PRIVATE).edit().putString("hubUrl", hubUrl).apply()
+
+        bridge = DeviceBridge(applicationContext, hubUrl)
+        val assetLoader = WebViewAssetLoader.Builder()
+            .addPathHandler("/", WebViewAssetLoader.AssetsPathHandler(this))
+            .build()
+
+        webView = WebView(this)
+        webView.settings.javaScriptEnabled = true
+        webView.settings.domStorageEnabled = false
+        webView.settings.allowFileAccess = false
+        webView.settings.allowContentAccess = false
+        webView.settings.mediaPlaybackRequiresUserGesture = true
+        webView.webViewClient = object : WebViewClient() {
+            override fun shouldInterceptRequest(
+                view: WebView,
+                request: WebResourceRequest,
+            ): WebResourceResponse? = assetLoader.shouldInterceptRequest(request.url)
+
+            override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
+                // Only the app's own asset origin is ever loaded.
+                return !(request.url.scheme == "https" && request.url.host == "appassets.androidplatform.net")
+            }
+        }
+
+        if (WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) {
+            WebViewCompat.addWebMessageListener(
+                webView,
+                "ghubPort",
+                setOf("https://appassets.androidplatform.net"),
+            ) { _, message, _, isMainFrame, replyProxy ->
+                if (!isMainFrame) return@addWebMessageListener
+                val data = message.data ?: return@addWebMessageListener
+                val reply = handleMessage(data)
+                replyProxy.postMessage(reply.toString())
+            }
+        }
+
+        setContentView(webView)
+        webView.loadUrl("https://appassets.androidplatform.net/index.html")
+    }
+
+    /** One message from the page: `{ id, method, path, body }`. */
+    private fun handleMessage(data: String): JSONObject {
+        val id = JSONObject().put("id", JSONObject.NULL)
+        val parsed = runCatching { JSONObject(data) }.getOrNull()
+            ?: return id.put("status", 400).put("body", JSONObject().put("error", "Invalid message"))
+        val requestId = parsed.opt("id") ?: JSONObject.NULL
+        val method = parsed.optString("method", "GET").uppercase()
+        val path = parsed.optString("path", "")
+        val body = parsed.opt("body")
+        val bodyText = if (body != null && body != JSONObject.NULL) body.toString() else null
+        val envelope = bridge.handle(method, path, bodyText)
+        envelope.put("id", requestId)
+        return envelope
+    }
+
+    override fun onDestroy() {
+        webView.destroy()
+        super.onDestroy()
+    }
+}

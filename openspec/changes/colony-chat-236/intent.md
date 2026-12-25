@@ -1,9 +1,9 @@
 # Intent: colony chat (#236)
 
-The dashboard's chat surface over the existing mail store, and over the existing
-Colony Mesh under the hub's own registered identity. Native desktop (Windows and
-macOS) and mobile (Android) clients, and offline/busy agent queueing once the
-Mesh supports it, remain and are listed under "Still remaining from #236" in
+The dashboard's chat surface over the existing mail store, over the existing
+Colony Mesh under the hub's own registered identity, and the paired desktop
+(Windows and macOS) and Android clients. Offline/busy agent queueing once the
+Mesh supports it remains and is listed under "Still remaining from #236" in
 `docs/dashboard.md`.
 
 Garden Hub becomes the chat interface for the whole colony: pick any agent or lane worker from
@@ -30,5 +30,4 @@ address a group or the whole colony with a result per recipient.
 ## Non-Goals
 
 Running commands on an agent, approving issues or pull requests from chat, and
-attachments. Also remaining out of this change: native desktop and mobile clients,
-and offline/busy agent queueing.
+attachments. Also remaining out of this change: offline/busy agent queueing.
