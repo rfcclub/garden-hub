@@ -53,6 +53,7 @@ import { createDashboardMail, DashboardMailError } from './ghub-dashboard-mail.m
 import { createPairingStore } from './ghub-pairing.mjs';
 import { qrSvg } from './ghub-qr.mjs';
 import { chatAccess } from './ghub-chat-rules.ts';
+import { createMeshTransport } from './ghub-mesh-transport.mjs';
 import { createHarnessTransport } from './ghub-transport-harness.mjs';
 import { LAYOUT_SOURCES, createLayoutStore } from './ghub-workspace-layouts.mjs';
 import { TransportError } from './ghub-transport.mjs';
@@ -497,6 +498,9 @@ export function normalizeConfig(raw) {
       mailPeers: [],
       pairingDir: undefined,
       chatNoTokenWeb: true,
+      meshUrl: undefined,
+      meshIdentityUrl: undefined,
+      meshAgent: undefined,
       workspaceLayouts: null,
     };
   }
@@ -532,6 +536,9 @@ export function normalizeConfig(raw) {
     mailPeers: stringList(raw.mailPeers, 'mailPeers'),
     pairingDir: validateOptionalNonEmptyString(raw.pairingDir, 'pairingDir'),
     chatNoTokenWeb: chatNoTokenWeb(raw.chatNoTokenWeb),
+    meshUrl: validateOptionalNonEmptyString(raw.meshUrl, 'meshUrl'),
+    meshIdentityUrl: validateOptionalNonEmptyString(raw.meshIdentityUrl, 'meshIdentityUrl'),
+    meshAgent: validateOptionalNonEmptyString(raw.meshAgent, 'meshAgent'),
     workspaceLayouts: workspaceLayouts(raw.workspaceLayouts),
   };
 }
@@ -606,6 +613,9 @@ function compileConfig(raw) {
     mailPeers: config.mailPeers,
     pairingDir: config.pairingDir,
     chatNoTokenWeb: config.chatNoTokenWeb,
+    meshUrl: config.meshUrl,
+    meshIdentityUrl: config.meshIdentityUrl,
+    meshAgent: config.meshAgent,
     workspaceLayouts: config.workspaceLayouts,
     // Every accepted pull-request URL is built from the repository allowlist.
     pullRequestPatterns: config.repositories.map(
@@ -1159,6 +1169,10 @@ export function createDashboardServer(options = {}) {
     transportCommands: injectedTransportCommands,
     changesWorkspace,
     changesRunGit,
+    meshTransport = null,
+    meshUrl,
+    meshIdentityUrl,
+    meshAgent,
     now,
   } = options;
   const config = compileConfig(configPath ? loadConfigFile(configPath) : rawConfig);
@@ -1249,6 +1263,41 @@ export function createDashboardServer(options = {}) {
   const resolvedChatNoTokenWeb = options.chatNoTokenWeb !== undefined
     ? validateBooleanOption(options.chatNoTokenWeb, 'chatNoTokenWeb')
     : config.chatNoTokenWeb;
+
+  // Colony Mesh transport (#236). Off unless a transport is injected or a Mesh
+  // gateway/identity URL is configured: the hub only joins the Mesh under its
+  // own registered identity when the operator has said where the Mesh is.
+  const envMeshUrl = process.env.GHUB_MESH_URL;
+  const resolvedMeshUrl = meshUrl !== undefined
+    ? validateOptionalNonEmptyString(meshUrl, 'meshUrl')
+    : config.meshUrl !== undefined
+      ? config.meshUrl
+      : (envMeshUrl !== undefined && envMeshUrl !== '' ? envMeshUrl : undefined);
+  const envMeshIdentityUrl = process.env.GHUB_MESH_IDENTITY_URL;
+  const resolvedMeshIdentityUrl = meshIdentityUrl !== undefined
+    ? validateOptionalNonEmptyString(meshIdentityUrl, 'meshIdentityUrl')
+    : config.meshIdentityUrl !== undefined
+      ? config.meshIdentityUrl
+      : (envMeshIdentityUrl !== undefined && envMeshIdentityUrl !== '' ? envMeshIdentityUrl : undefined);
+  const envMeshAgent = process.env.GHUB_MESH_AGENT;
+  const resolvedMeshAgent = meshAgent !== undefined
+    ? validateOptionalNonEmptyString(meshAgent, 'meshAgent')
+    : config.meshAgent !== undefined
+      ? config.meshAgent
+      : (envMeshAgent !== undefined && envMeshAgent !== ''
+        ? validateOptionalNonEmptyString(envMeshAgent, 'meshAgent')
+        : 'garden-hub');
+  const resolvedMeshTransport = meshTransport !== null && meshTransport !== undefined
+    ? meshTransport
+    : (resolvedMeshUrl === undefined && resolvedMeshIdentityUrl === undefined
+      ? null
+      : createMeshTransport({
+          ...(resolvedMeshIdentityUrl === undefined ? {} : { identityUrl: resolvedMeshIdentityUrl }),
+          ...(resolvedMeshUrl === undefined ? {} : { meshUrl: resolvedMeshUrl }),
+          agent: resolvedMeshAgent,
+          harness: resolvedMeshAgent,
+          ...(typeof changesWorkspace === 'string' ? { cwd: changesWorkspace } : {}),
+        }));
 
   if (!isLoopbackBindHost(resolvedBindHost) && resolvedAllowedHosts.length === 0) {
     fail('non-loopback bindHost requires allowedHosts');
@@ -1374,6 +1423,7 @@ export function createDashboardServer(options = {}) {
     peers: resolvedMailPeers,
     transportHost,
     recipientProvider: mailRecipients,
+    ...(resolvedMeshTransport === null ? {} : { meshTransport: resolvedMeshTransport }),
     ...(now === undefined ? {} : { now }),
   });
 
@@ -1918,7 +1968,8 @@ export function createDashboardServer(options = {}) {
     if (originHeader !== undefined && !isAllowedOrigin(originHeader, host, { requireHostMatch: true })) {
       return json(res, 403, { error: 'Forbidden', reason: 'invalid-origin' });
     }
-    if (req.method === 'POST' && url.pathname === '/api/mail/messages' && originHeader === undefined && device === null) {
+    if (req.method === 'POST' && (url.pathname === '/api/mail/messages' || url.pathname === '/api/mail/mesh/sync')
+      && originHeader === undefined && device === null) {
       return json(res, 403, { error: 'Forbidden', reason: 'invalid-origin' });
     }
 
@@ -1941,6 +1992,31 @@ export function createDashboardServer(options = {}) {
 
     const threadMatch = /^\/api\/mail\/threads\/([^/]+)$/.exec(url.pathname);
     const commandMatch = /^\/api\/mail\/commands\/([^/]+)$/.exec(url.pathname);
+
+    // GET /api/mail/mesh: the hub's Mesh identity, the addresses it has
+    // resolved and the inbox cursor. No credential, no message text.
+    if (url.pathname === '/api/mail/mesh') {
+      if (req.method !== 'GET') return json(res, 405, { error: 'Method not allowed' }, { Allow: 'GET' });
+      if (!dashboardMail.configured) return json(res, 503, { error: 'Mail store unavailable', reason: 'mail-unavailable' });
+      try {
+        return json(res, 200, dashboardMail.meshInfo());
+      } catch (error) {
+        return mailJsonError(res, error);
+      }
+    }
+
+    // POST /api/mail/mesh/sync: read the hub's Mesh inbox for inbound items and
+    // re-read the recorded events of the tracked conversations. A POST because
+    // it advances the inbox cursor and writes inbound messages to the store.
+    if (url.pathname === '/api/mail/mesh/sync') {
+      if (req.method !== 'POST') return json(res, 405, { error: 'Method not allowed' }, { Allow: 'POST' });
+      if (!dashboardMail.configured) return json(res, 503, { error: 'Mail store unavailable', reason: 'mail-unavailable' });
+      try {
+        return json(res, 200, await dashboardMail.syncMesh());
+      } catch (error) {
+        return mailJsonError(res, error);
+      }
+    }
 
     if (url.pathname === '/api/mail/peers') {
       if (req.method !== 'GET') return json(res, 405, { error: 'Method not allowed' }, { Allow: 'GET' });

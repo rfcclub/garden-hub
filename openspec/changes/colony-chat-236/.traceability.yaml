@@ -26,3 +26,18 @@ scenarios:
   - scenario: message-text-is-bounded-and-retained-locally-retention-prunes
     test: tests/colony-chat-236/colony-chat-236/orca.test.ts
     assertion: 'CHAT-236 retention-prunes'
+  - scenario: the-hub-has-its-own-registered-mesh-identity-hub-sends-as-itself
+    test: tests/colony-chat-236/colony-chat-236/orca.test.ts
+    assertion: 'CHAT-236 hub-mesh-identity'
+  - scenario: messages-travel-through-the-existing-mesh-accepted-is-still-not-delivered
+    test: tests/colony-chat-236/colony-chat-236/orca.test.ts
+    assertion: 'CHAT-236 mesh-accepted-not-delivered'
+  - scenario: messages-travel-through-the-existing-mesh-recorded-events-raise-the-stage
+    test: tests/colony-chat-236/colony-chat-236/orca.test.ts
+    assertion: 'CHAT-236 mesh-transport'
+  - scenario: inbound-mesh-evidence-is-authenticated-inbound-item-is-recorded
+    test: tests/colony-chat-236/colony-chat-236/orca.test.ts
+    assertion: 'CHAT-236 mesh-inbound-evidence'
+  - scenario: inbound-mesh-evidence-is-authenticated-unverified-frame-is-refused
+    test: tests/colony-chat-236/colony-chat-236/orca.test.ts
+    assertion: 'CHAT-236 mesh-unverified-frame'

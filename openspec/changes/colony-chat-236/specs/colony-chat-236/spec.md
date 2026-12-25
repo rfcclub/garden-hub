@@ -55,3 +55,32 @@ The hub SHALL keep message bodies only in the local mail store, bounded by size,
 #### Scenario: retention prunes
 - WHEN stored messages exceed the age or count bound
 - THEN the oldest are removed from the mail store
+
+### Requirement: The hub has its own registered Mesh identity
+The hub SHALL join Colony Mesh under its own registered identity and SHALL send every chat message as itself, never through an agent's sidecar or credential.
+
+#### Scenario: hub sends as itself
+- WHEN the hub sends a chat message over the Mesh
+- THEN the sender is the hub's own Mesh ID and the message names the hub as its origin
+
+### Requirement: Messages travel through the existing Mesh
+The hub SHALL deliver chat messages through the existing Colony Mesh and SHALL claim `delivered`, `read` or `answered` only from the conversation's recorded events, never from Mesh acceptance alone.
+
+#### Scenario: accepted is still not delivered
+- WHEN Mesh accepted a message but the recipient reported no event
+- THEN its stage is `accepted`, and only a recorded report raises it
+
+#### Scenario: recorded events raise the stage
+- WHEN the recipient reported delivered, visible and replied
+- THEN the stage is `delivered`, `read` and `answered` in turn, and the reply is stored in the thread
+
+### Requirement: Inbound Mesh evidence is authenticated
+The hub SHALL accept an inbound Mesh item as evidence only when Mesh wrote its verified sender line, and SHALL let the owner answer that sender over the Mesh.
+
+#### Scenario: inbound item is recorded
+- WHEN the Mesh inbox carries an item with a verified sender line
+- THEN it is recorded in the mail store and its sender becomes addressable
+
+#### Scenario: unverified frame is refused
+- WHEN a frame carries no verified sender line
+- THEN it is refused and no message is recorded

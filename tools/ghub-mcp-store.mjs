@@ -15,6 +15,7 @@ function assertString(value, name) {
   if (typeof value !== 'string' || value.trim() === '') {
     throw new Error(`${name} must be a non-empty string`);
   }
+  return value;
 }
 
 function readJson(path) {
@@ -204,6 +205,35 @@ export function createStore({ root, actor, peers, now = () => new Date() }) {
     return { removed: true };
   }
 
+  // Inbound: a message that arrived from a peer (for example over Colony Mesh)
+  // and is recorded as delivered to this actor. The id is the caller's, so a
+  // replayed inbound item lands on the same record instead of a second copy.
+  function recordInbound({ id, from, body, threadId, replyTo, createdAt } = {}) {
+    assertString(from, 'from');
+    assertString(body, 'body');
+    if (from === actor) throw new Error('cannot record a message from the same actor');
+    if (body.length > 20_000) throw new Error('message body exceeds 20000 characters');
+    const messageId = id === undefined ? randomUUID() : assertString(id, 'id');
+    if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(messageId) || messageId.includes('..')) {
+      throw new Error('id must be a safe identifier');
+    }
+    const path = join(messagesDir, `${messageId}.json`);
+    if (existsSync(path)) return { message: readJson(path), duplicate: true };
+    const message = {
+      id: messageId,
+      threadId: threadId === undefined ? randomUUID() : assertString(threadId, 'threadId'),
+      from,
+      to: actor,
+      body,
+      createdAt: createdAt === undefined ? now().toISOString() : assertString(createdAt, 'createdAt'),
+      ...(replyTo === undefined ? {} : { replyTo: assertString(replyTo, 'replyTo') }),
+    };
+    ensureDir(messagesDir);
+    writeJsonAtomically(path, message);
+    audit('message_inbound', from);
+    return { message, duplicate: false };
+  }
+
   function replyMessage({ messageId, body } = {}) {
     const original = messageById(messageId);
     if (original.to !== actor) {
@@ -245,6 +275,7 @@ export function createStore({ root, actor, peers, now = () => new Date() }) {
     listMessages,
     loadWatch,
     readAcknowledgement,
+    recordInbound,
     replyMessage,
     saveWatch,
     sendMessage,
