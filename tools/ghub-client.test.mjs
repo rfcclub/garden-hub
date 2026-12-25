@@ -714,10 +714,15 @@ test('CLIENT-8: the Android client keeps its token in EncryptedSharedPreferences
   // A launch intent may not repoint an already-paired app: the launcher
   // activity is exported, so any installed app could otherwise hand it a
   // hostile hub URL and the stored device token would travel there as Bearer.
-  assert.match(activity, /!DeviceBridge\(applicationContext, storedHub\)\.paired\(\)/);
+  assert.match(activity, /val paired = \(storedBridge \?: DeviceBridge\(applicationContext, DEFAULT_HUB_URL\)\)\.paired\(\)/);
+  assert.match(activity, /!paired\s*$/m);
   assert.match(activity, /val hubUrl = if \(requestedAllowed\) requestedHub!! else storedHub/);
   assert.equal(/val hubUrl = intent\?\.getStringExtra\(\"hubUrl\"\)/.test(activity), false,
     'an intent extra is never taken as the hub URL unconditionally');
+  // A stored hub URL an older build accepted must not crash onCreate: the
+  // bridge construction is guarded and a rejected value falls back to the default.
+  assert.match(activity, /runCatching \{ DeviceBridge\(applicationContext, savedHub\) \}\.getOrNull\(\)/);
+  assert.match(activity, /val storedHub = if \(storedBridge != null\) savedHub else DEFAULT_HUB_URL/);
 
   // The Android bridge resolves a path before judging it, like the desktop
   // bridge: a dot segment cannot classify as mail and arrive as management.

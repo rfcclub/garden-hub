@@ -43,7 +43,16 @@ class MainActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val prefs = getSharedPreferences("garden-hub", MODE_PRIVATE)
-        val storedHub = prefs.getString("hubUrl", null) ?: DEFAULT_HUB_URL
+        val savedHub = prefs.getString("hubUrl", null) ?: DEFAULT_HUB_URL
+        // DeviceBridge refuses a malformed or public-plain-HTTP URL at
+        // construction, so a value an older build accepted must not crash
+        // onCreate: fall back to the default and reset the stored value.
+        val storedBridge = runCatching { DeviceBridge(applicationContext, savedHub) }.getOrNull()
+        val storedHub = if (storedBridge != null) savedHub else DEFAULT_HUB_URL
+        // The token lives in one store whatever the hub URL, so a rejected
+        // stored value is still judged by the same store: fall back to the
+        // default bridge only to read whether this device is paired.
+        val paired = (storedBridge ?: DeviceBridge(applicationContext, DEFAULT_HUB_URL)).paired()
         val requestedHub = intent?.getStringExtra("hubUrl")
         // Once this device holds a token, an external intent may never repoint
         // the app: the launcher activity is exported, so any installed app
@@ -51,10 +60,10 @@ class MainActivity : AppCompatActivity() {
         // token would travel there as a bearer credential. A launch intent may
         // only name the hub while the device is still unpaired.
         val requestedAllowed = requestedHub != null
-            && !DeviceBridge(applicationContext, storedHub).paired()
+            && !paired
             && runCatching { DeviceBridge(applicationContext, requestedHub) }.isSuccess
         val hubUrl = if (requestedAllowed) requestedHub!! else storedHub
-        if (hubUrl != storedHub) prefs.edit().putString("hubUrl", hubUrl).apply()
+        if (hubUrl != savedHub) prefs.edit().putString("hubUrl", hubUrl).apply()
 
         bridge = DeviceBridge(applicationContext, hubUrl)
         val assetLoader = WebViewAssetLoader.Builder()
