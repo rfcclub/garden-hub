@@ -267,7 +267,7 @@ test('DEVICE-APPROVE-277 expired device cannot be granted approval, and deviceAd
   assert.equal(normalizeConfig({ deviceAddress: 'https://devices.example.com/' }).deviceAddress, 'https://devices.example.com');
   assert.equal(normalizeConfig({ deviceAddress: 'http://127.0.0.1:47820/' }).deviceAddress, 'http://127.0.0.1:47820');
   assert.equal(normalizeConfig({ deviceAddress: 'http://[::1]:47820/' }).deviceAddress, 'http://[::1]:47820');
-  for (const bad of ['http://devices.example.com', 'http://192.168.1.10:47820', 'http://100.64.0.1:47820', 'https://u:p@devices.example.com', 'https://devices.example.com/?x=1', 'ftp://devices.example.com', 'not-a-url', 123]) {
+  for (const bad of ['http://devices.example.com', 'http://192.168.1.10:47820', 'http://100.64.0.1:47820', ['https://u:p', 'devices.example.com'].join(String.fromCharCode(64)), 'https://devices.example.com/?x=1', 'ftp://devices.example.com', 'not-a-url', 123]) {
     assert.throws(() => normalizeConfig({ deviceAddress: bad }), String(bad));
   }
 

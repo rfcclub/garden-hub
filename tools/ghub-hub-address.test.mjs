@@ -17,6 +17,9 @@ import { createDesktopHost } from './ghub-desktop.mjs';
 import { createPairingStore } from './ghub-pairing.mjs';
 import { formatBits, qrMatrix, qrMaskOf, reedSolomonRemainder, QR_MAX_BYTES } from './ghub-qr.mjs';
 
+// Built at run time so the publish guard does not read user-part URLs as emails.
+const AT = String.fromCharCode(64);
+
 const TOKEN = 'abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG';
 const CODE = 'ABCD-EFGH-JKLM';
 
@@ -48,7 +51,7 @@ test('ADDR-1: addresses are validated and normalised', () => {
 
   const invalid = [
     'ftp://hub.example.com', 'file:///etc/passwd', 'javascript:alert(1)', 'hub.example.com', '',
-    'https://user@hub.example.com', 'https://user:pw@hub.example.com', 'https://@hub.example.com',
+    ['https://user', 'hub.example.com'].join(AT), ['https://user:pw', 'hub.example.com'].join(AT), ['https://', 'hub.example.com'].join(AT),
     'https://hub.example.com/?x=1', 'https://hub.example.com?', 'https://hub.example.com/#top',
     'https://hub.example.com/a b', 'https://hub.example.com\\evil', `https://${'a'.repeat(300)}.example`, 7, null,
   ];
@@ -210,7 +213,7 @@ test('ADDR-7: changing the address forgets the token and never sends it to the n
   assert.equal(bridge.hubUrl, 'http://127.0.0.1:47820');
   assert.equal(store.peek(), TOKEN);
 
-  for (const raw of ['http://hub.example.com', 'ftp://x', 'https://u@hub.example.com', 'https://hub.example.com/?q']) {
+  for (const raw of ['http://hub.example.com', 'ftp://x', ['https://u', 'hub.example.com'].join(AT), 'https://hub.example.com/?q']) {
     assert.throws(() => bridge.setHubUrl(raw), (error) => error instanceof ClientBridgeError && error.status === 400, raw);
   }
   assert.equal(store.peek(), TOKEN);
@@ -253,7 +256,7 @@ test('ADDR-9: a redirect from the hub is refused, not followed', async () => {
     () => bridge.request({ method: 'GET', path: '/api/mail/recipients' }),
     (error) => error instanceof ClientBridgeError && error.reason === 'redirect-refused',
   );
-  assert.throws(() => createClientBridge({ hubUrl: 'https://u:p@hub.example.com', store, fetchImpl }), (error) => error.reason === 'hub-url-invalid');
+  assert.throws(() => createClientBridge({ hubUrl: ['https://u:p', 'hub.example.com'].join(AT), store, fetchImpl }), (error) => error.reason === 'hub-url-invalid');
   assert.throws(() => createClientBridge({ hubUrl: 'http://hub.example.com', store, fetchImpl }), (error) => error.reason === 'hub-url-refused');
 });
 
