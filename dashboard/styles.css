@@ -667,11 +667,11 @@ td:first-child { color: var(--muted); }
 /* Quick instruction dialog opened from an agent card (#268). */
 .colony-agent { cursor: pointer; }
 .colony-agent:hover, .colony-agent:focus-visible { background: #1a232e; outline: none; border-color: #5a6c81; }
-.agent-chat { width: min(460px, calc(100vw - 32px)); padding: 16px; border: 1px solid #313a46; border-radius: 10px; background: #141a22; color: var(--text); }
+.agent-chat { width: min(640px, calc(100vw - 32px)); padding: 16px; border: 1px solid #313a46; border-radius: 10px; background: #141a22; color: var(--text); }
 .agent-chat::backdrop { background: rgba(5, 8, 12, .6); }
 .agent-chat header { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .agent-chat h2 { margin: 0; font-size: 15px; }
-.agent-chat-messages { display: grid; gap: 6px; max-height: 40vh; overflow-y: auto; margin: 12px 0; }
+.agent-chat-messages { display: grid; gap: 6px; max-height: 55vh; overflow-y: auto; margin: 12px 0; }
 .agent-chat-message { padding: 6px 10px; border-radius: 7px; background: #0f1519; font-size: 12px; }
 .agent-chat-message[data-mine="true"] { margin-left: 40px; background: #1b2836; }
 .agent-chat-message p { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
