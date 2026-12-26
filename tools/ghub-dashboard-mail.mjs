@@ -666,6 +666,9 @@ export function createDashboardMail({
       let stage;
       try {
         stage = await meshTransport.stageFor(trackedEntry.conversation_id, { accepted: true });
+        if (!stage || typeof stage !== 'object' || stage.unavailable === true) {
+          throw new Error('stage unavailable');
+        }
       } catch {
         stageFailed += 1;
         if (trackedEntry.stage_pending !== true) {
@@ -678,7 +681,6 @@ export function createDashboardMail({
         }
         continue;
       }
-      if (!stage || typeof stage !== 'object') continue;
       // Commit each observation against the latest state, which may now
       // contain additional sends. No await occurs between load and save.
       state = loadMeshState();

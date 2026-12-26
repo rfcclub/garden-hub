@@ -326,9 +326,13 @@ export function createMeshTransport({
         params: { conversationId },
       },
     });
-    const result = reply.status === 200 && reply.body && typeof reply.body === 'object' ? reply.body.result : null;
-    const list = result && Array.isArray(result.events) ? result.events : [];
-    return list.slice(-MAX_EVENTS);
+    const result = reply.status === 200 && reply.body && typeof reply.body === 'object' && !reply.body.error
+      ? reply.body.result
+      : null;
+    if (!result || typeof result !== 'object' || !Array.isArray(result.events)) {
+      throw new MeshTransportError('Mesh conversation events unavailable', 'mesh-events-unavailable');
+    }
+    return result.events.slice(-MAX_EVENTS);
   }
 
   /**
@@ -388,6 +392,7 @@ export function createMeshTransport({
         observed_at: null,
         events: [],
         reply: null,
+        unavailable: true,
       };
     }
   }

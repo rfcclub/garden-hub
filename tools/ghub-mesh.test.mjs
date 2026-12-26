@@ -948,3 +948,79 @@ test('MESH-254: inbound record is fsynced (file + dir) before cursor commit; dur
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('MESH-258: transient tasks/get failures through real createMeshTransport preserve events and pending flags', async () => {
+  const modes = ['http-503', 'rpc-error', 'malformed', 'throw'];
+  for (const mode of modes) {
+    const dir = makeTempDir(`ghub-mesh-258-${mode}-`);
+    try {
+      const recipient = 'worker-codex-1234abcd@example-host';
+      const mesh = fakeMesh({ recipient });
+      let failTasksGet = false;
+      const wrappedFetch = async (url, options = {}) => {
+        const parsed = new URL(String(url));
+        const body = options.body ? JSON.parse(options.body) : null;
+        if (failTasksGet && parsed.pathname === '/a2a' && body?.method === 'tasks/get') {
+          if (mode === 'http-503') return jsonResponse({ error: 'unavailable' }, 503);
+          if (mode === 'rpc-error') return jsonResponse({ jsonrpc: '2.0', id: body.id, error: { code: -32603, message: 'boom' } });
+          if (mode === 'malformed') return jsonResponse({ jsonrpc: '2.0', id: body.id, result: { id: body.params.conversationId } });
+          throw new Error('socket reset');
+        }
+        return mesh.fetchImpl(url, options);
+      };
+      const transport = createMeshTransport({ fetchImpl: wrappedFetch });
+      const mail = createDashboardMail({
+        mailDir: dir, actor: 'owner', peers: [recipient], meshTransport: transport,
+        now: () => new Date('2026-12-10T10:00:00.000Z'),
+      });
+      const sent = await mail.sendMessage({ commandId: `cmd-258-${mode}`, to: recipient, body: 'question' });
+      const convId = sent.outcome.conversation_id;
+      mesh.state.conversations[convId] = [
+        { sequence: 1, type: 'accepted', createdAt: '2026-12-10T10:00:00.000Z' },
+        { sequence: 2, type: 'delivered', createdAt: '2026-12-10T10:01:00.000Z' },
+        { sequence: 3, type: 'replied', content: `reply-${mode}`, createdAt: '2026-12-10T10:02:00.000Z' },
+      ];
+
+      // Step 1: fail reply write so events=['accepted','delivered'] and reply_pending=true, stage_pending=true.
+      const msgDir = join(dir, 'messages');
+      const savedMsg = readFileSync(join(msgDir, `${sent.outcome.message_id}.json`), 'utf8');
+      rmSync(msgDir, { recursive: true, force: true });
+      writeFileSync(msgDir, 'blocked');
+      const s1 = await mail.syncMesh({ waitMs: 20 });
+      assert.equal(s1.reply_failed, 1, mode);
+
+      // Step 2: restore storage, inject transient tasks/get failure through the REAL transport.
+      rmSync(msgDir, { force: true });
+      const { mkdirSync } = await import('node:fs');
+      mkdirSync(msgDir, { recursive: true, mode: 0o700 });
+      writeFileSync(join(msgDir, `${sent.outcome.message_id}.json`), savedMsg, { mode: 0o600 });
+      failTasksGet = true;
+      const s2 = await mail.syncMesh({ waitMs: 20 });
+      assert.equal(s2.stage_failed, 1, `${mode}: must count transient read failure`);
+      const mid = JSON.parse(readFileSync(join(dir, 'mesh-deliveries.json'), 'utf8')).messages[sent.outcome.message_id];
+      assert.deepEqual(mid.events, ['accepted', 'delivered'], `${mode}: must preserve prior events`);
+      assert.equal(mid.stage_pending, true, `${mode}: must keep stage_pending`);
+      assert.equal(mid.reply_pending, true, `${mode}: must keep reply_pending`);
+
+      // Step 3: push past MAX_MESH_TRACKED (50), recover Mesh, sync, and verify reply lands.
+      failTasksGet = false;
+      for (let i = 0; i < 55; i++) {
+        await mail.sendMessage({ commandId: `cmd-258-f-${mode}-${i}`, to: recipient, body: `f ${i}` });
+      }
+      const s3 = await mail.syncMesh({ waitMs: 20 });
+      assert.equal(s3.stage_failed, 0, mode);
+      assert.equal(s3.reply_failed, 0, mode);
+      const bodies = mail.getThreadHistory(sent.outcome.thread_id).messages.map((m) => m.body);
+      assert.ok(bodies.includes(`reply-${mode}`), `${mode}: reply must recover past MAX_MESH_TRACKED`);
+
+      // Valid empty events list stays distinguishable from failure (no unavailable flag).
+      const emptyConv = 'conv-empty-valid';
+      mesh.state.conversations[emptyConv] = [];
+      const emptyStage = await transport.stageFor(emptyConv);
+      assert.notEqual(emptyStage.unavailable, true, `${mode}: valid empty event list is not unavailable`);
+      assert.deepEqual(emptyStage.events, []);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});
