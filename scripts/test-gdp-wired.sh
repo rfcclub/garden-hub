@@ -112,6 +112,19 @@ if [ "$mesh_broken_rc" -ne 1 ] || ! grep -q "1 broken" <<<"$mesh_broken_out"; th
   echo "$mesh_broken_out"; echo "ERROR: broken mesh rule was not refused" >&2; exit 1
 fi
 
+echo "==> Colony Mesh sync durability rules (expect 10 proven)"
+mesh_sync_out="$(gdp-wired check --no-propose tools/ghub-mesh-sync-rules.ts 2>&1)" || { echo "$mesh_sync_out"; exit 1; }
+grep -q "10 of 10 stated laws proven" <<<"$mesh_sync_out" || { echo "$mesh_sync_out"; echo "ERROR: mesh sync rules not proven" >&2; exit 1; }
+
+echo "==> Negative control: Mesh sync rule that claims replied after failed write (expect broken)"
+set +e
+mesh_sync_broken_out="$(gdp-wired check --no-propose tests/fixtures/gdp/broken-mesh-sync-rules.ts 2>&1)"
+mesh_sync_broken_rc=$?
+set -e
+if [ "$mesh_sync_broken_rc" -ne 1 ] || ! grep -q "1 broken" <<<"$mesh_sync_broken_out"; then
+  echo "$mesh_sync_broken_out"; echo "ERROR: broken mesh sync rule was not refused" >&2; exit 1
+fi
+
 echo "==> Paired client rules (expect 26 proven)"
 client_out="$(gdp-wired check --no-propose tools/ghub-client-rules.ts 2>&1)" || { echo "$client_out"; exit 1; }
 grep -q "26 of 26 stated laws proven" <<<"$client_out" || { echo "$client_out"; echo "ERROR: client rules not proven" >&2; exit 1; }

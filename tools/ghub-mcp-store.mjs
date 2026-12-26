@@ -1,15 +1,20 @@
 import { randomUUID } from 'node:crypto';
 import {
   appendFileSync,
+  closeSync,
+  constants,
   existsSync,
+  fsyncSync,
   mkdirSync,
+  openSync,
   readFileSync,
   readdirSync,
   renameSync,
   rmSync,
+  unlinkSync,
   writeFileSync,
 } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 
 function assertString(value, name) {
   if (typeof value !== 'string' || value.trim() === '') {
@@ -38,13 +43,48 @@ function readMessageFile(path) {
   }
 }
 
-function writeJsonAtomically(path, value) {
+const DEFAULT_FILE_OPS = {
+  openSync,
+  writeFileSync,
+  fsyncSync,
+  closeSync,
+  renameSync,
+  unlinkSync,
+};
+
+export function writeDurableJsonAtomically(path, value, fileOps = DEFAULT_FILE_OPS) {
+  const ops = fileOps === DEFAULT_FILE_OPS ? DEFAULT_FILE_OPS : { ...DEFAULT_FILE_OPS, ...fileOps };
   const temporary = `${path}.${randomUUID()}.tmp`;
-  writeFileSync(temporary, `${JSON.stringify(value)}\n`, { encoding: 'utf8', flag: 'wx', mode: 0o600 });
-  renameSync(temporary, path);
+  const flags = constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW || 0);
+  let fd;
+  let renamed = false;
+  try {
+    fd = ops.openSync(temporary, flags, 0o600);
+    ops.writeFileSync(fd, `${JSON.stringify(value)}\n`, 'utf8');
+    ops.fsyncSync(fd);
+    ops.closeSync(fd);
+    fd = undefined;
+    ops.renameSync(temporary, path);
+    renamed = true;
+    const dirFd = ops.openSync(dirname(path), constants.O_RDONLY);
+    try {
+      ops.fsyncSync(dirFd);
+    } finally {
+      ops.closeSync(dirFd);
+    }
+  } catch (error) {
+    if (fd !== undefined) {
+      try { ops.closeSync(fd); } catch { /* best-effort close */ }
+    }
+    if (!renamed) {
+      try { ops.unlinkSync(temporary); } catch { /* best-effort cleanup */ }
+    }
+    throw error;
+  }
 }
 
-export function createStore({ root, actor, peers, now = () => new Date() }) {
+export function createStore({ root, actor, peers, now = () => new Date(), fileOps = null }) {
+  const writeJsonAtomically = (path, value) => writeDurableJsonAtomically(path, value, fileOps ?? DEFAULT_FILE_OPS);
   assertString(root, 'root');
   assertString(actor, 'actor');
   if (!Array.isArray(peers) || !peers.every((peer) => typeof peer === 'string')) {
