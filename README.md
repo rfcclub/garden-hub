@@ -1,5 +1,8 @@
 # Garden Hub
 
+[![test](https://github.com/rfcclub/garden-hub/actions/workflows/test.yml/badge.svg?branch=main)](https://github.com/rfcclub/garden-hub/actions/workflows/test.yml)
+[![android](https://github.com/rfcclub/garden-hub/actions/workflows/android.yml/badge.svg?branch=main)](https://github.com/rfcclub/garden-hub/actions/workflows/android.yml)
+
 <img src="docs/assets/banner.svg" alt="Garden Hub: a local-first control plane for coding agents working side by side" width="100%">
 
 A small, local-first control plane for people who run several coding agents side by side. It has four independent parts, all plain Node.js with no runtime dependencies:
