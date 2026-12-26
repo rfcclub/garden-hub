@@ -104,6 +104,20 @@ class DeviceBridge(
         return rebuilt == rawPath
     }
 
+    /**
+     * Mirrors the proven `approvalTransportAllowed` rule: an approval travels
+     * over https, or over plain HTTP only to this machine, never a shared network.
+     */
+    private fun secureTransport(): Boolean = URL(hubUrl).let {
+        it.protocol == "https" || isLoopbackHost(it.host)
+    }
+
+    private fun isLoopbackHost(host: String): Boolean {
+        val lower = host.lowercase().trim('[', ']')
+        return lower == "localhost" || lower.endsWith(".localhost") || lower == "::1" ||
+            lower.startsWith("127.") || lower.startsWith("::ffff:127.")
+    }
+
     /** May this request be forwarded? Mirrors the proven `proxyAllows` rule. */
     fun allows(method: String, path: String, hasToken: Boolean): Boolean {
         if (!pathStable(path)) return false
@@ -111,6 +125,9 @@ class DeviceBridge(
         if (method == "POST" && clean == "/api/pairing/redeem") return true
         if (method == "GET" && READ_PATTERN.matches(clean)) return hasToken
         if (method == "POST" && SEND_PATHS.contains(clean)) return hasToken
+        // Approval list and approval: the device token and a secure transport are required.
+        if (method == "GET" && clean == "/api/device/approvals") return hasToken && secureTransport()
+        if (method == "POST" && clean == "/api/device/approve") return hasToken && secureTransport()
         return false
     }
 
@@ -172,13 +189,13 @@ class DeviceBridge(
                 val startedAt = generation
                 val (status, text) = open("POST", "/api/pairing/redeem", payload.toString(), null)
                 if (startedAt != generation) return staleReply()
-                if (status == REDIRECTED) return error(502, "hub-redirect")
+                if (status == REDIRECTED) return error(502, "redirect-refused")
                 return redeemResponse(status, text)
             }
             val startedAt = generation
             val (status, text) = open(method, hubPath, body, token())
             if (startedAt != generation) return staleReply()
-            if (status == REDIRECTED) return error(502, "hub-redirect")
+            if (status == REDIRECTED) return error(502, "redirect-refused")
             if (status == 401) {
                 // Revoked or expired: drop the token so the page asks for a new code.
                 forget()

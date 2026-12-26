@@ -17,7 +17,7 @@
 
 import { createSecureStore, SecureStoreError } from './ghub-secure-store.mjs';
 import {
-  hubChangeKeepsToken, pathStable, proxyAllows, replyDelivered, storeDecision, tokenVisible,
+  approvalTransportAllowed, hubChangeKeepsToken, hubUrlAllowed, pathStable, proxyAllows, replyDelivered, storeDecision, tokenVisible,
 } from './ghub-client-rules.ts';
 import { isPrivateHost, normalizeHubAddress, parsePairingText } from './ghub-hub-address.mjs';
 
@@ -71,6 +71,8 @@ export function classifyPath(method, path) {
   if (method === 'GET' && MAIL_READ.test(clean)) return 0;
   if (method === 'POST' && MAIL_SEND.has(clean)) return 1;
   if (method === 'POST' && clean === '/api/pairing/redeem') return 2;
+  if (method === 'GET' && clean === '/api/device/approvals') return 4;
+  if (method === 'POST' && clean === '/api/device/approve') return 5;
   return 3;
 }
 
@@ -78,6 +80,38 @@ function originOf(hubUrl) {
   const parsed = new URL(hubUrl);
   return `${parsed.protocol}//${parsed.host}`;
 }
+
+function isHttps(hubUrl) {
+  try {
+    return new URL(hubUrl).protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
+
+function hostOf(hubUrl) {
+  try {
+    return new URL(hubUrl).hostname;
+  } catch {
+    return '';
+  }
+}
+
+/** Whether a host is this machine: the only place plain HTTP may carry an approval. */
+export function isLoopbackHost(host) {
+  if (typeof host !== 'string' || host === '') return false;
+  const lower = host.toLowerCase().replace(/^\[|\]$/g, '');
+  return lower === 'localhost' || lower.endsWith('.localhost') || lower === '::1'
+    || /^127\./.test(lower) || /^::ffff:127\./.test(lower);
+}
+
+// A link the client may open: an issue on github.com, nothing else. Shared by
+// the desktop shell, which opens it in the system browser (#265).
+const GITHUB_ISSUE_URL = /^https:\/\/github\.com\/[A-Za-z0-9][A-Za-z0-9_.-]{0,98}\/[A-Za-z0-9._-]{1,100}\/issues\/[1-9][0-9]{0,9}$/;
+export function isGithubIssueUrl(value) {
+  return typeof value === 'string' && value.length <= 300 && GITHUB_ISSUE_URL.test(value);
+}
+
 
 // A scanned payload may carry the hub address (`ghub:pair:CODE@ADDRESS`). The
 // bridge only ever sends the code: the address was shown to the user and set
@@ -125,6 +159,8 @@ export function createClientBridge({
   // generation is dropped, so an answer from the old hub never lands on the
   // new one (proven rule replyDelivered).
   let generation = 0;
+  // Approvals write to GitHub for the owner, so plain HTTP is accepted only on this machine.
+  const transportFor = (url) => approvalTransportAllowed(isHttps(url) ? 1 : 0, isLoopbackHost(hostOf(url)) ? 1 : 0);
 
   function storedToken() {
     try {
@@ -178,15 +214,15 @@ export function createClientBridge({
         method,
         headers,
         ...(body === undefined ? {} : { body: JSON.stringify(body) }),
-        signal: AbortSignal.timeout(timeoutMs),
         // A redirect could carry the token or the code to another host.
         redirect: 'manual',
+        signal: AbortSignal.timeout(timeoutMs),
       });
     } catch {
       throw new ClientBridgeError('The hub is unreachable', 'hub-unreachable', 503);
     }
-    if ((response.status >= 300 && response.status < 400) || response.type === 'opaqueredirect') {
-      throw new ClientBridgeError('The hub redirected the request; redirects are not followed', 'hub-redirect', 502);
+    if (response.type === 'opaqueredirect' || (response.status >= 300 && response.status < 400)) {
+      throw new ClientBridgeError('The hub answered with a redirect, which is not followed', 'redirect-refused', 502);
     }
     let payload = null;
     try {
@@ -223,7 +259,7 @@ export function createClientBridge({
     });
     const token = storedToken();
     const hasToken = token !== null ? 1 : 0;
-    if (proxyAllows(methodKind, pathKind, hasToken) !== 1) {
+    if (proxyAllows(methodKind, pathKind, hasToken, transportFor(base)) !== 1) {
       throw new ClientBridgeError('The client does not forward this request', 'client-refused', 403);
     }
 

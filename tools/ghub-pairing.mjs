@@ -11,12 +11,13 @@
 // gdp-wired; this module imports those functions so the proven code is the
 // code that runs.
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { deviceUsable, pairingAttemptAllowed, pairingRedeems } from './ghub-chat-rules.ts';
 import { pairingPayload } from './ghub-hub-address.mjs';
 
 const STATE_FILE = 'pairing.json';
+const APPROVAL_LOG = 'device-approvals.jsonl';
 const STATE_VERSION = 1;
 // Crockford-style alphabet without lookalikes (no I, O, 0, 1).
 const CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
@@ -90,6 +91,8 @@ function deviceView(device) {
     expires_at: device.expiresAt ?? null,
     revoked_at: device.revokedAt ?? null,
     last_seen_at: device.lastSeenAt ?? null,
+    // Approving issues is a separate permission, off until the operator grants it (#265).
+    can_approve: device.canApprove === true,
   };
 }
 
@@ -288,5 +291,26 @@ export function createPairingStore({
     });
   }
 
-  return { issueCode, redeem, authenticate, listDevices, revoke };
+  // The operator grants or withdraws the approval permission for one device.
+  async function setApproval(deviceId, enabled) {
+    return withLock(() => {
+      if (typeof deviceId !== 'string' || deviceId === '' || typeof enabled !== 'boolean') return { ok: false, status: 400, reason: 'invalid-request' };
+      const state = load();
+      const device = state.devices[deviceId];
+      if (!plainObject(device)) return { ok: false, status: 404, reason: 'device-not-found' };
+      if (device.revokedAt) return { ok: false, status: 409, reason: 'device-revoked' };
+      device.canApprove = enabled;
+      save(state);
+      return { ok: true, status: 200, device: deviceView(device) };
+    });
+  }
+
+  // One line per approval attempt: who (device id and label), what, and the result. Never the token.
+  function recordApproval(device, entry) {
+    ensureDir(root);
+    const line = { at: iso(nowMs()), device_id: device.id, device_label: device.label, ...entry };
+    appendFileSync(join(root, APPROVAL_LOG), JSON.stringify(line) + '\n', { encoding: 'utf8', mode: 0o600 });
+  }
+
+  return { issueCode, redeem, authenticate, listDevices, revoke, setApproval, recordApproval };
 }

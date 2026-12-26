@@ -251,7 +251,7 @@ test('ADDR-9: a redirect from the hub is refused, not followed', async () => {
   const bridge = createClientBridge({ hubUrl: 'http://127.0.0.1:47820', store, fetchImpl });
   await assert.rejects(
     () => bridge.request({ method: 'GET', path: '/api/mail/recipients' }),
-    (error) => error instanceof ClientBridgeError && error.reason === 'hub-redirect',
+    (error) => error instanceof ClientBridgeError && error.reason === 'redirect-refused',
   );
   assert.throws(() => createClientBridge({ hubUrl: 'https://u:p@hub.example.com', store, fetchImpl }), (error) => error.reason === 'hub-url-invalid');
   assert.throws(() => createClientBridge({ hubUrl: 'http://hub.example.com', store, fetchImpl }), (error) => error.reason === 'hub-url-refused');

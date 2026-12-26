@@ -25,7 +25,7 @@ import { fileURLToPath } from 'node:url';
 import { spawn } from 'node:child_process';
 import { platform as osPlatform } from 'node:os';
 
-import { createClientBridge, ClientBridgeError } from './ghub-client.mjs';
+import { createClientBridge, ClientBridgeError, isGithubIssueUrl } from './ghub-client.mjs';
 import { shellRequestAllowed } from './ghub-client-rules.ts';
 import { createSecureStore } from './ghub-secure-store.mjs';
 
@@ -108,6 +108,7 @@ export function createDesktopHost({
   socketPath = null,
   store = createSecureStore(),
   fetchImpl = globalThis.fetch,
+  openExternal = (target) => openInBrowser(target),
 } = {}) {
   const bridge = createClientBridge({ hubUrl, store, fetchImpl });
   // The origin this host actually listens on. A Host header is chosen by the
@@ -196,6 +197,21 @@ export function createDesktopHost({
       if (req.method !== 'POST') return json(res, 405, { error: 'Method not allowed' }, { Allow: 'POST' });
       bridge.forget();
       return json(res, 200, { source: 'available', paired: false });
+    }
+
+    // Open a GitHub issue link in the system browser, never inside the shell's
+    // own window (#265). Only an issue link on github.com is opened.
+    if (url.pathname === '/api/client/open') {
+      if (req.method !== 'POST') return json(res, 405, { error: 'Method not allowed' }, { Allow: 'POST' });
+      let target = null;
+      try {
+        target = JSON.parse(await readBody(req))?.url;
+      } catch {
+        return json(res, 400, { error: 'Invalid request body', reason: 'invalid-body' });
+      }
+      if (!isGithubIssueUrl(target)) return json(res, 400, { error: 'Only GitHub issue links open', reason: 'invalid-link' });
+      const opened = await openExternal(target);
+      return json(res, opened ? 200 : 502, { source: 'available', opened: opened === true });
     }
 
     // The page's hub calls: /api/hub/<hub path>. The bridge decides what may
@@ -295,6 +311,14 @@ export async function openWindow(url, { platform = osPlatform(), spawnImpl = spa
     if (await spawnQuietly(spawnImpl, command, args)) return { opened: true, via: command };
   }
   return { opened: false, via: null };
+}
+
+/** Open a link in the system's default browser. */
+export async function openInBrowser(target, { platform = osPlatform(), spawnImpl = spawn } = {}) {
+  if (!isGithubIssueUrl(target)) return false;
+  if (platform === 'darwin') return spawnQuietly(spawnImpl, 'open', [target]);
+  if (platform === 'win32') return spawnQuietly(spawnImpl, 'rundll32', ['url.dll,FileProtocolHandler', target]);
+  return spawnQuietly(spawnImpl, 'xdg-open', [target]);
 }
 
 // child_process.spawn reports a missing executable through an asynchronous

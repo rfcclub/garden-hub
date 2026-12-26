@@ -160,9 +160,9 @@ if [ "$mesh_q_poison_rc" -ne 1 ] || ! grep -q "broken" <<<"$mesh_q_poison_out"; 
   echo "$mesh_q_poison_out"; echo "ERROR: poisoned mesh queue rule was not refused" >&2; exit 1
 fi
 
-echo "==> Paired client rules (expect 30 proven)"
+echo "==> Paired client rules (expect 39 proven)"
 client_out="$(gdp-wired check --no-propose tools/ghub-client-rules.ts 2>&1)" || { echo "$client_out"; exit 1; }
-grep -q "30 of 30 stated laws proven" <<<"$client_out" || { echo "$client_out"; echo "ERROR: client rules not proven" >&2; exit 1; }
+grep -q "39 of 39 stated laws proven" <<<"$client_out" || { echo "$client_out"; echo "ERROR: client rules not proven" >&2; exit 1; }
 
 echo "==> Negative control: client rule that exposes a token or forwards management (expect broken)"
 set +e
@@ -189,6 +189,28 @@ client_hub_broken_rc=$?
 set -e
 if [ "$client_hub_broken_rc" -ne 1 ] || ! grep -q "broken" <<<"$client_hub_broken_out"; then
   echo "$client_hub_broken_out"; echo "ERROR: broken client hub-change rules were not refused" >&2; exit 1
+fi
+
+echo "==> Negative control: approval route forwarded over plain HTTP on a shared network (expect broken)"
+set +e
+client_appr_broken_out="$(gdp-wired check --no-propose tests/fixtures/gdp/broken-client-approval-rules.ts 2>&1)"
+client_appr_broken_rc=$?
+set -e
+if [ "$client_appr_broken_rc" -ne 1 ] || ! grep -q "broken" <<<"$client_appr_broken_out"; then
+  echo "$client_appr_broken_out"; echo "ERROR: broken client approval rule was not refused" >&2; exit 1
+fi
+
+echo "==> Device approval rules (expect 8 proven)"
+device_appr_out="$(gdp-wired check --no-propose tools/ghub-device-approve-rules.ts 2>&1)" || { echo "$device_appr_out"; exit 1; }
+grep -q "8 of 8 stated laws proven" <<<"$device_appr_out" || { echo "$device_appr_out"; echo "ERROR: device approval rules not proven" >&2; exit 1; }
+
+echo "==> Negative control: device approval rule without the grant check (expect broken)"
+set +e
+device_appr_broken_out="$(gdp-wired check --no-propose tests/fixtures/gdp/broken-device-approve-rules.ts 2>&1)"
+device_appr_broken_rc=$?
+set -e
+if [ "$device_appr_broken_rc" -ne 1 ] || ! grep -q "1 broken" <<<"$device_appr_broken_out"; then
+  echo "$device_appr_broken_out"; echo "ERROR: broken device approval rule was not refused" >&2; exit 1
 fi
 
 echo "gdp-wired self-test passed."

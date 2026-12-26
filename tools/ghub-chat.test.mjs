@@ -1230,6 +1230,42 @@ test('CHAT-UI-268: a retry after a lost response resends the identical request a
   }
 });
 
+test('CHAT-UI-272: the dialog shows the twenty newest messages across threads with that agent', async () => {
+  const address = 'alpha-codex-1a2b3c4d@nams-mac';
+  const message = (n) => ({ id: `m${n}`, from: n % 2 ? 'owner' : address, to: n % 2 ? address : 'owner', body: `line-${String(n).padStart(2, '0')}`, created_at: `2026-12-10T10:00:${String(n).padStart(2, '0')}.000Z`, delivery: { stage: 'accepted', state: 'accepted' } });
+  const older = Array.from({ length: 16 }, (_, index) => message(index + 1));
+  const newer = Array.from({ length: 8 }, (_, index) => message(index + 17));
+  const { dom, doc, errors } = openChatDom((url) => {
+    if (url.pathname === '/api/agents') {
+      return replyJson({
+        source: 'available', observed_at: '2026-12-10T10:00:00.000Z', complete: true, incomplete_reasons: [],
+        agents: [], cli_agents: [{ name: 'Alpha', group: 'local', registration: address }], reports: {},
+      });
+    }
+    if (url.pathname === '/api/mail/mesh/sync') return replyJson({ source: 'available' });
+    if (url.pathname === '/api/mail/threads') {
+      return replyJson({ source: 'available', actor: 'owner', next: null, threads: [{ thread_id: 'thr-new', peer: address }, { thread_id: 'thr-other', peer: 'someone' }, { thread_id: 'thr-old', peer: address }] });
+    }
+    if (url.pathname === '/api/mail/threads/thr-new') return replyJson({ source: 'available', actor: 'owner', next: null, messages: newer });
+    if (url.pathname === '/api/mail/threads/thr-old') return replyJson({ source: 'available', actor: 'owner', next: null, messages: older });
+    throw new Error(`Unexpected URL ${url.pathname}`);
+  });
+
+  try {
+    await waitFor(() => doc.querySelector('.colony-agent[data-recipient]'), 'agent card');
+    doc.querySelector('.colony-agent[data-recipient]').click();
+    await waitFor(() => doc.querySelectorAll('.agent-chat-message').length === 20, 'twenty messages');
+    const shown = [...doc.querySelectorAll('.agent-chat-message p')].map((node) => node.textContent);
+    assert.equal(shown[0], 'line-05');
+    assert.equal(shown[19], 'line-24');
+    assert.deepEqual(shown, [...shown].sort());
+    doc.getElementById('agent-chat-close').click();
+    assert.equal(errors.length, 0);
+  } finally {
+    dom.window.close();
+  }
+});
+
 test('CHAT-UI-2: delivery stages say accepted, not delivered; pairing panel shows the code and revokes a device', async () => {
   let issued = 0;
   const revoked = [];

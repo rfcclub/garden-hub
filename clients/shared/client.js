@@ -29,6 +29,17 @@
     // epoch is dropped.
     epoch: 0,
     pendingHub: null,
+    approvals: [],
+    approving: new Set(),
+    approvalResults: new Map(),
+  };
+  // Only an issue on github.com is ever a link; anything else stays text.
+  const GITHUB_ISSUE_URL = /^https:\/\/github\.com\/[A-Za-z0-9][A-Za-z0-9_.-]{0,98}\/[A-Za-z0-9._-]{1,100}\/issues\/[1-9][0-9]{0,9}$/;
+  const APPROVAL_WORDS = {
+    closed: 'closed', 'pull-request': 'is a pull request', 'already-approved': 'already approved', parked: 'parked',
+    'not-requested': 'no longer asking', changed: 'changed since listed', 'in-progress': 'already being approved',
+    'auth-failed': 'GitHub login failed', forbidden: 'GitHub refused', unavailable: 'GitHub unavailable',
+    'approval-not-granted': 'this device may not approve',
   };
 
   function element(tag, text, className) {
@@ -233,6 +244,99 @@
     }
   }
 
+
+  // ---- approvals (#265) --------------------------------------------------
+  const approvalKey = (row) => `${row.repo}#${row.number}`;
+
+  function renderApprovals() {
+    const section = $('#approvals');
+    const list = $('#approvals-list');
+    if (!section || !list) return;
+    list.replaceChildren();
+    for (const row of state.approvals) {
+      const item = element('li', undefined, 'approval');
+      const key = approvalKey(row);
+      // Title and repository are inserted as text, never as HTML.
+      item.append(element('strong', row.title), element('small', ` ${key}`, 'muted'));
+      if (typeof row.url === 'string' && GITHUB_ISSUE_URL.test(row.url)) {
+        const link = element('a', ' Open on GitHub');
+        link.href = row.url;
+        link.rel = 'noopener noreferrer';
+        // The shell opens the link in the external browser, not in this window.
+        link.addEventListener('click', (event) => {
+          event.preventDefault();
+          void call('/api/client/open', { method: 'POST', body: { url: row.url } });
+        });
+        item.append(link);
+      }
+      const button = element('button', 'Approve', 'approve-one');
+      button.type = 'button';
+      button.disabled = state.approving.has(key) || state.approvalResults.has(key);
+      button.addEventListener('click', () => { void approveOne(row); });
+      item.append(button);
+      const result = state.approvalResults.get(key);
+      if (result) item.append(element('span', ` ${result.word}`, result.ok ? 'muted' : 'error'));
+      list.append(item);
+    }
+    const all = $('#approve-all');
+    if (all) all.hidden = state.approvals.every((row) => state.approvalResults.has(approvalKey(row)));
+  }
+
+  async function refreshApprovals() {
+    const section = $('#approvals');
+    if (!section) return;
+    const result = await hub('/api/device/approvals');
+    if (!result.ok || !result.body || !Array.isArray(result.body.issues)) {
+      // Not offered: the hub has approval off, this device has no grant, or the transport is not allowed.
+      state.approvals = [];
+      section.hidden = true;
+      return;
+    }
+    state.approvals = result.body.issues.filter((row) => row && typeof row.repo === 'string'
+      && Number.isSafeInteger(row.number) && typeof row.title === 'string' && typeof row.updatedAt === 'string');
+    state.approvalResults = new Map();
+    section.hidden = false;
+    setStatus('#approvals-status', state.approvals.length
+      ? `${state.approvals.length} waiting${result.body.partial ? ' (partial list)' : ''}.`
+      : 'Nothing is waiting.');
+    renderApprovals();
+  }
+
+  // One request per issue. Returns false when the batch must stop (device refused).
+  async function approveOne(row) {
+    const key = approvalKey(row);
+    if (state.approving.has(key) || state.approvalResults.has(key)) return true;
+    state.approving.add(key);
+    renderApprovals();
+    let keepGoing = true;
+    try {
+      const result = await hub('/api/device/approve', {
+        method: 'POST',
+        body: { repo: row.repo, number: row.number, updatedAt: row.updatedAt },
+      });
+      const reason = result.body && result.body.reason;
+      if (result.ok && result.body && result.body.status === 'approved') {
+        state.approvalResults.set(key, { ok: true, word: 'approved' });
+      } else {
+        state.approvalResults.set(key, { ok: false, word: APPROVAL_WORDS[reason] || `failed (${result.status})` });
+        if (result.status === 401 || result.status === 403) keepGoing = false;
+      }
+    } finally {
+      state.approving.delete(key);
+      renderApprovals();
+    }
+    return keepGoing;
+  }
+
+  async function approveAllShown() {
+    for (const row of [...state.approvals]) {
+      if (!state.paired) break;
+      if (!(await approveOne(row))) break;
+    }
+    const approved = [...state.approvalResults.values()].filter((entry) => entry.ok).length;
+    setStatus('#approvals-status', `${approved} approved, ${state.approvals.length - approved} not.`);
+  }
+
   // ---- data ------------------------------------------------------------
 
   async function refreshStatus() {
@@ -260,6 +364,7 @@
       renderThreads();
       setStatus('#threads-status', state.threads.length ? `${state.threads.length} thread(s).` : 'No conversations yet.');
     }
+    if (state.paired) await refreshApprovals();
   }
 
   async function openThread(threadId, peer) {
@@ -529,6 +634,11 @@
   if (hubNo) hubNo.addEventListener('click', () => { const kind = state.pendingHub && state.pendingHub.kind; hideConfirm(); setStatus(kind === 'pair' ? '#pairing-status' : '#hub-status', 'Cancelled. Nothing was sent.'); });
   const unpairButton = $('#unpair');
   if (unpairButton) unpairButton.addEventListener('click', () => { void unpair(); });
+
+  const approveAllButton = $('#approve-all');
+  if (approveAllButton) approveAllButton.addEventListener('click', () => { void approveAllShown(); });
+  const approvalsRefresh = $('#approvals-refresh');
+  if (approvalsRefresh) approvalsRefresh.addEventListener('click', () => { void refreshApprovals(); });
 
   const colonyBox = $('#group-colony');
   if (colonyBox) {
