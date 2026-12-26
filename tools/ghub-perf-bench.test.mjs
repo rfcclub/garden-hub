@@ -55,6 +55,13 @@ test('PERF-4: a metric over its budget fails the check and a metric without a bu
   assert.deepEqual(slow.over.map((item) => item.metric), ['small.status.p50_ms', 'small.status.p95_ms']);
 });
 
+test('PERF-4b: a budgeted metric absent from the report fails the check and is named', () => {
+  const budgets = { budgets: { 'small.status.p50_ms': 3, 'small.floor_redraw.p50_ms': 9, 'large.chat_redraw.p95_ms': 9 } };
+  const result = checkBudgets(report(1), budgets);
+  assert.equal(result.ok, false);
+  assert.deepEqual(result.missing, ['large.chat_redraw.p95_ms']);
+});
+
 test('PERF-5: the committed budget file covers every metric of both data sets', () => {
   const budgets = JSON.parse(readFileSync(BUDGET_FILE, 'utf8'));
   const keys = Object.keys(budgets.budgets);

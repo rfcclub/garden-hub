@@ -16,6 +16,7 @@ import { fileURLToPath } from 'node:url';
 import { createDashboardServer } from './ghub-dashboard.mjs';
 import { createDashboardMail } from './ghub-dashboard-mail.mjs';
 import { teardownChildTree } from './ghub-child-teardown.mjs';
+import { judgeMetric } from './ghub-perf-rules.ts';
 
 export const DATASETS = Object.freeze({
   small: Object.freeze({ threads: 10, agents: 5 }),
@@ -62,17 +63,26 @@ export function flatten(report) {
   return flat;
 }
 
-/** Metrics over their budget. A metric with no budget is reported as `unbudgeted`. */
+/**
+ * Metrics over their budget, metrics with no budget (`unbudgeted`) and budgeted
+ * metrics the report does not hold (`missing`). Each verdict comes from
+ * `judgeMetric`, whose laws gdp-wired proves. Over or missing fails the check.
+ */
 export function checkBudgets(report, budgets) {
   const flat = flatten(report);
+  const limits = budgets?.budgets ?? {};
   const over = [];
   const unbudgeted = [];
-  for (const [key, value] of Object.entries(flat)) {
-    const limit = budgets?.budgets?.[key];
-    if (typeof limit !== 'number') unbudgeted.push(key);
-    else if (value > limit) over.push({ metric: key, value, budget: limit });
+  const missing = [];
+  for (const key of new Set([...Object.keys(flat), ...Object.keys(limits)])) {
+    const present = key in flat;
+    const budgeted = typeof limits[key] === 'number';
+    const verdict = judgeMetric(present ? 1 : 0, budgeted ? 1 : 0, present ? flat[key] : 0, budgeted ? limits[key] : 0);
+    if (verdict === 1) over.push({ metric: key, value: flat[key], budget: limits[key] });
+    else if (verdict === 2) unbudgeted.push(key);
+    else if (verdict === 3) missing.push(key);
   }
-  return { ok: over.length === 0, over, unbudgeted };
+  return { ok: over.length === 0 && missing.length === 0, over, unbudgeted, missing };
 }
 
 /** Side by side values of two reports with the change of each metric. */
@@ -126,12 +136,12 @@ export async function seedMail(mailDir, { threads, agents }) {
   }
 }
 
-async function startServer(sizes, mailDir) {
+async function startServer(sizes, mailDir, eventsDir) {
   const records = generateAgentRecords(sizes.agents);
   const rows = generateIssueRows(sizes.threads);
   const server = createDashboardServer({
     config: { repositories: [REPO] },
-    eventsDir: mkdtempSync(join(tmpdir(), 'ghub-bench-events-')),
+    eventsDir,
     sessionToken: TOKEN,
     mailDir,
     mailActor: 'owner',
@@ -316,11 +326,12 @@ export async function runBench({ runs = 40, browserRuns = 5, browser = true, log
   };
   for (const [label, sizes] of Object.entries(DATASETS)) {
     const mailDir = mkdtempSync(join(tmpdir(), 'ghub-bench-mail-'));
+    const eventsDir = mkdtempSync(join(tmpdir(), 'ghub-bench-events-'));
     let running = null;
     try {
       log(`${label}: generating ${sizes.threads} threads and ${sizes.agents} agents`);
       await seedMail(mailDir, sizes);
-      running = await startServer(sizes, mailDir);
+      running = await startServer(sizes, mailDir, eventsDir);
       const endpoints = {};
       for (const [name, path] of Object.entries(ENDPOINTS)) {
         log(`${label}: ${name}`);
@@ -336,6 +347,7 @@ export async function runBench({ runs = 40, browserRuns = 5, browser = true, log
     } finally {
       if (running) await new Promise((resolve) => { running.server.closeAllConnections?.(); running.server.close(resolve); });
       rmSync(mailDir, { recursive: true, force: true });
+      rmSync(eventsDir, { recursive: true, force: true });
     }
   }
   return report;
@@ -360,6 +372,7 @@ async function main(argv) {
     const result = checkBudgets(readJson(argv[flag('--check') + 1]), readJson(value('--budgets', BUDGET_FILE)));
     for (const item of result.over) console.error(`over budget: ${item.metric} = ${item.value} (budget ${item.budget})`);
     for (const key of result.unbudgeted) console.error(`no budget: ${key}`);
+    for (const key of result.missing) console.error(`missing from report: ${key}`);
     return result.ok ? 0 : 1;
   }
   const report = await runBench({

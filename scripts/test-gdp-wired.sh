@@ -138,6 +138,19 @@ if [ "$mesh_lock_broken_rc" -ne 1 ] || ! grep -q "1 broken" <<<"$mesh_lock_broke
   echo "$mesh_lock_broken_out"; echo "ERROR: broken mesh lock rule was not refused" >&2; exit 1
 fi
 
+echo "==> Perf bench budget rule (expect 5 proven)"
+perf_out="$(gdp-wired check --no-propose tools/ghub-perf-rules.ts 2>&1)" || { echo "$perf_out"; exit 1; }
+grep -q "5 of 5 stated laws proven" <<<"$perf_out" || { echo "$perf_out"; echo "ERROR: perf budget rule not proven" >&2; exit 1; }
+
+echo "==> Negative control: perf budget rule that skips a missing metric (expect broken)"
+set +e
+perf_broken_out="$(gdp-wired check --no-propose tests/fixtures/gdp/broken-perf-rules.ts 2>&1)"
+perf_broken_rc=$?
+set -e
+if [ "$perf_broken_rc" -ne 1 ] || ! grep -q "1 broken" <<<"$perf_broken_out"; then
+  echo "$perf_broken_out"; echo "ERROR: broken perf budget rule was not refused" >&2; exit 1
+fi
+
 echo "==> Colony Mesh sync queue serialization rules (expect 8 proven)"
 mesh_queue_out="$(gdp-wired check --no-propose tools/ghub-mesh-queue-rules.ts 2>&1)" || { echo "$mesh_queue_out"; exit 1; }
 grep -q "8 of 8 stated laws proven" <<<"$mesh_queue_out" || { echo "$mesh_queue_out"; echo "ERROR: mesh queue rules not proven" >&2; exit 1; }
