@@ -1742,7 +1742,9 @@ export function createDashboardServer(options = {}) {
     if (device === null) {
       return json(res, 401, { error: 'Unauthorized', reason: 'invalid-credentials' }, { 'WWW-Authenticate': 'Bearer' });
     }
-    const permitted = device => deviceMayApprove(1, 1, device.can_approve === true ? 1 : 0, device.revoked_at ? 1 : 0);
+    // Real values: the switch is on when the approver exists, the token counts when it names a device.
+    const permitted = device => deviceMayApprove(approver !== null ? 1 : 0, device !== null ? 1 : 0,
+      device?.can_approve === true ? 1 : 0, device?.revoked_at ? 1 : 0);
     if (permitted(device) !== 1) return json(res, 403, { error: 'Forbidden', reason: 'approval-not-granted' });
     if (isList) {
       const issues = [];
