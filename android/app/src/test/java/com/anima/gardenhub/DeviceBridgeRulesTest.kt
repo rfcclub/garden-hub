@@ -1,12 +1,16 @@
 package com.anima.gardenhub
 
-import com.sun.net.httpserver.HttpServer
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
-import java.net.InetSocketAddress
+import java.io.BufferedReader
+import java.io.InputStreamReader
+import java.net.InetAddress
+import java.net.ServerSocket
+import java.net.SocketException
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
 class DeviceBridgeRulesTest {
@@ -96,19 +100,38 @@ class DeviceBridgeRulesTest {
         }
 
         val targetHits = AtomicInteger(0)
-        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
-        val baseUrl = "http://127.0.0.1:${server.address.port}"
-        server.createContext("/api/mail/peers") { exchange ->
-            exchange.responseHeaders.add("Location", "$baseUrl/leaked")
-            exchange.sendResponseHeaders(302, -1)
-            exchange.close()
+        val running = AtomicBoolean(true)
+        val server = ServerSocket(0, 8, InetAddress.getByName("127.0.0.1"))
+        val baseUrl = "http://127.0.0.1:${server.localPort}"
+        val acceptThread = Thread {
+            while (running.get()) {
+                val socket = try {
+                    server.accept()
+                } catch (_: SocketException) {
+                    break
+                }
+                socket.use { client ->
+                    val reader = BufferedReader(InputStreamReader(client.getInputStream(), Charsets.UTF_8))
+                    val requestLine = reader.readLine() ?: ""
+                    // Drain request headers before writing the response.
+                    while (true) {
+                        val line = reader.readLine() ?: break
+                        if (line.isEmpty()) break
+                    }
+                    val path = requestLine.split(' ').getOrNull(1) ?: ""
+                    val response = if (path.startsWith("/leaked")) {
+                        targetHits.incrementAndGet()
+                        "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    } else {
+                        "HTTP/1.1 302 Found\r\nLocation: $baseUrl/leaked\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    }
+                    client.getOutputStream().write(response.toByteArray(Charsets.US_ASCII))
+                    client.getOutputStream().flush()
+                }
+            }
         }
-        server.createContext("/leaked") { exchange ->
-            targetHits.incrementAndGet()
-            exchange.sendResponseHeaders(200, 0)
-            exchange.close()
-        }
-        server.start()
+        acceptThread.isDaemon = true
+        acceptThread.start()
         try {
             val (status, _) = DeviceBridge.fetchHub(
                 hubUrl = baseUrl,
@@ -121,7 +144,9 @@ class DeviceBridgeRulesTest {
             assertEquals(DeviceBridge.REDIRECTED, status)
             assertEquals(0, targetHits.get())
         } finally {
-            server.stop(0)
+            running.set(false)
+            server.close()
+            acceptThread.join(2_000)
         }
     }
 }
