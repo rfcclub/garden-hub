@@ -61,6 +61,12 @@ android {
     }
 }
 
+// Pin resolved versions. Create the lockfile with:
+//   ./gradlew :app:dependencies --write-locks
+dependencyLocking {
+    lockAllConfigurations()
+}
+
 dependencies {
     implementation("androidx.core:core-ktx:1.15.0")
     implementation("androidx.appcompat:appcompat:1.7.0")
