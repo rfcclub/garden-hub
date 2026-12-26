@@ -2273,7 +2273,9 @@ const eventsBody = $('#events-body'), eventsStatus = $('#events-status'), events
         messages = messages.concat(found);
       }
       if (token !== agentChat.token || peer !== agentChat.peer) return;
-      messages.sort((left, right) => String(left.created_at).localeCompare(String(right.created_at)));
+      // Same timestamp: fall back to the message id so the order does not depend on thread read order.
+      messages.sort((left, right) => String(left.created_at).localeCompare(String(right.created_at))
+        || String(left.id).localeCompare(String(right.id)));
       agentChat.threadId = ids[0] || null;
       agentChat.latestId = latestId;
       renderAgentChat(actor, messages.slice(-AGENT_CHAT_SHOWN));
