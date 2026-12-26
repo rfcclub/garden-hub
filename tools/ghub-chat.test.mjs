@@ -1167,6 +1167,69 @@ test('CHAT-UI-3: an agent card opens a quick instruction dialog that sends to th
   }
 });
 
+test('CHAT-UI-268: a retry after a lost response resends the identical request and sends once', async () => {
+  const address = 'alpha-codex-1a2b3c4d@nams-mac';
+  const posted = [];
+  const messages = [];
+  let probes = 0;
+  const { dom, doc, errors } = openChatDom((url, options) => {
+    if (url.pathname === '/api/agents') {
+      return replyJson({
+        source: 'available', observed_at: '2026-12-10T10:00:00.000Z', complete: true, incomplete_reasons: [],
+        agents: [], cli_agents: [{ name: 'Alpha', group: 'local', registration: address }], reports: {},
+      });
+    }
+    if (url.pathname === '/api/mail/mesh/sync') return replyJson({ source: 'available' });
+    if (url.pathname === '/api/mail/messages') {
+      posted.push(JSON.parse(options.body));
+      if (posted.length === 1) {
+        // The server records the message, then the response is lost.
+        messages.push({ id: 'm1', thread_id: 'thr-1', from: 'owner', to: address, body: 'Stop', created_at: '2026-12-10T10:00:00.000Z', delivery: { stage: 'accepted', state: 'accepted' } });
+        throw new Error('connection lost');
+      }
+      return replyJson({ receipt: { id: 'r1', duplicate: true, outcome: { thread_id: 'thr-1', to: address } } });
+    }
+    if (url.pathname.startsWith('/api/mail/commands/')) {
+      probes += 1;
+      throw new Error('still offline');
+    }
+    if (url.pathname === '/api/mail/threads') {
+      return replyJson({ source: 'available', actor: 'owner', next: null, threads: messages.length ? [{ thread_id: 'thr-1', peer: address }] : [] });
+    }
+    if (url.pathname === '/api/mail/threads/thr-1') {
+      return replyJson({ source: 'available', actor: 'owner', next: null, messages });
+    }
+    throw new Error(`Unexpected URL ${url.pathname}`);
+  });
+
+  try {
+    await waitFor(() => doc.querySelector('.colony-agent[data-recipient]'), 'agent card');
+    doc.querySelector('.colony-agent[data-recipient]').click();
+    await waitFor(() => doc.getElementById('agent-chat-messages').textContent.includes('No messages yet'), 'empty chat');
+    const input = doc.getElementById('agent-chat-body');
+    const form = doc.getElementById('agent-chat-form');
+    const submit = () => form.dispatchEvent(new dom.window.Event('submit', { bubbles: true, cancelable: true }));
+    input.value = 'Stop';
+    input.dispatchEvent(new dom.window.Event('input', { bubbles: true }));
+    submit();
+    await waitFor(() => doc.getElementById('agent-chat-status').textContent.includes('Not confirmed'), 'uncertain');
+    assert.equal(probes, 1);
+    // Reopening refreshes the chat, which now sees the committed message and its thread.
+    doc.getElementById('agent-chat-close').click();
+    doc.querySelector('.colony-agent[data-recipient]').click();
+    await waitFor(() => doc.getElementById('agent-chat-messages').textContent.includes('Stop'), 'committed message shown');
+    assert.equal(input.value, 'Stop', 'the draft is kept');
+    submit();
+    await waitFor(() => doc.getElementById('agent-chat-status').textContent.startsWith('Sent'), 'confirmed');
+    assert.equal(posted.length, 2);
+    assert.deepEqual(posted[1], posted[0]);
+    assert.equal(input.value, '');
+    assert.equal(errors.length, 0);
+  } finally {
+    dom.window.close();
+  }
+});
+
 test('CHAT-UI-2: delivery stages say accepted, not delivered; pairing panel shows the code and revokes a device', async () => {
   let issued = 0;
   const revoked = [];

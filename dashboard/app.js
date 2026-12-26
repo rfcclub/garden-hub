@@ -2185,8 +2185,7 @@ const eventsBody = $('#events-body'), eventsStatus = $('#events-status'), events
   // that shows the agent's status. The recipient may be a configured peer or an
   // agent/lane worker the status view observed.
   // Quick intervention from the floor (#268), not the main chat: one input and
-  // the last few messages with one agent. A draft keeps its command id until it
-  // is accepted or edited, so a retry is never sent twice.
+  // the last few messages with one agent.
   const AGENT_CHAT_REFRESH_MS = 5000;
   const AGENT_CHAT_SHOWN = 4;
   const agentChatDialog = $('#agent-chat');
@@ -2195,7 +2194,7 @@ const eventsBody = $('#events-body'), eventsStatus = $('#events-status'), events
   const agentChatBody = $('#agent-chat-body');
   const agentChatSubmit = $('#agent-chat-submit');
   const agentChatStatus = $('#agent-chat-status');
-  const agentChat = { peer: '', threadId: null, latestId: null, timer: null, token: 0, loading: '', drafts: new Map() };
+  const agentChat = { peer: '', threadId: null, latestId: null, timer: null, token: 0, loading: '', texts: new Map(), pending: new Map(), sending: new Set() };
 
   function renderAgentChat(actor, messages) {
     agentChatList.replaceChildren();
@@ -2275,7 +2274,7 @@ const eventsBody = $('#events-body'), eventsStatus = $('#events-status'), events
     $('#agent-chat-title').textContent = name;
     agentChatList.replaceChildren(element('p', 'Loading…', 'meta'));
     agentChatStatus.textContent = '';
-    agentChatBody.value = agentChat.drafts.get(peer)?.text || '';
+    agentChatBody.value = agentChat.texts.get(peer) || '';
     if (!agentChatDialog.open) {
       if (typeof agentChatDialog.showModal === 'function') agentChatDialog.showModal();
       else agentChatDialog.setAttribute('open', '');
@@ -2286,43 +2285,53 @@ const eventsBody = $('#events-body'), eventsStatus = $('#events-status'), events
     void loadAgentChat();
   }
 
+  // A pending send keeps the whole request, not only its command id (#268): a
+  // refresh may learn the thread after the first attempt committed, and the same
+  // id with another thread or reply target would be refused as a different send.
+  function agentChatRequest(peer, text) {
+    const pending = agentChat.pending.get(peer);
+    if (pending && pending.body === text) return pending;
+    const request = { commandId: generateMailCommandId(), to: peer, body: text };
+    if (agentChat.threadId) request.threadId = agentChat.threadId;
+    if (agentChat.threadId && agentChat.latestId) request.replyTo = agentChat.latestId;
+    agentChat.pending.set(peer, request);
+    return request;
+  }
+
+  async function agentChatRecorded(commandId) {
+    const probe = await mailFetch(`/api/mail/commands/${encodeURIComponent(commandId)}`).catch(() => null);
+    return Boolean(probe && probe.ok && probe.body && probe.body.receipt);
+  }
+
   async function sendAgentChat() {
     const peer = agentChat.peer;
     const text = agentChatBody.value;
-    if (!peer || !text.trim()) return;
+    if (!peer || !text.trim() || agentChat.sending.has(peer)) return;
     if (text.length > MAIL_MAX_BODY_CHARS) {
       agentChatStatus.textContent = 'Message is too long.';
       return;
     }
-    let draft = agentChat.drafts.get(peer);
-    if (!draft || draft.text !== text) {
-      draft = { text, commandId: null, sending: false };
-      agentChat.drafts.set(peer, draft);
-    }
-    if (draft.sending) return;
-    draft.sending = true;
-    if (!draft.commandId) draft.commandId = generateMailCommandId();
-    const payload = { commandId: draft.commandId, to: peer, body: text };
-    if (agentChat.threadId) payload.threadId = agentChat.threadId;
-    if (agentChat.threadId && agentChat.latestId) payload.replyTo = agentChat.latestId;
+    agentChat.sending.add(peer);
+    const request = agentChatRequest(peer, text);
     const say = (words) => { if (agentChat.peer === peer) agentChatStatus.textContent = words; };
+    const sent = async () => {
+      agentChat.pending.delete(peer);
+      if (agentChat.texts.get(peer) === text) agentChat.texts.delete(peer);
+      if (agentChat.peer === peer && agentChatBody.value === text) agentChatBody.value = '';
+      say('Sent. Each message shows whether the mesh accepted it.');
+      agentChat.loading = '';
+      await loadAgentChat();
+    };
     say('Sending…');
     try {
-      const res = await mailFetch('/api/mail/messages', { method: 'POST', jsonBody: payload });
-      if (res.ok && res.body?.receipt) {
-        if (agentChat.drafts.get(peer) === draft) agentChat.drafts.delete(peer);
-        if (agentChat.peer === peer && agentChatBody.value === text) agentChatBody.value = '';
-        say('Sent. Each message shows whether the mesh accepted it.');
-        agentChat.loading = '';
-        await loadAgentChat();
-        return;
-      }
-      if (res.status === 409) draft.commandId = null;
-      say(mailErrorMessage(res.status, res.body));
-    } catch {
-      say('Not confirmed. Send again to retry; it will not be sent twice.');
+      const res = await mailFetch('/api/mail/messages', { method: 'POST', jsonBody: request }).catch(() => null);
+      if (res && res.ok && res.body?.receipt) await sent();
+      // No answer, or a conflict: the receipt says whether it was recorded.
+      else if ((!res || res.status === 409) && await agentChatRecorded(request.commandId)) await sent();
+      else if (!res) say('Not confirmed. Send again to retry; it will not be sent twice.');
+      else say(mailErrorMessage(res.status, res.body));
     } finally {
-      draft.sending = false;
+      agentChat.sending.delete(peer);
     }
   }
 
@@ -2334,7 +2343,7 @@ const eventsBody = $('#events-body'), eventsStatus = $('#events-status'), events
       void sendAgentChat();
     });
     agentChatBody.addEventListener('input', () => {
-      if (agentChat.peer) agentChat.drafts.set(agentChat.peer, { text: agentChatBody.value, commandId: null, sending: false });
+      if (agentChat.peer) agentChat.texts.set(agentChat.peer, agentChatBody.value);
     });
     $('#agent-chat-close').addEventListener('click', closeAgentChat);
     // Escape closes a modal dialog without the button.
