@@ -1,0 +1,151 @@
+name: security
+
+# Findings are never printed. Pull request jobs report pass/fail and a count only.
+# Details go to code scanning alerts and the dependency graph, from runs on the
+# default branch and the weekly schedule.
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  schedule:
+    - cron: "17 5 * * 1"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: security-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  npm-audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "24"
+      - name: Audit the npm lockfile (count only)
+        run: |
+          npm audit --package-lock-only --json > "$RUNNER_TEMP/audit.json" 2>/dev/null || true
+          node tools/security-gate.mjs npm-audit "$RUNNER_TEMP/audit.json"
+      - name: Negative control, a known vulnerable lockfile must fail
+        run: |
+          d="$RUNNER_TEMP/bad-npm"
+          mkdir -p "$d"
+          cd "$d"
+          printf '{"name":"control","version":"1.0.0","private":true}\n' > package.json
+          npm install --package-lock-only --ignore-scripts lodash@4.17.15 > /dev/null 2>&1
+          npm audit --package-lock-only --json > audit.json 2>/dev/null || true
+          node "$GITHUB_WORKSPACE/tools/security-gate.mjs" npm-audit audit.json --expect-findings
+
+  codeql:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    # Read-only for pull requests (forks included). Alerts are uploaded only
+    # from runs on the default branch and the schedule.
+    permissions:
+      contents: read
+      security-events: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - language: javascript-typescript
+            build-mode: none
+          # Kotlin is only extracted from a real build.
+          - language: java-kotlin
+            build-mode: manual
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
+        if: matrix.build-mode == 'manual'
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: github/codeql-action/init@107d1bed955603d0450c957e04541fd3660ec063 # v3
+        with:
+          languages: ${{ matrix.language }}
+          build-mode: ${{ matrix.build-mode }}
+      - name: Build the Android app under CodeQL
+        if: matrix.build-mode == 'manual'
+        working-directory: android
+        run: ./gradlew --no-daemon --no-build-cache assembleDebug
+      - uses: github/codeql-action/analyze@107d1bed955603d0450c957e04541fd3660ec063 # v3
+        with:
+          category: /language:${{ matrix.language }}
+          upload: never
+          output: sarif-results
+      - name: Gate on the finding count (count only)
+        run: node tools/security-gate.mjs sarif sarif-results
+      - name: Upload alerts to code scanning (default branch and schedule only)
+        if: github.event_name != 'pull_request' && always()
+        uses: github/codeql-action/upload-sarif@107d1bed955603d0450c957e04541fd3660ec063 # v3
+        with:
+          sarif_file: sarif-results
+          category: /language:${{ matrix.language }}
+
+  codeql-control:
+    # Negative control: a sample made at run time with a known defect must fail the gate.
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      # The sample is never part of a pull request diff, so analyse all of it.
+      CODEQL_ACTION_DIFF_INFORMED_QUERIES: "false"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Create the bad sample at run time
+        run: |
+          mkdir -p control-sample
+          cat > control-sample/bad.js <<'EOF'
+          const http = require("http");
+          const cp = require("child_process");
+          const url = require("url");
+          http.createServer((req, res) => {
+            const query = url.parse(req.url, true).query;
+            cp.execSync("ls " + query.dir);
+            res.end(eval(query.code));
+          }).listen(0);
+          EOF
+      - uses: github/codeql-action/init@107d1bed955603d0450c957e04541fd3660ec063 # v3
+        with:
+          languages: javascript-typescript
+          source-root: control-sample
+          build-mode: none
+      - uses: github/codeql-action/analyze@107d1bed955603d0450c957e04541fd3660ec063 # v3
+        with:
+          category: /control
+          upload: never
+          output: control-results
+      - name: The gate must fail on the bad sample
+        run: node tools/security-gate.mjs sarif control-results --expect-findings
+
+  gradle-dependencies:
+    # android/ has no Gradle lockfile yet. The dependency graph is submitted so
+    # GitHub raises private Dependabot alerts. This needs write access, so it
+    # runs only on the default branch and the schedule, never on pull requests.
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: gradle/actions/dependency-submission@ed408507eac070d1f99cc633dbcf757c94c7933a # v4
+        with:
+          build-root-directory: android
+          dependency-graph: generate-and-submit
