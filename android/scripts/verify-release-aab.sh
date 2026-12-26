@@ -11,14 +11,15 @@ fi
 
 echo "==> Verifying bundle signature"
 VERIFY_OUT="$(jarsigner -verify "$AAB" 2>&1)"
-echo "$VERIFY_OUT" | grep -q "jar verified." || {
+if [[ "$VERIFY_OUT" != *"jar verified."* ]]; then
   echo "ERROR: bundle signature verification failed" >&2
   exit 1
-}
+fi
 echo "signature: valid"
 
 echo "==> Certificate SHA-256 fingerprint"
-FINGERPRINT="$(keytool -printcert -jarfile "$AAB" | grep -m1 'SHA256:' | sed 's/^[[:space:]]*//')"
+CERT_OUT="$(keytool -printcert -jarfile "$AAB")"
+FINGERPRINT="$(printf '%s\n' "$CERT_OUT" | awk '/SHA256:/{sub(/^[[:space:]]+/, ""); print; exit}')"
 if [ -z "$FINGERPRINT" ]; then
   echo "ERROR: could not read certificate SHA-256 fingerprint" >&2
   exit 1
@@ -26,7 +27,8 @@ fi
 echo "$FINGERPRINT"
 
 echo "==> Checking application id ($EXPECTED_APP_ID)"
-if ! unzip -p "$AAB" base/manifest/AndroidManifest.xml | strings | grep -qF "$EXPECTED_APP_ID"; then
+MANIFEST_STRINGS="$(unzip -p "$AAB" base/manifest/AndroidManifest.xml | strings)"
+if ! grep -qF "$EXPECTED_APP_ID" <<<"$MANIFEST_STRINGS"; then
   echo "ERROR: bundle manifest does not declare expected application id $EXPECTED_APP_ID" >&2
   exit 1
 fi
