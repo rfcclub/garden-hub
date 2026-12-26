@@ -94,15 +94,7 @@ class DeviceBridge(
      * as a mail read and arrives as pairing management. Mirrors the proven
      * `pathStable` rule in tools/ghub-client-rules.ts.
      */
-    private fun pathStable(rawPath: String): Boolean {
-        if (!rawPath.startsWith("/api/")) return false
-        val pathPart = rawPath.substringBefore('?')
-        if (UNSAFE_PATH.containsMatchIn(pathPart)) return false
-        val resolved = runCatching { URL(URL(PATH_BASE), rawPath) }.getOrNull() ?: return false
-        if ("${resolved.protocol}://${resolved.authority}" != PATH_BASE) return false
-        val rebuilt = resolved.path + (if (resolved.query == null) "" else "?${resolved.query}")
-        return rebuilt == rawPath
-    }
+    private fun pathStable(rawPath: String): Boolean = isPathStable(rawPath)
 
     /**
      * Mirrors the proven `approvalTransportAllowed` rule: an approval travels
@@ -212,35 +204,10 @@ class DeviceBridge(
 
     private fun staleReply(): JSONObject = error(409, "hub-changed")
 
-    private fun open(method: String, path: String, body: String?, bearer: String?): Pair<Int, String> {
-        val connection = (URL("$hubUrl$path").openConnection() as HttpURLConnection).apply {
-            requestMethod = method
-            // A redirect could carry the token or the code to another host.
-            instanceFollowRedirects = false
-            connectTimeout = 15_000
-            readTimeout = 15_000
-            setRequestProperty("accept", "application/json")
-            if (bearer != null) setRequestProperty("authorization", "Bearer $bearer")
-            // The hub requires the exact Origin for a browser-style request.
-            setRequestProperty("origin", hubOrigin)
-            if (body != null) {
-                doOutput = true
-                setRequestProperty("content-type", "application/json")
-                outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
-            }
-        }
-        val status = connection.responseCode
-        if (status in 300..399) {
-            connection.disconnect()
-            return REDIRECTED to ""
-        }
-        val stream = if (status in 200..299) connection.inputStream else connection.errorStream
-        val text = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() } ?: ""
-        connection.disconnect()
-        return status to text
-    }
+    private fun open(method: String, path: String, body: String?, bearer: String?): Pair<Int, String> =
+        fetchHub(hubUrl, hubOrigin, method, path, body, bearer)
 
-    private fun envelope(status: Int, body: JSONObject): JSONObject =
+    private fun envelope(status: Int, body: Any): JSONObject =
         JSONObject().put("status", status).put("body", body)
 
     private fun error(status: Int, reason: String): JSONObject =
@@ -248,10 +215,63 @@ class DeviceBridge(
 
     companion object {
         private const val TOKEN_KEY = "device-token"
-        private const val REDIRECTED = -300
+        internal const val REDIRECTED = -300
         private const val MAX_ADDRESS_LENGTH = 200
 
         private fun originOf(url: String): String = URL(url).let { "${it.protocol}://${it.authority}" }
+
+        /** HTTP redirect statuses must be refused instead of followed. */
+        internal fun isRedirectStatus(status: Int): Boolean = status in 300..399
+
+        /**
+         * Resolve a hub path the way the hub's URL parser will, and say whether the
+         * path the bridge classifies is the path that gets sent. Mirrors the proven
+         * `pathStable` rule in tools/ghub-client-rules.ts.
+         */
+        internal fun isPathStable(rawPath: String): Boolean {
+            if (!rawPath.startsWith("/api/")) return false
+            val pathPart = rawPath.substringBefore('?')
+            if (UNSAFE_PATH.containsMatchIn(pathPart)) return false
+            val resolved = runCatching { URL(URL(PATH_BASE), rawPath) }.getOrNull() ?: return false
+            if ("${resolved.protocol}://${resolved.authority}" != PATH_BASE) return false
+            val rebuilt = resolved.path + (if (resolved.query == null) "" else "?${resolved.query}")
+            return rebuilt == rawPath
+        }
+
+        internal fun fetchHub(
+            hubUrl: String,
+            hubOrigin: String,
+            method: String,
+            path: String,
+            body: String?,
+            bearer: String?,
+        ): Pair<Int, String> {
+            val connection = (URL("$hubUrl$path").openConnection() as HttpURLConnection).apply {
+                requestMethod = method
+                // A redirect could carry the token or the code to another host.
+                instanceFollowRedirects = false
+                connectTimeout = 15_000
+                readTimeout = 15_000
+                setRequestProperty("accept", "application/json")
+                if (bearer != null) setRequestProperty("authorization", "Bearer $bearer")
+                // The hub requires the exact Origin for a browser-style request.
+                setRequestProperty("origin", hubOrigin)
+                if (body != null) {
+                    doOutput = true
+                    setRequestProperty("content-type", "application/json")
+                    outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
+                }
+            }
+            val status = connection.responseCode
+            if (isRedirectStatus(status)) {
+                connection.disconnect()
+                return REDIRECTED to ""
+            }
+            val stream = if (status in 200..299) connection.inputStream else connection.errorStream
+            val text = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() } ?: ""
+            connection.disconnect()
+            return status to text
+        }
 
         /** `ghub:pair:CODE@ADDRESS`, `ghub:pair:CODE` or a bare code: the code. */
         fun parsePairingCode(raw: String): String {
