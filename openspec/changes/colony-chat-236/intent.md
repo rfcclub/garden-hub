@@ -29,5 +29,5 @@ address a group or the whole colony with a result per recipient.
 
 ## Non-Goals
 
-Running commands on an agent, approving issues or pull requests from chat, and
-attachments. Also remaining out of this change: offline/busy agent queueing.
+Running commands on an agent, approving pull requests from chat, and
+attachments. Approving waiting issues from a paired client is now allowed (#265). Also remaining out of this change: offline/busy agent queueing.

@@ -1,6 +1,8 @@
 package com.anima.gardenhub
 
 import android.annotation.SuppressLint
+import android.content.Intent
+import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -117,6 +119,19 @@ class MainActivity : AppCompatActivity() {
         val path = parsed.optString("path", "")
         val body = parsed.opt("body")
         val bodyText = if (body != null && body != JSONObject.NULL) body.toString() else null
+        if (path == "/api/client/open" && method == "POST") {
+            // An issue link opens in the external browser, never in this WebView.
+            val target = (body as? JSONObject)?.optString("url", "") ?: ""
+            if (!GITHUB_ISSUE_URL.matches(target)) {
+                return JSONObject().put("id", requestId).put("status", 400)
+                    .put("body", JSONObject().put("error", "invalid-link").put("reason", "invalid-link"))
+            }
+            val opened = runCatching {
+                startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(target)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            }.isSuccess
+            return JSONObject().put("id", requestId).put("status", if (opened) 200 else 502)
+                .put("body", JSONObject().put("opened", opened))
+        }
         val envelope = bridge.handle(method, path, bodyText)
         envelope.put("id", requestId)
         return envelope
@@ -130,5 +145,7 @@ class MainActivity : AppCompatActivity() {
 
     private companion object {
         const val DEFAULT_HUB_URL = "http://127.0.0.1:47820"
+        // Mirrors isGithubIssueUrl in tools/ghub-client.mjs.
+        val GITHUB_ISSUE_URL = Regex("^https://github\\.com/[A-Za-z0-9][A-Za-z0-9_.-]{0,98}/[A-Za-z0-9._-]{1,100}/issues/[1-9][0-9]{0,9}$")
     }
 }

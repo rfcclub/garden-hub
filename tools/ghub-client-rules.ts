@@ -13,24 +13,53 @@
 //   pathKind:  0 = mail read (GET /api/mail/...), 1 = mail send or Mesh sync
 //              (POST /api/mail/messages, POST /api/mail/mesh/sync),
 //              2 = pairing redeem (POST /api/pairing/redeem), 3 = anything else
-//              (pairing code issue, device list/revoke, other routes).
+//              (pairing code issue, device list/revoke, other routes),
+//              4 = waiting-issue list (GET /api/device/approvals),
+//              5 = issue approval (POST /api/device/approve) (#265).
 //   hasToken:  1 = the shell holds a stored, unrevoked device token.
+//   secureTransport: 1 = the hub URL is https or loopback (approvalTransportAllowed).
 //   result:    1 = forward, 0 = refuse.
 // The shell never holds the owner credential, so owner-only pairing management
 // is never forwarded; redeem is the one route that needs no token, because the
 // pairing code is the credential and the shell stores the token it returns.
+// The two approval routes need the device token and a transport that does not
+// expose it on a shared network; the hub decides whether the device may approve.
 // gdp: law redeem_needs_no_token: pathKind != 2 || method != 1 || result == 1
 // gdp: law mail_read_needs_token: pathKind != 0 || result == 0 || hasToken >= 1
 // gdp: law mail_send_needs_token: pathKind != 1 || result == 0 || hasToken >= 1
 // gdp: law management_never_forwarded: pathKind != 3 || result == 0
-// gdp: law only_known_routes_forwarded: result != 1 || pathKind <= 2
-// gdp: law get_never_sends: method != 0 || result == 0 || pathKind == 0
+// gdp: law only_known_routes_forwarded: result != 1 || pathKind <= 5
+// gdp: law get_never_sends: method != 0 || result == 0 || pathKind == 0 || pathKind == 4
 // gdp: law post_never_reads: pathKind != 0 || method == 0 || result == 0
 // gdp: law token_needed_for_mail: pathKind > 1 || hasToken >= 1 || result == 0
-export function proxyAllows(method: number, pathKind: number, hasToken: number): number {
+// gdp: law approval_needs_token: pathKind < 4 || hasToken >= 1 || result == 0
+// gdp: law approval_needs_secure_transport: pathKind < 4 || secureTransport >= 1 || result == 0
+// gdp: law approval_list_is_get: pathKind != 4 || method == 0 || result == 0
+// gdp: law approval_write_is_post: pathKind != 5 || method == 1 || result == 0
+// gdp: law secure_approval_is_forwarded: pathKind != 4 || method != 0 || hasToken < 1 || secureTransport < 1 || result == 1
+export function proxyAllows(method: number, pathKind: number, hasToken: number, secureTransport: number): number {
   if (pathKind === 2) return method === 1 ? 1 : 0
   if (pathKind === 0) return method === 0 && hasToken >= 1 ? 1 : 0
   if (pathKind === 1) return method === 1 && hasToken >= 1 ? 1 : 0
+  if (pathKind === 4) return method === 0 && hasToken >= 1 && secureTransport >= 1 ? 1 : 0
+  if (pathKind === 5) return method === 1 && hasToken >= 1 && secureTransport >= 1 ? 1 : 0
+  return 0
+}
+
+// approvalTransportAllowed: may an approval travel to this hub URL?
+//   https:     1 = the URL uses https.
+//   loopback:  1 = the host is this machine (127.0.0.0/8, ::1, localhost).
+//   result:    1 = allow, 0 = refuse.
+// Chat may use plain HTTP on a private network (hubUrlAllowed). An approval
+// writes to GitHub on the owner's behalf, so plain HTTP is accepted only when
+// the traffic never leaves this machine; a shared network needs https.
+// gdp: law https_approval_allowed: https < 1 || result == 1
+// gdp: law plain_loopback_approval_allowed: https >= 1 || loopback < 1 || result == 1
+// gdp: law plain_shared_approval_refused: https >= 1 || loopback >= 1 || result == 0
+// gdp: law approval_needs_https_or_loopback: result != 1 || https >= 1 || loopback >= 1
+export function approvalTransportAllowed(https: number, loopback: number): number {
+  if (https >= 1) return 1
+  if (loopback >= 1) return 1
   return 0
 }
 

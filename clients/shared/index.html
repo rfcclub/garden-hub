@@ -50,6 +50,16 @@
       </form>
       <ul id="fanout-results" class="results" hidden></ul>
 
+      <section id="approvals" aria-labelledby="approvals-heading" hidden>
+        <div class="row">
+          <h2 id="approvals-heading">Waiting for approval</h2>
+          <button type="button" id="approvals-refresh">Refresh</button>
+        </div>
+        <p id="approvals-status" class="muted" role="status" aria-live="polite"></p>
+        <ul id="approvals-list" class="results"></ul>
+        <button type="button" id="approve-all" class="primary" hidden>Approve all shown</button>
+      </section>
+
       <section aria-labelledby="threads-heading">
         <h2 id="threads-heading">Threads</h2>
         <p id="threads-status" class="muted" role="status" aria-live="polite">Loading threads…</p>
