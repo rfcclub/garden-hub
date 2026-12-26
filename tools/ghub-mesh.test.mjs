@@ -1150,3 +1150,63 @@ test('MESH-256: cross-process lock preserves concurrent send, inbound cursor, an
     rmSync(dir3, { recursive: true, force: true });
   }
 });
+
+test('MESH-255: sync queue enforces mutual exclusion, FIFO order, and tail recovery after rejection', async () => {
+  const dir = makeTempDir('ghub-mesh-255-');
+  try {
+    const order = [];
+    let callNum = 0;
+    let inFlight = 0;
+    let maxInFlight = 0;
+    let releaseFirst;
+    let firstEntered;
+    const entered = new Promise((resolve) => { firstEntered = resolve; });
+    const firstGate = new Promise((resolve) => { releaseFirst = resolve; });
+    const transport = {
+      agent: 'hub',
+      send: async () => ({ status: 'unavailable', conversationId: null }),
+      inbox: async () => {
+        const myCall = ++callNum;
+        order.push(`start:${myCall}`);
+        inFlight += 1;
+        if (inFlight > maxInFlight) maxInFlight = inFlight;
+        try {
+          if (myCall === 1) {
+            firstEntered();
+            await firstGate;
+            throw new Error('first sync rejected');
+          }
+          await Promise.resolve();
+          return [];
+        } finally {
+          order.push(`end:${myCall}`);
+          inFlight -= 1;
+        }
+      },
+      stageFor: async () => ({ events: ['accepted'], observed_at: '2026-12-10T10:00:00.000Z', reply: null, replies: [] }),
+    };
+    const mail = createDashboardMail({ mailDir: dir, actor: 'owner', peers: [], meshTransport: transport });
+
+    const p1 = mail.syncMesh({ waitMs: 20 });
+    await entered;
+    const p2 = mail.syncMesh({ waitMs: 20 });
+    const p3 = mail.syncMesh({ waitMs: 20 });
+    assert.equal(callNum, 1, 'calls 2 and 3 must wait while call 1 is in flight');
+
+    releaseFirst();
+    await assert.rejects(() => p1, /mesh-unavailable|Mesh transport is unavailable/);
+    const [r2, r3] = await Promise.all([p2, p3]);
+    assert.equal(r2.source, 'available');
+    assert.equal(r3.source, 'available');
+    assert.equal(maxInFlight, 1, 'syncMeshOnce executions must never overlap');
+    assert.deepEqual(order, ['start:1', 'end:1', 'start:2', 'end:2', 'start:3', 'end:3']);
+
+    // Queue must return cleanly to idle for subsequent calls.
+    const r4 = await mail.syncMesh({ waitMs: 20 });
+    assert.equal(r4.source, 'available');
+    assert.equal(maxInFlight, 1);
+    assert.deepEqual(order, ['start:1', 'end:1', 'start:2', 'end:2', 'start:3', 'end:3', 'start:4', 'end:4']);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
