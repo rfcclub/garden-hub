@@ -984,20 +984,22 @@ const eventsBody = $('#events-body'), eventsStatus = $('#events-status'), events
       let card = colony.agentCards.get(key);
       if (!card) {
         card = element('article', undefined, 'colony-agent');
-        const message = element('button', 'Message', 'colony-agent-message');
-        message.type = 'button';
-        card.append(element('strong'), element('p'), element('small'), message);
+        card.append(element('strong'), element('p'), element('small'));
+        card.tabIndex = 0;
+        card.setAttribute('role', 'button');
         colony.agentCards.set(key, card);
       }
-      // Pick this agent from the view that shows its status (#236): opens the
-      // chat view with this recipient chosen.
-      const messageButton = card.querySelector('.colony-agent-message');
-      if (messageButton) {
-        const agentId = agent?.id || registration || name;
-        messageButton.dataset.recipient = agentId;
-        messageButton.setAttribute('aria-label', 'Message ' + name);
-        messageButton.onclick = () => { openChatWithRecipient(agentId); };
-      }
+      // The board carries no buttons (#268): the card itself opens a small
+      // dialog for a quick instruction to the agent's exact registered address.
+      const address = registration || agent?.id || name;
+      card.dataset.recipient = address;
+      card.setAttribute('aria-label', 'Send an instruction to ' + name);
+      card.onclick = () => { openAgentChat(address, name); };
+      card.onkeydown = (event) => {
+        if (event.key !== 'Enter' && event.key !== ' ') return;
+        event.preventDefault();
+        openAgentChat(address, name);
+      };
       const active = agent && colonyOrders().find(row => row.order.order_id === agent.order_id && row.order.assignee === agent.name && row.execution === 'running');
       const presence = agent?.online === true ? 'Online' : agent?.online === false ? 'Offline' : 'Presence unknown';
       card.dataset.presence = agent?.online === true ? 'online' : agent?.online === false ? 'offline' : 'unknown';
@@ -2017,7 +2019,6 @@ const eventsBody = $('#events-body'), eventsStatus = $('#events-status'), events
     actor: '',
     peers: [],
     recipients: [],
-    pendingRecipient: null,
     group: new Set(),
     colony: false,
     pairingAvailable: false,
@@ -2183,22 +2184,161 @@ const eventsBody = $('#events-body'), eventsStatus = $('#events-status'), events
   // Open the chat view with one recipient chosen (#236), from the Colony view
   // that shows the agent's status. The recipient may be a configured peer or an
   // agent/lane worker the status view observed.
-  function openChatWithRecipient(recipientId) {
-    if (typeof recipientId !== 'string' || recipientId === '') return;
-    mailState.pendingRecipient = recipientId;
-    showView('mail');
-    const select = mailRecipient;
-    if (select) {
-      if (![...select.options].some((option) => option.value === recipientId)) {
-        const option = element('option', recipientId);
-        option.value = recipientId;
-        select.append(option);
-        select.disabled = false;
-      }
-      select.value = recipientId;
+  // Quick intervention from the floor (#268), not the main chat: one input and
+  // the last few messages with one agent. A draft keeps its command id until it
+  // is accepted or edited, so a retry is never sent twice.
+  const AGENT_CHAT_REFRESH_MS = 5000;
+  const AGENT_CHAT_SHOWN = 4;
+  const agentChatDialog = $('#agent-chat');
+  const agentChatList = $('#agent-chat-messages');
+  const agentChatForm = $('#agent-chat-form');
+  const agentChatBody = $('#agent-chat-body');
+  const agentChatSubmit = $('#agent-chat-submit');
+  const agentChatStatus = $('#agent-chat-status');
+  const agentChat = { peer: '', threadId: null, latestId: null, timer: null, token: 0, loading: '', drafts: new Map() };
+
+  function renderAgentChat(actor, messages) {
+    agentChatList.replaceChildren();
+    if (!messages.length) agentChatList.append(element('p', 'No messages yet.', 'meta'));
+    for (const msg of messages.slice(-AGENT_CHAT_SHOWN)) {
+      const mine = msg.from === actor;
+      const row = element('article', undefined, 'agent-chat-message');
+      row.dataset.mine = String(mine);
+      const when = formatTime(msg.created_at) || 'time unknown';
+      row.append(
+        element('p', msg.body == null ? '' : String(msg.body)),
+        element('small', (mine ? 'You · ' + mailStageLabel(msg.delivery) + ' · ' : '') + when),
+      );
+      agentChatList.append(row);
     }
-    if (mailState.group.delete(recipientId)) renderMailGroup();
-    if (mailComposeBody) mailComposeBody.focus();
+  }
+
+  async function findAgentThread(peer) {
+    let cursor = null;
+    for (let pages = 0; pages < 5; pages += 1) {
+      const res = await mailFetch('/api/mail/threads', { params: cursor ? { cursor } : null });
+      if (!res.ok || !Array.isArray(res.body?.threads)) throw new Error(mailErrorMessage(res.status, res.body));
+      const thread = res.body.threads.find((entry) => entry.peer === peer);
+      if (thread) return { actor: res.body.actor, id: thread.thread_id };
+      cursor = res.body.next;
+      if (!cursor) return { actor: res.body.actor, id: null };
+    }
+    return { actor: '', id: null };
+  }
+
+  async function loadAgentChat() {
+    const peer = agentChat.peer;
+    if (!peer || agentChat.loading === peer) return;
+    agentChat.loading = peer;
+    const token = ++agentChat.token;
+    try {
+      // A reply over Mesh reaches the store only when the inbox is read.
+      await mailFetch('/api/mail/mesh/sync', { method: 'POST', jsonBody: {} }).catch(() => null);
+      const thread = await findAgentThread(peer);
+      let messages = [];
+      let cursor = null;
+      for (let pages = 0; thread.id && pages < 10; pages += 1) {
+        const res = await mailFetch(`/api/mail/threads/${encodeURIComponent(thread.id)}`, { params: cursor ? { limit: 100, cursor } : { limit: 100 } });
+        if (!res.ok || !Array.isArray(res.body?.messages)) throw new Error(mailErrorMessage(res.status, res.body));
+        messages = messages.concat(res.body.messages).slice(-AGENT_CHAT_SHOWN);
+        cursor = res.body.next;
+        if (!cursor) break;
+      }
+      if (token !== agentChat.token || peer !== agentChat.peer) return;
+      agentChat.threadId = thread.id;
+      agentChat.latestId = messages.length ? messages[messages.length - 1].id : null;
+      renderAgentChat(thread.actor, messages);
+    } catch (error) {
+      if (token === agentChat.token && peer === agentChat.peer) {
+        agentChatList.replaceChildren(element('p', error.message || 'Messages are unavailable.', 'meta'));
+      }
+    } finally {
+      if (agentChat.loading === peer) agentChat.loading = '';
+    }
+  }
+
+  function closeAgentChat() {
+    window.clearInterval(agentChat.timer);
+    agentChat.timer = null;
+    agentChat.peer = '';
+    agentChat.token += 1;
+    if (agentChatDialog.open && typeof agentChatDialog.close === 'function') agentChatDialog.close();
+    else agentChatDialog.removeAttribute('open');
+  }
+
+  function openAgentChat(peer, name) {
+    if (!agentChatDialog || !peer) return;
+    agentChat.peer = peer;
+    agentChat.threadId = null;
+    agentChat.latestId = null;
+    agentChat.loading = '';
+    $('#agent-chat-title').textContent = name;
+    agentChatList.replaceChildren(element('p', 'Loading…', 'meta'));
+    agentChatStatus.textContent = '';
+    agentChatBody.value = agentChat.drafts.get(peer)?.text || '';
+    if (!agentChatDialog.open) {
+      if (typeof agentChatDialog.showModal === 'function') agentChatDialog.showModal();
+      else agentChatDialog.setAttribute('open', '');
+    }
+    agentChatBody.focus();
+    window.clearInterval(agentChat.timer);
+    agentChat.timer = window.setInterval(() => { void loadAgentChat(); }, AGENT_CHAT_REFRESH_MS);
+    void loadAgentChat();
+  }
+
+  async function sendAgentChat() {
+    const peer = agentChat.peer;
+    const text = agentChatBody.value;
+    if (!peer || !text.trim()) return;
+    if (text.length > MAIL_MAX_BODY_CHARS) {
+      agentChatStatus.textContent = 'Message is too long.';
+      return;
+    }
+    let draft = agentChat.drafts.get(peer);
+    if (!draft || draft.text !== text) {
+      draft = { text, commandId: null, sending: false };
+      agentChat.drafts.set(peer, draft);
+    }
+    if (draft.sending) return;
+    draft.sending = true;
+    if (!draft.commandId) draft.commandId = generateMailCommandId();
+    const payload = { commandId: draft.commandId, to: peer, body: text };
+    if (agentChat.threadId) payload.threadId = agentChat.threadId;
+    if (agentChat.threadId && agentChat.latestId) payload.replyTo = agentChat.latestId;
+    const say = (words) => { if (agentChat.peer === peer) agentChatStatus.textContent = words; };
+    say('Sending…');
+    try {
+      const res = await mailFetch('/api/mail/messages', { method: 'POST', jsonBody: payload });
+      if (res.ok && res.body?.receipt) {
+        if (agentChat.drafts.get(peer) === draft) agentChat.drafts.delete(peer);
+        if (agentChat.peer === peer && agentChatBody.value === text) agentChatBody.value = '';
+        say('Sent. Each message shows whether the mesh accepted it.');
+        agentChat.loading = '';
+        await loadAgentChat();
+        return;
+      }
+      if (res.status === 409) draft.commandId = null;
+      say(mailErrorMessage(res.status, res.body));
+    } catch {
+      say('Not confirmed. Send again to retry; it will not be sent twice.');
+    } finally {
+      draft.sending = false;
+    }
+  }
+
+  if (agentChatForm) {
+    agentChatForm.addEventListener('submit', (event) => { event.preventDefault(); void sendAgentChat(); });
+    agentChatBody.addEventListener('keydown', (event) => {
+      if (event.key !== 'Enter' || event.shiftKey || event.isComposing) return;
+      event.preventDefault();
+      void sendAgentChat();
+    });
+    agentChatBody.addEventListener('input', () => {
+      if (agentChat.peer) agentChat.drafts.set(agentChat.peer, { text: agentChatBody.value, commandId: null, sending: false });
+    });
+    $('#agent-chat-close').addEventListener('click', closeAgentChat);
+    // Escape closes a modal dialog without the button.
+    agentChatDialog.addEventListener('close', () => { if (agentChat.timer !== null) closeAgentChat(); });
   }
 
   // Addressable recipients (#236): configured peers plus the agents and lane
@@ -2227,8 +2367,6 @@ const eventsBody = $('#events-body'), eventsStatus = $('#events-status'), events
       recipients = mailState.peers.map((peer) => ({ id: peer, name: peer, kind: 'peer', state: 'unknown', online: null, harness: null }));
     }
     mailState.recipients = recipients;
-    // A recipient chosen from the Colony status view stays selected once the
-    // peer list arrives (loadMailPeers handles pendingRecipient).
     // Drop group picks for recipients that are no longer offered.
     for (const id of [...mailState.group]) {
       if (!recipients.some((entry) => entry.id === id)) mailState.group.delete(id);
@@ -2296,7 +2434,7 @@ const eventsBody = $('#events-body'), eventsStatus = $('#events-status'), events
       mailState.actor = typeof data.actor === 'string' ? data.actor : '';
       mailState.peers = data.peers.filter((peer) => typeof peer === 'string' && peer !== '');
       mailRecipient.replaceChildren();
-      if (!mailState.peers.length && !mailState.pendingRecipient) {
+      if (!mailState.peers.length) {
         mailRecipient.append(element('option', 'No peers configured'));
         mailRecipient.disabled = true;
         if (mailStatus) mailStatus.textContent = 'No recipient peers configured.';
@@ -2308,20 +2446,6 @@ const eventsBody = $('#events-body'), eventsStatus = $('#events-status'), events
         mailRecipient.append(opt);
       }
       if (previous && mailState.peers.includes(previous)) mailRecipient.value = previous;
-      // A recipient chosen from the Colony status view (openChatWithRecipient)
-      // may be an agent or lane worker, not a configured peer: keep it selected
-      // by adding it to the picker once the list is populated.
-      const pending = mailState.pendingRecipient;
-      if (pending) {
-        mailState.pendingRecipient = null;
-        if (!mailState.peers.includes(pending)
-            && ![...mailRecipient.options].some((option) => option.value === pending)) {
-          const option = element('option', pending);
-          option.value = pending;
-          mailRecipient.append(option);
-        }
-        mailRecipient.value = pending;
-      }
       mailRecipient.disabled = false;
       if (mailStatus) {
         mailStatus.textContent = mailState.actor
