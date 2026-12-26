@@ -719,11 +719,13 @@ export function createDashboardMail({
       settled = true;
       handler(value);
       const nextAction = decideSyncQueueAction(meshSyncRunning, meshSyncWaiters.length, event);
+      // The settled run always leaves the running slot: either the queue
+      // empties to idle (action 0) or the next FIFO waiter takes the slot
+      // synchronously inside runNextSync (action 3, which sets running to 1).
+      meshSyncRunning = 0;
       if (nextAction === 3) {
         const next = meshSyncWaiters.shift();
         runNextSync(next.fn, next.resolve, next.reject);
-      } else {
-        meshSyncRunning = 0;
       }
     };
     Promise.resolve().then(fn).then(
