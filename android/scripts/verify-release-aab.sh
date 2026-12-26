@@ -48,6 +48,10 @@ for entry in "${SO_FILES[@]}"; do
     *arm64-v8a*|*x86_64*)
       unzip -q -o "$AAB" "$entry" -d "$TMPDIR_SO"
       ALIGN="$(readelf -l "$TMPDIR_SO/$entry" | awk '/LOAD/{getline; if ($0 ~ /0x/) print $NF}' | sort -u)"
+      if [ -z "$ALIGN" ]; then
+        echo "ERROR: $entry has no readable LOAD segment alignment; nothing verified" >&2
+        exit 1
+      fi
       for val in $ALIGN; do
         dec=$((val))
         if [ "$dec" -lt 16384 ]; then
