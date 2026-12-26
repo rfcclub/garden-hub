@@ -928,7 +928,7 @@ test('MESH-254: inbound record is fsynced (file + dir) before cursor commit; dur
     const idxMsgFsync = ops.findIndex((o) => o.startsWith('fsync:') && o.includes('messages/mesh-') && o.endsWith('.tmp'));
     const idxMsgRename = ops.findIndex((o) => o.startsWith('rename:') && o.includes('messages/mesh-'));
     const idxMsgDirFsync = ops.findIndex((o) => o.startsWith('fsync:') && o.endsWith('/messages'));
-    const idxStateWrite = ops.findIndex((o) => o.startsWith('write:') && o.includes('mesh-deliveries.json'));
+    const idxStateWrite = ops.findIndex((o) => o.startsWith('write:') && o.includes('mesh-deliveries.json.') && o.endsWith('.tmp'));
     assert.ok(idxMsgFsync !== -1 && idxMsgRename > idxMsgFsync && idxMsgDirFsync > idxMsgRename && idxStateWrite > idxMsgDirFsync);
 
     // 3. Restart on same directory: item is already stored, cursor catches up with zero duplicates.
@@ -1022,5 +1022,131 @@ test('MESH-258: transient tasks/get failures through real createMeshTransport pr
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  }
+});
+
+test('MESH-256: cross-process lock preserves concurrent send, inbound cursor, and recovers dead-PID stale locks', async () => {
+  const { spawn } = await import('node:child_process');
+  const { readdirSync } = await import('node:fs');
+  const runChild = (code, args) => new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, ['--input-type=module', '-e', code, ...args], {
+      cwd: process.cwd(),
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let stderr = '';
+    child.stderr.on('data', (chunk) => { stderr += chunk; });
+    child.on('error', reject);
+    child.on('exit', (exitCode) => resolve({ exitCode, stderr }));
+  });
+
+  // Case 1: Two OS processes race between sendMessage (recordMeshSend) and syncMesh (inbound commit cursor 1).
+  const dir1 = makeTempDir('ghub-mesh-256-two-');
+  try {
+    const barrier = join(dir1, 'barrier');
+    const code = `
+      import { existsSync, renameSync, writeFileSync } from 'node:fs';
+      import { createDashboardMail } from './tools/ghub-dashboard-mail.mjs';
+      const [role, dir, barrier] = process.argv.slice(1);
+      const sleep = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+      const wait = (f, maxMs) => { const end = Date.now() + maxMs; while (!existsSync(f) && Date.now() < end) sleep(5); };
+      const recipient = 'worker-codex-1234abcd@example-host';
+      const fileOps = {
+        renameSync(from, to) {
+          if (to.endsWith('mesh-deliveries.json') && role === 'B') {
+            writeFileSync(barrier + '.b-in-lock', '1');
+            sleep(80);
+          }
+          return renameSync(from, to);
+        },
+      };
+      const transport = {
+        agent: 'hub',
+        send: async ({ messageId }) => ({ status: 'accepted', conversationId: 'conv-' + messageId, meshId: recipient }),
+        inbox: async () => role === 'B'
+          ? [{ cursor: 1, conversationId: 'conv-in-1', from: recipient, body: 'from-b', createdAt: '2026-12-10T10:00:00.000Z' }]
+          : [],
+        stageFor: async () => ({ events: ['accepted'], observed_at: '2026-12-10T10:00:00.000Z', reply: null, replies: [] }),
+      };
+      const mail = createDashboardMail({ mailDir: dir, actor: 'owner', peers: [recipient], meshTransport: transport, fileOps });
+      if (role === 'A') {
+        wait(barrier + '.b-in-lock', 2000);
+        await mail.sendMessage({ commandId: 'cmd-256-a', to: recipient, body: 'from A' });
+      } else {
+        await mail.syncMesh();
+      }
+    `;
+    const [a, b] = await Promise.all([
+      runChild(code, ['A', dir1, barrier]),
+      runChild(code, ['B', dir1, barrier]),
+    ]);
+    assert.equal(a.exitCode, 0, a.stderr);
+    assert.equal(b.exitCode, 0, b.stderr);
+    const state = JSON.parse(readFileSync(join(dir1, 'mesh-deliveries.json'), 'utf8'));
+    assert.equal(Object.keys(state.messages).length, 1, 'concurrent send conversation link must survive');
+    assert.equal(state.inbox_cursor, 1, 'concurrent inbound cursor must survive');
+    assert.deepEqual(readdirSync(dir1).filter((n) => n.includes('.lock')), []);
+  } finally {
+    rmSync(dir1, { recursive: true, force: true });
+  }
+
+  // Case 2: Concurrent inbox syncs (cursor 5 vs cursor 2) never regress cursor.
+  const dir2 = makeTempDir('ghub-mesh-256-cur-');
+  try {
+    const code = `
+      import { createDashboardMail } from './tools/ghub-dashboard-mail.mjs';
+      const [maxCursorRaw, dir] = process.argv.slice(1);
+      const maxCursor = Number(maxCursorRaw);
+      const recipient = 'worker-codex-1234abcd@example-host';
+      const inbox = [];
+      for (let c = 1; c <= maxCursor; c++) {
+        inbox.push({ cursor: c, conversationId: 'conv-c-' + c, from: recipient, body: 'msg-' + c, createdAt: '2026-12-10T10:00:00.000Z' });
+      }
+      const transport = {
+        agent: 'hub',
+        send: async () => ({ status: 'unavailable', conversationId: null }),
+        inbox: async ({ after }) => inbox.filter((item) => item.cursor > after),
+        stageFor: async () => ({ events: ['accepted'], observed_at: '2026-12-10T10:00:00.000Z', reply: null, replies: [] }),
+      };
+      const mail = createDashboardMail({ mailDir: dir, actor: 'owner', peers: [recipient], meshTransport: transport });
+      await mail.syncMesh();
+    `;
+    const [r5, r2] = await Promise.all([
+      runChild(code, ['5', dir2]),
+      runChild(code, ['2', dir2]),
+    ]);
+    assert.equal(r5.exitCode, 0, r5.stderr);
+    assert.equal(r2.exitCode, 0, r2.stderr);
+    const state = JSON.parse(readFileSync(join(dir2, 'mesh-deliveries.json'), 'utf8'));
+    assert.equal(state.inbox_cursor, 5, 'inbox_cursor must stay at highest committed cursor');
+    assert.equal(Object.keys(state.inbound).length, 5);
+    assert.deepEqual(readdirSync(dir2).filter((n) => n.includes('.lock')), []);
+  } finally {
+    rmSync(dir2, { recursive: true, force: true });
+  }
+
+  // Case 3: Four processes racing on one dead-PID stale lock all succeed without losing any send or leaving lock artifacts.
+  const dir3 = makeTempDir('ghub-mesh-256-stale-');
+  try {
+    writeFileSync(join(dir3, 'mesh-deliveries.json.lock'), JSON.stringify({ pid: 2147483646, token: 'dead-holder' }) + '\n', { mode: 0o600 });
+    const code = `
+      import { createDashboardMail } from './tools/ghub-dashboard-mail.mjs';
+      const [idx, dir] = process.argv.slice(1);
+      const recipient = 'worker-codex-1234abcd@example-host';
+      const transport = {
+        agent: 'hub',
+        send: async ({ messageId }) => ({ status: 'accepted', conversationId: 'conv-stale-' + idx, meshId: recipient }),
+        inbox: async () => [],
+        stageFor: async () => ({ events: ['accepted'], observed_at: '2026-12-10T10:00:00.000Z', reply: null, replies: [] }),
+      };
+      const mail = createDashboardMail({ mailDir: dir, actor: 'owner', peers: [recipient], meshTransport: transport });
+      await mail.sendMessage({ commandId: 'cmd-stale-' + idx, to: recipient, body: 'stale-' + idx });
+    `;
+    const results = await Promise.all([0, 1, 2, 3].map((i) => runChild(code, [String(i), dir3])));
+    for (const r of results) assert.equal(r.exitCode, 0, r.stderr);
+    const state = JSON.parse(readFileSync(join(dir3, 'mesh-deliveries.json'), 'utf8'));
+    assert.equal(Object.keys(state.messages).length, 4, 'all 4 sends must survive stale lock takeover');
+    assert.deepEqual(readdirSync(dir3).filter((n) => n.includes('.lock')), [], 'no lock or reclaim files may survive');
+  } finally {
+    rmSync(dir3, { recursive: true, force: true });
   }
 });

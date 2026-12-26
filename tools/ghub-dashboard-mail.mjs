@@ -27,13 +27,25 @@
 // bodies never enter receipts, the ledger, the audit log or events.
 
 import { createHash, randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync } from 'node:fs';
+import {
+  closeSync,
+  constants,
+  existsSync,
+  fsyncSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { join } from 'node:path';
 import { createStore, writeDurableJsonAtomically } from './ghub-mcp-store.mjs';
 import { assertCommandId, receiptFor, TransportHostError } from './ghub-transport-host.mjs';
 import { deliveryLevel, fanoutCommand, fanoutCount } from './ghub-chat-rules.ts';
 import { MeshTransportError, meshStageName } from './ghub-mesh-transport.mjs';
 import { shouldAdvanceInboxCursor, shouldClaimReplied, shouldRetryConversation } from './ghub-mesh-sync-rules.ts';
+import { decideLockAcquisition, mayReleaseLock } from './ghub-mesh-lock-rules.ts';
 
 const LEDGER_FILE = 'owner-mail-receipts.json';
 const LEDGER_VERSION = 1;
@@ -41,6 +53,11 @@ const LEDGER_VERSION = 1;
 // kept. No message text is stored here: only ids and times.
 const MESH_FILE = 'mesh-deliveries.json';
 const MESH_VERSION = 1;
+const MESH_LOCK_FILE = 'mesh-deliveries.json.lock';
+const MESH_LOCK_TIMEOUT_MS = 10_000;
+const MESH_LOCK_EMPTY_GRACE_MS = 2_000;
+const LOCK_SLEEP_BUFFER = new Int32Array(new SharedArrayBuffer(4));
+const NO_STATE_WRITE = Symbol('no-state-write');
 // A Mesh installation address: agent-installation@machine. It is what the hub
 // addresses over the Mesh, so an agent that wrote to the hub can be answered.
 const MESH_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}@[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
@@ -372,6 +389,149 @@ export function createDashboardMail({
     return join(normalizedMailDir, MESH_FILE);
   }
 
+  function meshLockPath() {
+    return join(normalizedMailDir, MESH_LOCK_FILE);
+  }
+
+  function isPidAlive(pid) {
+    if (!Number.isSafeInteger(pid) || pid <= 0) return false;
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch (error) {
+      return Boolean(error && error.code === 'EPERM');
+    }
+  }
+
+  function readLockRecord(path) {
+    try {
+      const raw = readFileSync(path, 'utf8');
+      const parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return { unreadable: true };
+      if (!Number.isSafeInteger(parsed.pid) || parsed.pid <= 0) return { unreadable: true };
+      if (typeof parsed.token !== 'string' || parsed.token === '') return { unreadable: true };
+      return { pid: parsed.pid, token: parsed.token, unreadable: false };
+    } catch (error) {
+      if (error && error.code === 'ENOENT') return null;
+      return { unreadable: true };
+    }
+  }
+
+  function lockAgeMs(path) {
+    try {
+      return Math.max(0, Date.now() - statSync(path).mtimeMs);
+    } catch {
+      return 0;
+    }
+  }
+
+  function writeLockFile(path, record) {
+    const ops = fileOps ? { openSync, writeFileSync, fsyncSync, closeSync, unlinkSync, ...fileOps } : { openSync, writeFileSync, fsyncSync, closeSync, unlinkSync };
+    const flags = constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW || 0);
+    let fd;
+    try {
+      fd = ops.openSync(path, flags, 0o600);
+      ops.writeFileSync(fd, `${JSON.stringify(record)}\n`, 'utf8');
+      ops.fsyncSync(fd);
+      ops.closeSync(fd);
+      fd = undefined;
+    } catch (error) {
+      if (fd !== undefined) {
+        try { ops.closeSync(fd); } catch { /* best-effort close */ }
+        try { ops.unlinkSync(path); } catch { /* best-effort cleanup */ }
+      }
+      throw error;
+    }
+  }
+
+  function tryReclaimStaleLock(lockPath, expected) {
+    const reclaimPath = `${lockPath}.reclaim`;
+    const reclaimToken = randomUUID();
+    try {
+      writeLockFile(reclaimPath, { pid: process.pid, token: reclaimToken });
+    } catch (error) {
+      if (error && error.code === 'EEXIST') {
+        const reclaimHolder = readLockRecord(reclaimPath);
+        if (reclaimHolder) {
+          const dead = !reclaimHolder.unreadable && !isPidAlive(reclaimHolder.pid) ? 1 : 0;
+          const emptyStale = reclaimHolder.unreadable && lockAgeMs(reclaimPath) >= MESH_LOCK_EMPTY_GRACE_MS ? 1 : 0;
+          if (decideLockAcquisition(1, dead, emptyStale, 0) === 2) {
+            try { unlinkSync(reclaimPath); } catch { /* raced with another cleaner */ }
+          }
+        }
+      }
+      return;
+    }
+    try {
+      const current = readLockRecord(lockPath);
+      if (!current) return;
+      const sameUnreadable = expected.unreadable && current.unreadable && lockAgeMs(lockPath) >= MESH_LOCK_EMPTY_GRACE_MS;
+      const sameDeadToken = !expected.unreadable && !current.unreadable && current.token === expected.token && !isPidAlive(current.pid);
+      if (sameUnreadable || sameDeadToken) {
+        try { unlinkSync(lockPath); } catch (error) { if (!error || error.code !== 'ENOENT') throw error; }
+      }
+    } finally {
+      const holder = readLockRecord(reclaimPath);
+      if (holder && !holder.unreadable && mayReleaseLock(holder.token === reclaimToken ? 1 : 0) === 1) {
+        try { unlinkSync(reclaimPath); } catch { /* already gone */ }
+      }
+    }
+  }
+
+  let holdingMeshLock = false;
+
+  function withMeshStateLock(fn) {
+    ensureDir(normalizedMailDir);
+    const lockPath = meshLockPath();
+    const myToken = randomUUID();
+    const deadline = Date.now() + MESH_LOCK_TIMEOUT_MS;
+    let acquired = false;
+    while (!acquired) {
+      try {
+        writeLockFile(lockPath, { pid: process.pid, token: myToken });
+        acquired = true;
+      } catch (error) {
+        if (!error || error.code !== 'EEXIST') throw error;
+        const holder = readLockRecord(lockPath);
+        const lockExists = holder === null ? 0 : 1;
+        const sameProcess = holdingMeshLock ? 1 : 0;
+        const holderDead = holder && !holder.unreadable && !isPidAlive(holder.pid) ? 1 : 0;
+        const emptyPastGrace = holder && holder.unreadable && lockAgeMs(lockPath) >= MESH_LOCK_EMPTY_GRACE_MS ? 1 : 0;
+        const action = decideLockAcquisition(lockExists, holderDead, emptyPastGrace, sameProcess);
+        if (action === 0) continue;
+        if (action === 3) fail(503, 'Mesh delivery state lock is already held', 'mesh-state-locked');
+        if (action === 2 && holder) {
+          tryReclaimStaleLock(lockPath, holder);
+          continue;
+        }
+        if (Date.now() >= deadline) {
+          fail(503, 'Mesh delivery state lock timed out', 'mesh-state-locked');
+        }
+        const waitMs = 5 + Math.floor(Math.random() * 10);
+        Atomics.wait(LOCK_SLEEP_BUFFER, 0, 0, waitMs);
+      }
+    }
+    holdingMeshLock = true;
+    try {
+      return fn();
+    } finally {
+      holdingMeshLock = false;
+      const current = readLockRecord(lockPath);
+      if (current && !current.unreadable && mayReleaseLock(current.token === myToken ? 1 : 0) === 1) {
+        try { unlinkSync(lockPath); } catch { /* already gone */ }
+      }
+    }
+  }
+
+  function updateMeshState(mutator) {
+    return withMeshStateLock(() => {
+      const state = loadMeshState();
+      const result = mutator(state);
+      if (result !== NO_STATE_WRITE) saveMeshState(state);
+      return result;
+    });
+  }
+
   function loadMeshState() {
     const state = readMeshState(meshStatePath());
     if (state === null) fail(503, 'Mesh delivery state unavailable', 'mesh-state-corrupt');
@@ -511,34 +671,34 @@ export function createDashboardMail({
   function recordMeshSend({ messageId, threadId, to, outcome }) {
     if (!outcome) return;
     try {
-      const state = loadMeshState();
-      const at = clockIso();
-      if (outcome.status === 'accepted') {
-        state.messages[messageId] = {
-          conversation_id: outcome.conversation_id,
-          ...(outcome.mesh_id ? { mesh_id: outcome.mesh_id } : {}),
-          to,
-          thread_id: threadId,
-          accepted_at: at,
-          observed_at: at,
-          events: ['accepted'],
-          stage_pending: true,
-        };
-        if (outcome.mesh_id) state.addresses[to] = outcome.mesh_id;
-      } else {
-        state.messages[messageId] = {
-          conversation_id: null,
-          ...(outcome.mesh_id ? { mesh_id: outcome.mesh_id } : {}),
-          to,
-          thread_id: threadId,
-          accepted_at: at,
-          observed_at: null,
-          events: [],
-          mesh_status: 'unavailable',
-        };
-        if (outcome.mesh_id) state.addresses[to] = outcome.mesh_id;
-      }
-      saveMeshState(state);
+      updateMeshState((state) => {
+        const at = clockIso();
+        if (outcome.status === 'accepted') {
+          state.messages[messageId] = {
+            conversation_id: outcome.conversation_id,
+            ...(outcome.mesh_id ? { mesh_id: outcome.mesh_id } : {}),
+            to,
+            thread_id: threadId,
+            accepted_at: at,
+            observed_at: at,
+            events: ['accepted'],
+            stage_pending: true,
+          };
+          if (outcome.mesh_id) state.addresses[to] = outcome.mesh_id;
+        } else {
+          state.messages[messageId] = {
+            conversation_id: null,
+            ...(outcome.mesh_id ? { mesh_id: outcome.mesh_id } : {}),
+            to,
+            thread_id: threadId,
+            accepted_at: at,
+            observed_at: null,
+            events: [],
+            mesh_status: 'unavailable',
+          };
+          if (outcome.mesh_id) state.addresses[to] = outcome.mesh_id;
+        }
+      });
     } catch {
       // A Mesh state write failure must never lose the local message.
     }
@@ -570,96 +730,100 @@ export function createDashboardMail({
       }
       fail(503, 'Mesh transport is unavailable', 'mesh-unavailable');
     }
-    // A send may have completed while the inbox request was pending.
-    state = loadMeshState();
+    // Commit inbound records and cursor atomically under the cross-process lock
+    // against the latest on-disk state so concurrent sends or cursor updates survive.
     const list = Array.isArray(items) ? items : [];
     const store = storeNow();
+    const { inbound, inboundFailed, tracked, cursor: committedCursor } = updateMeshState((freshState) => {
+      const origins = new Map();
+      for (const [messageId, entry] of Object.entries(freshState.messages)) {
+        if (entry && typeof entry.conversation_id === 'string' && entry.conversation_id !== '') {
+          origins.set(entry.conversation_id, {
+            messageId,
+            threadId: typeof entry.thread_id === 'string' ? entry.thread_id : undefined,
+          });
+        }
+      }
 
-    // Which sent message a Mesh conversation belongs to, so a reply lands in
-    // the same thread and answers the right message.
-    const origins = new Map();
-    for (const [messageId, entry] of Object.entries(state.messages)) {
-      if (entry && typeof entry.conversation_id === 'string' && entry.conversation_id !== '') {
-        origins.set(entry.conversation_id, {
-          messageId,
-          threadId: typeof entry.thread_id === 'string' ? entry.thread_id : undefined,
-        });
+      let recordedCount = 0;
+      let failedCount = 0;
+      let nextCursor = freshState.inbox_cursor;
+      for (const item of list) {
+        if (!item || typeof item !== 'object') continue;
+        if (!Number.isSafeInteger(item.cursor) || item.cursor <= freshState.inbox_cursor) continue;
+        const from = typeof item.from === 'string' ? item.from : '';
+        const body = typeof item.body === 'string' ? item.body : '';
+        // An item that can never be recorded is skipped, and the cursor moves
+        // past it so one malformed frame cannot stall the inbox forever.
+        if (!MESH_ID_PATTERN.test(from) || body === '') {
+          if (shouldAdvanceInboxCursor(0, 1) === 1 && item.cursor > nextCursor) nextCursor = item.cursor;
+          continue;
+        }
+        if (typeof item.conversationId !== 'string' || item.conversationId === '') {
+          if (shouldAdvanceInboxCursor(0, 1) === 1 && item.cursor > nextCursor) nextCursor = item.cursor;
+          continue;
+        }
+        // One conversation can carry several inbound messages: the id carries
+        // the item's cursor too, so a second message in the same conversation
+        // is its own record and never collides with the first.
+        const id = meshMessageId('mesh', item.conversationId, String(item.cursor));
+        if (id === null) {
+          if (shouldAdvanceInboxCursor(0, 1) === 1 && item.cursor > nextCursor) nextCursor = item.cursor;
+          continue;
+        }
+        const origin = typeof item.replyTo === 'string' ? origins.get(item.replyTo) ?? null : null;
+        try {
+          const result = store.recordInbound({
+            id,
+            from,
+            body: body.slice(0, MAX_BODY_CHARS),
+            ...(origin && origin.threadId ? { threadId: origin.threadId } : {}),
+            ...(origin ? { replyTo: origin.messageId } : {}),
+            ...(typeof item.createdAt === 'string' && item.createdAt !== '' ? { createdAt: item.createdAt } : {}),
+          });
+          if (!result.duplicate) recordedCount += 1;
+          freshState.addresses[from] = from;
+          freshState.inbound[id] = {
+            from,
+            conversation_id: item.conversationId,
+            ...(typeof item.replyTo === 'string' && item.replyTo !== '' ? { reply_to: item.replyTo } : {}),
+            received_at: typeof item.createdAt === 'string' && item.createdAt !== '' ? item.createdAt : clockIso(),
+          };
+          if (shouldAdvanceInboxCursor(1, 0) === 1 && item.cursor > nextCursor) nextCursor = item.cursor;
+        } catch {
+          // The store could not durably record this item: stop here and leave
+          // the cursor before it so the next sync retries it.
+          if (shouldAdvanceInboxCursor(0, 0) === 0) failedCount += 1;
+          break;
+        }
       }
-    }
+      freshState.inbox_cursor = Math.max(freshState.inbox_cursor, nextCursor);
 
-    let inbound = 0;
-    let inboundFailed = 0;
-    let cursor = state.inbox_cursor;
-    for (const item of list) {
-      if (!item || typeof item !== 'object') continue;
-      if (!Number.isSafeInteger(item.cursor) || item.cursor <= state.inbox_cursor) continue;
-      const from = typeof item.from === 'string' ? item.from : '';
-      const body = typeof item.body === 'string' ? item.body : '';
-      // An item that can never be recorded is skipped, and the cursor moves
-      // past it so one malformed frame cannot stall the inbox forever.
-      if (!MESH_ID_PATTERN.test(from) || body === '') {
-        if (shouldAdvanceInboxCursor(0, 1) === 1 && item.cursor > cursor) cursor = item.cursor;
-        continue;
+      // Always retry conversations with interrupted stage refresh or failed reply
+      // writes ahead of (and in addition to) the most recent MAX_MESH_TRACKED window.
+      const allTracked = Object.entries(freshState.messages)
+        .filter(([, entry]) => entry && typeof entry.conversation_id === 'string' && entry.conversation_id !== '')
+        .sort((left, right) => String(right[1].accepted_at ?? '').localeCompare(String(left[1].accepted_at ?? '')));
+      const recentKeys = new Set(allTracked.slice(0, MAX_MESH_TRACKED).map(([messageId]) => messageId));
+      const retryEntries = [];
+      const recentEntries = [];
+      for (const pair of allTracked) {
+        const [messageId, entry] = pair;
+        const stagePending = entry.stage_pending === true ? 1 : 0;
+        const replyPending = entry.reply_pending === true ? 1 : 0;
+        const inRecent = recentKeys.has(messageId) ? 1 : 0;
+        if (shouldRetryConversation(stagePending, replyPending, inRecent) !== 1) continue;
+        if (stagePending || replyPending) retryEntries.push(pair);
+        else recentEntries.push(pair);
       }
-      if (typeof item.conversationId !== 'string' || item.conversationId === '') {
-        if (shouldAdvanceInboxCursor(0, 1) === 1 && item.cursor > cursor) cursor = item.cursor;
-        continue;
-      }
-      // One conversation can carry several inbound messages: the id carries
-      // the item's cursor too, so a second message in the same conversation
-      // is its own record and never collides with the first.
-      const id = meshMessageId('mesh', item.conversationId, String(item.cursor));
-      if (id === null) {
-        if (shouldAdvanceInboxCursor(0, 1) === 1 && item.cursor > cursor) cursor = item.cursor;
-        continue;
-      }
-      const origin = typeof item.replyTo === 'string' ? origins.get(item.replyTo) ?? null : null;
-      try {
-        const result = store.recordInbound({
-          id,
-          from,
-          body: body.slice(0, MAX_BODY_CHARS),
-          ...(origin && origin.threadId ? { threadId: origin.threadId } : {}),
-          ...(origin ? { replyTo: origin.messageId } : {}),
-          ...(typeof item.createdAt === 'string' && item.createdAt !== '' ? { createdAt: item.createdAt } : {}),
-        });
-        if (!result.duplicate) inbound += 1;
-        state.addresses[from] = from;
-        state.inbound[id] = {
-          from,
-          conversation_id: item.conversationId,
-          ...(typeof item.replyTo === 'string' && item.replyTo !== '' ? { reply_to: item.replyTo } : {}),
-          received_at: typeof item.createdAt === 'string' && item.createdAt !== '' ? item.createdAt : clockIso(),
-        };
-        if (shouldAdvanceInboxCursor(1, 0) === 1 && item.cursor > cursor) cursor = item.cursor;
-      } catch {
-        // The store could not durably record this item: stop here and leave
-        // the cursor before it so the next sync retries it.
-        if (shouldAdvanceInboxCursor(0, 0) === 0) inboundFailed += 1;
-        break;
-      }
-    }
-    state.inbox_cursor = cursor;
-    saveMeshState(state);
+      return {
+        inbound: recordedCount,
+        inboundFailed: failedCount,
+        tracked: [...retryEntries, ...recentEntries],
+        cursor: freshState.inbox_cursor,
+      };
+    });
 
-    // Always retry conversations with interrupted stage refresh or failed reply
-    // writes ahead of (and in addition to) the most recent MAX_MESH_TRACKED window.
-    const allTracked = Object.entries(state.messages)
-      .filter(([, entry]) => entry && typeof entry.conversation_id === 'string' && entry.conversation_id !== '')
-      .sort((left, right) => String(right[1].accepted_at ?? '').localeCompare(String(left[1].accepted_at ?? '')));
-    const recentKeys = new Set(allTracked.slice(0, MAX_MESH_TRACKED).map(([messageId]) => messageId));
-    const retryEntries = [];
-    const recentEntries = [];
-    for (const pair of allTracked) {
-      const [messageId, entry] = pair;
-      const stagePending = entry.stage_pending === true ? 1 : 0;
-      const replyPending = entry.reply_pending === true ? 1 : 0;
-      const inRecent = recentKeys.has(messageId) ? 1 : 0;
-      if (shouldRetryConversation(stagePending, replyPending, inRecent) !== 1) continue;
-      if (stagePending || replyPending) retryEntries.push(pair);
-      else recentEntries.push(pair);
-    }
-    const tracked = [...retryEntries, ...recentEntries];
     let replyFailed = 0;
     let stageFailed = 0;
     for (const [messageId, trackedEntry] of tracked) {
@@ -672,87 +836,89 @@ export function createDashboardMail({
       } catch {
         stageFailed += 1;
         if (trackedEntry.stage_pending !== true) {
-          state = loadMeshState();
-          const entry = state.messages[messageId];
-          if (entry && entry.conversation_id === trackedEntry.conversation_id && entry.stage_pending !== true) {
+          updateMeshState((freshState) => {
+            const entry = freshState.messages[messageId];
+            if (!entry || entry.conversation_id !== trackedEntry.conversation_id || entry.stage_pending === true) {
+              return NO_STATE_WRITE;
+            }
             entry.stage_pending = true;
-            saveMeshState(state);
-          }
+            return undefined;
+          });
         }
         continue;
       }
-      // Commit each observation against the latest state, which may now
-      // contain additional sends. No await occurs between load and save.
-      state = loadMeshState();
-      const entry = state.messages[messageId];
-      if (!entry || entry.conversation_id !== trackedEntry.conversation_id) continue;
-      const remoteEvents = Array.isArray(stage.events) ? [...stage.events] : ['accepted'];
-      if (typeof stage.observed_at === 'string' && stage.observed_at !== '') entry.observed_at = stage.observed_at;
-      // Recorded replies are stored as messages in the mail store, never in
-      // the Mesh state file; only their ids are kept here. One conversation
-      // can carry several replies, so each gets its own id from the reply's
-      // sequence (or time when the conversation recorded none) and none is
-      // dropped.
-      const recorded = Array.isArray(stage.replies) && stage.replies.length > 0
-        ? stage.replies
-        : (stage.reply && typeof stage.reply.content === 'string' && stage.reply.content !== ''
-          ? [stage.reply]
-          : []);
-      const replyIds = [];
-      let failedForConversation = 0;
-      for (const reply of recorded) {
-        if (!reply || typeof reply.content !== 'string' || reply.content === '') continue;
-        // A reply's identity: its recorded sequence when the conversation
-        // recorded one, else its time, else a digest of its own text so an
-        // undated reply is still kept exactly once.
-        let suffix = Number.isSafeInteger(reply.sequence) ? `s${reply.sequence}` : null;
-        if (suffix === null && typeof reply.at === 'string' && reply.at !== '') {
-          suffix = reply.at.replace(/[^A-Za-z0-9]/g, '');
+      // Commit each observation under the cross-process lock against the latest
+      // on-disk state. No await occurs while holding the lock.
+      replyFailed += updateMeshState((freshState) => {
+        const entry = freshState.messages[messageId];
+        if (!entry || entry.conversation_id !== trackedEntry.conversation_id) return NO_STATE_WRITE;
+        const remoteEvents = Array.isArray(stage.events) ? [...stage.events] : ['accepted'];
+        if (typeof stage.observed_at === 'string' && stage.observed_at !== '') entry.observed_at = stage.observed_at;
+        // Recorded replies are stored as messages in the mail store, never in
+        // the Mesh state file; only their ids are kept here. One conversation
+        // can carry several replies, so each gets its own id from the reply's
+        // sequence (or time when the conversation recorded none) and none is
+        // dropped.
+        const recorded = Array.isArray(stage.replies) && stage.replies.length > 0
+          ? stage.replies
+          : (stage.reply && typeof stage.reply.content === 'string' && stage.reply.content !== ''
+            ? [stage.reply]
+            : []);
+        const replyIds = [];
+        let failedForConversation = 0;
+        for (const reply of recorded) {
+          if (!reply || typeof reply.content !== 'string' || reply.content === '') continue;
+          // A reply's identity: its recorded sequence when the conversation
+          // recorded one, else its time, else a digest of its own text so an
+          // undated reply is still kept exactly once.
+          let suffix = Number.isSafeInteger(reply.sequence) ? `s${reply.sequence}` : null;
+          if (suffix === null && typeof reply.at === 'string' && reply.at !== '') {
+            suffix = reply.at.replace(/[^A-Za-z0-9]/g, '');
+          }
+          if (suffix === null || suffix === '') {
+            suffix = `h${createHash('sha256').update(reply.content).digest('hex').slice(0, 16)}`;
+          }
+          const replyId = meshMessageId('mesh-reply', entry.conversation_id, suffix);
+          if (replyId === null) continue;
+          const replyFrom = typeof entry.mesh_id === 'string' && MESH_ID_PATTERN.test(entry.mesh_id) ? entry.mesh_id : entry.to;
+          try {
+            store.recordInbound({
+              id: replyId,
+              from: replyFrom,
+              body: reply.content.slice(0, MAX_BODY_CHARS),
+              ...(typeof entry.thread_id === 'string' && entry.thread_id !== '' ? { threadId: entry.thread_id } : {}),
+              replyTo: messageId,
+              ...(typeof reply.at === 'string' && reply.at !== '' ? { createdAt: reply.at } : {}),
+            });
+            replyIds.push(replyId);
+            freshState.inbound[replyId] = {
+              from: replyFrom,
+              conversation_id: entry.conversation_id,
+              reply_to: entry.conversation_id,
+              received_at: typeof reply.at === 'string' && reply.at !== '' ? reply.at : clockIso(),
+            };
+          } catch {
+            failedForConversation += 1;
+          }
         }
-        if (suffix === null || suffix === '') {
-          suffix = `h${createHash('sha256').update(reply.content).digest('hex').slice(0, 16)}`;
-        }
-        const replyId = meshMessageId('mesh-reply', entry.conversation_id, suffix);
-        if (replyId === null) continue;
-        const replyFrom = typeof entry.mesh_id === 'string' && MESH_ID_PATTERN.test(entry.mesh_id) ? entry.mesh_id : entry.to;
-        try {
-          store.recordInbound({
-            id: replyId,
-            from: replyFrom,
-            body: reply.content.slice(0, MAX_BODY_CHARS),
-            ...(typeof entry.thread_id === 'string' && entry.thread_id !== '' ? { threadId: entry.thread_id } : {}),
-            replyTo: messageId,
-            ...(typeof reply.at === 'string' && reply.at !== '' ? { createdAt: reply.at } : {}),
-          });
-          replyIds.push(replyId);
-          state.inbound[replyId] = {
-            from: replyFrom,
-            conversation_id: entry.conversation_id,
-            reply_to: entry.conversation_id,
-            received_at: typeof reply.at === 'string' && reply.at !== '' ? reply.at : clockIso(),
-          };
-        } catch {
-          failedForConversation += 1;
-          replyFailed += 1;
-        }
-      }
-      if (replyIds.length > 0) entry.reply_message_id = replyIds[replyIds.length - 1];
-      const remoteReplied = remoteEvents.includes('replied') || recorded.length > 0;
-      if (shouldClaimReplied(remoteReplied ? 1 : 0, failedForConversation) === 1) {
-        entry.events = remoteEvents;
-        delete entry.reply_pending;
-        delete entry.stage_pending;
-      } else {
-        entry.events = remoteEvents.filter((event) => event !== 'replied');
-        if (failedForConversation > 0) {
-          entry.reply_pending = true;
-          entry.stage_pending = true;
-        } else {
+        if (replyIds.length > 0) entry.reply_message_id = replyIds[replyIds.length - 1];
+        const remoteReplied = remoteEvents.includes('replied') || recorded.length > 0;
+        if (shouldClaimReplied(remoteReplied ? 1 : 0, failedForConversation) === 1) {
+          entry.events = remoteEvents;
           delete entry.reply_pending;
           delete entry.stage_pending;
+        } else {
+          entry.events = remoteEvents.filter((event) => event !== 'replied');
+          if (failedForConversation > 0) {
+            entry.reply_pending = true;
+            entry.stage_pending = true;
+          } else {
+            delete entry.reply_pending;
+            delete entry.stage_pending;
+          }
         }
-      }
-      saveMeshState(state);
+        return failedForConversation;
+      }) || 0;
     }
     return {
       source: 'available',
@@ -762,7 +928,7 @@ export function createDashboardMail({
       inbound_failed: inboundFailed,
       reply_failed: replyFailed,
       stage_failed: stageFailed,
-      cursor: state.inbox_cursor,
+      cursor: committedCursor,
       tracked: tracked.length,
     };
   }
