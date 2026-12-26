@@ -54,15 +54,29 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        language: [javascript-typescript, java-kotlin]
+        include:
+          - language: javascript-typescript
+            build-mode: none
+          # Kotlin is only extracted from a real build.
+          - language: java-kotlin
+            build-mode: manual
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
+        if: matrix.build-mode == 'manual'
+        with:
+          distribution: temurin
+          java-version: "17"
       - uses: github/codeql-action/init@107d1bed955603d0450c957e04541fd3660ec063 # v3
         with:
           languages: ${{ matrix.language }}
-          build-mode: none
+          build-mode: ${{ matrix.build-mode }}
+      - name: Build the Android app under CodeQL
+        if: matrix.build-mode == 'manual'
+        working-directory: android
+        run: ./gradlew --no-daemon --no-build-cache assembleDebug
       - uses: github/codeql-action/analyze@107d1bed955603d0450c957e04541fd3660ec063 # v3
         with:
           category: /language:${{ matrix.language }}
@@ -81,6 +95,9 @@ jobs:
     # Negative control: a sample made at run time with a known defect must fail the gate.
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    env:
+      # The sample is never part of a pull request diff, so analyse all of it.
+      CODEQL_ACTION_DIFF_INFORMED_QUERIES: "false"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
