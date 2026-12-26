@@ -46,6 +46,7 @@ import { deliveryLevel, fanoutCommand, fanoutCount } from './ghub-chat-rules.ts'
 import { MeshTransportError, meshStageName } from './ghub-mesh-transport.mjs';
 import { shouldAdvanceInboxCursor, shouldClaimReplied, shouldRetryConversation } from './ghub-mesh-sync-rules.ts';
 import { decideLockAcquisition, mayReleaseLock } from './ghub-mesh-lock-rules.ts';
+import { decideSyncQueueAction } from './ghub-mesh-queue-rules.ts';
 
 const LEDGER_FILE = 'owner-mail-receipts.json';
 const LEDGER_VERSION = 1;
@@ -707,12 +708,40 @@ export function createDashboardMail({
   // Refresh Mesh evidence: read the hub's own inbox for inbound items, record
   // them as delivered messages, and re-read the recorded events of the tracked
   // conversations. Message text only ever lands in the mail store.
-  let meshSyncQueue = Promise.resolve();
+  let meshSyncRunning = 0;
+  const meshSyncWaiters = [];
+
+  function runNextSync(fn, resolve, reject) {
+    meshSyncRunning = 1;
+    let settled = false;
+    const settle = (event, handler, value) => {
+      if (settled) return;
+      settled = true;
+      handler(value);
+      const nextAction = decideSyncQueueAction(meshSyncRunning, meshSyncWaiters.length, event);
+      if (nextAction === 3) {
+        const next = meshSyncWaiters.shift();
+        runNextSync(next.fn, next.resolve, next.reject);
+      } else {
+        meshSyncRunning = 0;
+      }
+    };
+    Promise.resolve().then(fn).then(
+      (value) => settle(1, resolve, value),
+      (error) => settle(2, reject, error),
+    );
+  }
 
   function syncMesh(options = {}) {
-    const run = meshSyncQueue.then(() => syncMeshOnce(options));
-    meshSyncQueue = run.then(() => undefined, () => undefined);
-    return run;
+    const fn = () => syncMeshOnce(options);
+    return new Promise((resolve, reject) => {
+      const action = decideSyncQueueAction(meshSyncRunning, meshSyncWaiters.length, 0);
+      if (action === 1) {
+        runNextSync(fn, resolve, reject);
+      } else {
+        meshSyncWaiters.push({ fn, resolve, reject });
+      }
+    });
   }
 
   async function syncMeshOnce({ waitMs } = {}) {

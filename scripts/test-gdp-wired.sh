@@ -138,6 +138,28 @@ if [ "$mesh_lock_broken_rc" -ne 1 ] || ! grep -q "1 broken" <<<"$mesh_lock_broke
   echo "$mesh_lock_broken_out"; echo "ERROR: broken mesh lock rule was not refused" >&2; exit 1
 fi
 
+echo "==> Colony Mesh sync queue serialization rules (expect 8 proven)"
+mesh_queue_out="$(gdp-wired check --no-propose tools/ghub-mesh-queue-rules.ts 2>&1)" || { echo "$mesh_queue_out"; exit 1; }
+grep -q "8 of 8 stated laws proven" <<<"$mesh_queue_out" || { echo "$mesh_queue_out"; echo "ERROR: mesh queue rules not proven" >&2; exit 1; }
+
+echo "==> Negative control: Mesh sync queue rule that allows overlap (expect broken)"
+set +e
+mesh_q_overlap_out="$(gdp-wired check --no-propose tests/fixtures/gdp/broken-mesh-queue-overlap.ts 2>&1)"
+mesh_q_overlap_rc=$?
+set -e
+if [ "$mesh_q_overlap_rc" -ne 1 ] || ! grep -q "broken" <<<"$mesh_q_overlap_out"; then
+  echo "$mesh_q_overlap_out"; echo "ERROR: overlapping mesh queue rule was not refused" >&2; exit 1
+fi
+
+echo "==> Negative control: Mesh sync queue rule that poisons on rejection (expect broken)"
+set +e
+mesh_q_poison_out="$(gdp-wired check --no-propose tests/fixtures/gdp/broken-mesh-queue-poison.ts 2>&1)"
+mesh_q_poison_rc=$?
+set -e
+if [ "$mesh_q_poison_rc" -ne 1 ] || ! grep -q "broken" <<<"$mesh_q_poison_out"; then
+  echo "$mesh_q_poison_out"; echo "ERROR: poisoned mesh queue rule was not refused" >&2; exit 1
+fi
+
 echo "==> Paired client rules (expect 26 proven)"
 client_out="$(gdp-wired check --no-propose tools/ghub-client-rules.ts 2>&1)" || { echo "$client_out"; exit 1; }
 grep -q "26 of 26 stated laws proven" <<<"$client_out" || { echo "$client_out"; echo "ERROR: client rules not proven" >&2; exit 1; }
