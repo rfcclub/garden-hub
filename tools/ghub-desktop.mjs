@@ -158,6 +158,41 @@ export function createDesktopHost({
       return json(res, 200, { source: 'available', paired: bridge.paired(), hub_url: bridge.hubUrl });
     }
 
+    // POST /api/client/hub { hub_url, preview? }: set the hub address. With
+    // `preview` the address is only validated and normalised, so the page can
+    // show it to the user and ask before anything is sent to it.
+    if (url.pathname === '/api/client/hub') {
+      if (req.method !== 'POST') return json(res, 405, { error: 'Method not allowed' }, { Allow: 'POST' });
+      let input;
+      try {
+        const text = await readBody(req);
+        input = text.trim() === '' ? {} : JSON.parse(text);
+      } catch (error) {
+        return json(res, error instanceof ClientBridgeError ? error.status : 400, {
+          error: error instanceof ClientBridgeError ? error.message : 'Invalid request body',
+          reason: error instanceof ClientBridgeError ? error.reason : 'invalid-body',
+        });
+      }
+      if (input === null || typeof input !== 'object' || Array.isArray(input)) {
+        return json(res, 400, { error: 'Invalid request body', reason: 'invalid-body' });
+      }
+      try {
+        const result = bridge.setHubUrl(input.hub_url, { apply: input.preview !== true });
+        return json(res, 200, {
+          source: 'available',
+          hub_url: result.hubUrl,
+          changed: result.changed,
+          paired: result.paired,
+          preview: input.preview === true,
+        });
+      } catch (error) {
+        if (error instanceof ClientBridgeError) {
+          return json(res, error.status, { error: error.message, reason: error.reason });
+        }
+        return json(res, 500, { error: 'Client request failed' });
+      }
+    }
+
     if (url.pathname === '/api/client/unpair') {
       if (req.method !== 'POST') return json(res, 405, { error: 'Method not allowed' }, { Allow: 'POST' });
       bridge.forget();

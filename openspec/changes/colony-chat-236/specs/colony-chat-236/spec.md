@@ -17,6 +17,17 @@ The hub SHALL issue a pairing code that works once, expires after ten minutes, a
 - WHEN more wrong codes than the limit arrive in the window
 - THEN further attempts are refused with `rate-limited` until the window passes
 
+### Requirement: The pairing QR code and its text carry the hub address
+The pairing QR code and the text shown beside it SHALL carry the single-use code and the hub address as `ghub:pair:<code>@<address>`. The bare code and `ghub:pair:<code>` SHALL keep working. The QR encoder SHALL use the smallest of versions 2 to 5 that holds the payload and refuse a longer one. A client SHALL accept an address only when it is http or https without user info, query or fragment, with trailing slashes removed, and SHALL NOT follow redirects. Plain HTTP SHALL be allowed only to loopback and private hosts (including 100.64.0.0/10 and fc00::/7); every other host SHALL need HTTPS.
+
+#### Scenario: scanned address is confirmed first
+- WHEN a client reads a payload whose address differs from its current hub
+- THEN the address is shown and the code is sent only after the user confirms
+
+#### Scenario: changing the address forgets the device
+- WHEN the hub address changes
+- THEN the device token and cached page state are forgotten, replies still in flight are dropped, and the token is never sent to the new address
+
 ### Requirement: Each paired device can be revoked
 The hub SHALL accept a device token only while the device is neither revoked nor expired, and the owner SHALL be able to revoke any device.
 

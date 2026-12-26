@@ -106,6 +106,32 @@ export function hubUrlAllowed(https: number, privateHost: number): number {
   return 0
 }
 
+// hubChangeKeepsToken: what the shell does with the stored device token when
+// the hub address is set (#263).
+//   changed: 1 = the new address differs from the current one.
+//   result:  1 = keep the token, 0 = forget it (together with cached page state).
+// A device token belongs to one hub. Pointing the client at another address
+// forgets it first, so the token is never sent to an address the owner did not
+// pair with; setting the same address again changes nothing.
+// gdp: law changed_address_forgets_token: changed < 1 || result == 0
+// gdp: law same_address_keeps_token: changed >= 1 || result == 1
+export function hubChangeKeepsToken(changed: number): number {
+  if (changed >= 1) return 0
+  return 1
+}
+
+// replyDelivered: may a hub reply be handed back to the page?
+//   sameHub: 1 = the hub address is the one the request was sent to.
+//   result:  1 = deliver, 0 = drop.
+// A request still in flight when the address changes would otherwise store a
+// token from the old hub or show its messages under the new one.
+// gdp: law other_hub_reply_dropped: result != 1 || sameHub >= 1
+// gdp: law same_hub_reply_delivered: sameHub < 1 || result == 1
+export function replyDelivered(sameHub: number): number {
+  if (sameHub >= 1) return 1
+  return 0
+}
+
 // pathStable: may the shell forward a hub path as it classified it?
 //   normalized: 1 = the raw path carries a dot segment, a backslash, a fragment
 //               or an encoded separator, so its meaning changes when a URL

@@ -53,6 +53,7 @@ import { createDashboardMail, DashboardMailError } from './ghub-dashboard-mail.m
 import { createPairingStore } from './ghub-pairing.mjs';
 import { approvalAdmitted, deviceMayApprove } from './ghub-device-approve-rules.ts';
 import { qrSvg } from './ghub-qr.mjs';
+import { normalizeHubAddress, pairingPayload } from './ghub-hub-address.mjs';
 import { chatAccess } from './ghub-chat-rules.ts';
 import { createMeshTransport } from './ghub-mesh-transport.mjs';
 import { createHarnessTransport } from './ghub-transport-harness.mjs';
@@ -1933,13 +1934,20 @@ export function createDashboardServer(options = {}) {
       const owner = ownerRequest(req);
       if (!owner.ok) return json(res, owner.status, { error: 'Unauthorized', reason: owner.reason });
       try {
-        const issued = await pairing.issueCode();
-        const svg = qrSvg(issued.qr);
+        // The owner reached the hub at this origin, so a phone on the same
+        // network can too. An address the client rule would refuse is left out.
+        const address = normalizeHubAddress(originHeader);
+        const issued = await pairing.issueCode({ hubAddress: address.ok ? address.url : null });
+        // A payload too long for the largest QR falls back to the bare code.
+        const carriesAddress = address.ok && qrSvg(issued.qr) !== null;
+        const text = carriesAddress ? issued.qr : pairingPayload(issued.code);
+        const svg = qrSvg(text);
         return json(res, 200, {
           source: 'available',
           code: issued.code,
-          qr: issued.qr,
+          qr: text,
           qr_svg: svg,
+          hub_address: carriesAddress ? address.url : null,
           expires_at: issued.expires_at,
           expires_in_seconds: issued.expires_in_seconds,
         });

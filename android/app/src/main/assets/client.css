@@ -47,3 +47,4 @@ form { display: flex; flex-direction: column; gap: 8px; }
 .error { color: var(--danger); }
 .results { list-style: none; padding: 0; margin: 8px 0 0; }
 .results li { padding: 4px 0; font-size: 13px; }
+.hub-settings, .hub-confirm { margin: 8px 16px; }

@@ -12,13 +12,33 @@
     <h1>Garden Hub</h1>
     <span id="connection" class="badge" role="status" aria-live="polite">Checking hub…</span>
   </header>
+  <section id="hub-settings" class="panel hub-settings" aria-labelledby="hub-heading">
+    <h2 id="hub-heading">Hub address</h2>
+    <p class="muted">http or https only. Plain http is allowed only to this device, a private network or a tailnet address. Changing the address signs this device out of the old hub.</p>
+    <form id="hub-form" novalidate>
+      <label for="hub-address">Hub address</label>
+      <input id="hub-address" name="hub" autocomplete="off" spellcheck="false" inputmode="url" placeholder="https://hub.example:47820">
+      <button type="submit" id="hub-save">Set hub address</button>
+    </form>
+    <p id="hub-status" class="status muted" role="status" aria-live="polite"></p>
+  </section>
+
+  <section id="hub-confirm" class="panel hub-confirm" aria-labelledby="hub-confirm-heading" hidden>
+    <h2 id="hub-confirm-heading">Confirm hub address</h2>
+    <p id="hub-confirm-text"></p>
+    <div class="row">
+      <button type="button" id="hub-confirm-yes" class="primary">Confirm</button>
+      <button type="button" id="hub-confirm-no">Cancel</button>
+    </div>
+  </section>
+
   <main>
     <section id="pairing" class="panel pairing" aria-labelledby="pairing-heading" hidden>
       <h2 id="pairing-heading">Pair this device</h2>
-      <p class="muted">Scan the QR code the hub shows, or type its code. The code works once and expires in 10 minutes. There are no accounts or passwords.</p>
+      <p class="muted">Scan the QR code the hub shows, or paste its text (the code and the hub address). A scanned address is shown to you before the code is sent to it. You can also type just the code. The code works once and expires in 10 minutes. There are no accounts or passwords.</p>
       <form id="pairing-form" novalidate>
         <label for="pairing-code">Pairing code</label>
-        <input id="pairing-code" name="code" autocomplete="off" spellcheck="false" placeholder="XXXX-XXXX-XXXX">
+        <input id="pairing-code" name="code" autocomplete="off" spellcheck="false" placeholder="XXXX-XXXX-XXXX or ghub:pair:XXXX-XXXX-XXXX@https://hub">
         <label for="pairing-label">Device name</label>
         <input id="pairing-label" name="label" autocomplete="off" placeholder="My laptop">
         <button type="submit" id="pairing-submit" class="primary">Pair</button>

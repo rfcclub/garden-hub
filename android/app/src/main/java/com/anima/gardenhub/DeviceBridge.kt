@@ -6,6 +6,7 @@ import androidx.security.crypto.EncryptedSharedPreferences
 import androidx.security.crypto.MasterKey
 import org.json.JSONObject
 import java.net.HttpURLConnection
+import java.net.URI
 import java.net.URL
 
 /**
@@ -22,8 +23,21 @@ import java.net.URL
  */
 class DeviceBridge(
     context: Context,
-    private val hubUrl: String,
+    hubUrl: String,
+    private val onHubChanged: (String) -> Unit = {},
 ) {
+    // The hub this bridge talks to. The address rule (mirrors
+    // tools/ghub-hub-address.mjs) runs at construction and on every change.
+    @Volatile
+    private var hubUrl: String = requireNotNull(normalizeHubAddress(hubUrl)) {
+        "The hub address is not valid or is a public host over plain HTTP"
+    }
+
+    // Bumped on every address change; a reply that began under an older
+    // generation is dropped (proven rule replyDelivered).
+    @Volatile
+    private var generation = 0
+
     private val prefs: SharedPreferences by lazy {
         val masterKey = MasterKey.Builder(context)
             .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
@@ -37,36 +51,37 @@ class DeviceBridge(
         )
     }
 
-    private val hubOrigin: String = URL(hubUrl).let { "${it.protocol}://${it.authority}" }
-
-    init {
-        // Mirrors the proven hubUrlAllowed rule: https anywhere, plain http
-        // only to a loopback or private-network host, so the device token
-        // never travels in the clear across the public internet.
-        val parsed = URL(hubUrl)
-        if (parsed.protocol != "https" && !isPrivateHost(parsed.host)) {
-            throw IllegalArgumentException("A public hub over plain HTTP is refused")
-        }
-    }
-
-    private fun isPrivateHost(host: String): Boolean {
-        val lower = host.lowercase().trim('[', ']')
-        if (lower == "localhost" || lower.endsWith(".localhost")) return true
-        if (lower == "::1") return true
-        if (!lower.contains('.') && !lower.contains(':')) return true
-        if (lower.startsWith("127.") || lower.startsWith("10.") || lower.startsWith("192.168.")) return true
-        if (lower.startsWith("172.")) {
-            val second = lower.split('.').getOrNull(1)?.toIntOrNull() ?: return false
-            return second in 16..31
-        }
-        if (Regex("^f[cd][0-9a-f]{2}:").containsMatchIn(lower)) return true
-        return lower.startsWith("::ffff:127.")
-    }
+    @Volatile
+    private var hubOrigin: String = originOf(this.hubUrl)
 
     fun paired(): Boolean = !prefs.getString(TOKEN_KEY, null).isNullOrEmpty()
 
     fun forget() {
         prefs.edit().remove(TOKEN_KEY).apply()
+    }
+
+    /** The hub address now in use. */
+    fun hubUrl(): String = hubUrl
+
+    /**
+     * Point the app at another hub. With `apply = false` the address is only
+     * validated and normalised, so the page can show it and ask first. A changed
+     * address forgets the device token (it is never sent to the new address) and
+     * drops replies still in flight; an unchanged address keeps both. Mirrors
+     * the proven `hubChangeKeepsToken` rule. Returns null for a refused address.
+     */
+    @Synchronized
+    fun setHubUrl(raw: String, apply: Boolean): Pair<String, Boolean>? {
+        val next = normalizeHubAddress(raw) ?: return null
+        val changed = next != hubUrl
+        if (apply && changed) {
+            forget()
+            generation += 1
+            hubUrl = next
+            hubOrigin = originOf(next)
+            onHubChanged(next)
+        }
+        return (if (apply) hubUrl else next) to changed
     }
 
     private fun token(): String? = prefs.getString(TOKEN_KEY, null)
@@ -93,7 +108,7 @@ class DeviceBridge(
      * Mirrors the proven `approvalTransportAllowed` rule: an approval travels
      * over https, or over plain HTTP only to this machine, never a shared network.
      */
-    private val secureTransport: Boolean = URL(hubUrl).let {
+    private fun secureTransport(): Boolean = URL(hubUrl).let {
         it.protocol == "https" || isLoopbackHost(it.host)
     }
 
@@ -111,8 +126,8 @@ class DeviceBridge(
         if (method == "GET" && READ_PATTERN.matches(clean)) return hasToken
         if (method == "POST" && SEND_PATHS.contains(clean)) return hasToken
         // Approval list and approval: the device token and a secure transport are required.
-        if (method == "GET" && clean == "/api/device/approvals") return hasToken && secureTransport
-        if (method == "POST" && clean == "/api/device/approve") return hasToken && secureTransport
+        if (method == "GET" && clean == "/api/device/approvals") return hasToken && secureTransport()
+        if (method == "POST" && clean == "/api/device/approve") return hasToken && secureTransport()
         return false
     }
 
@@ -139,6 +154,21 @@ class DeviceBridge(
         if (path == "/api/client/status" && method == "GET") {
             return envelope(200, JSONObject().put("source", "available").put("paired", paired()).put("hub_url", hubUrl))
         }
+        if (path == "/api/client/hub" && method == "POST") {
+            val input = runCatching { JSONObject(body ?: "{}") }.getOrElse { JSONObject() }
+            val preview = input.optBoolean("preview", false)
+            val result = setHubUrl(input.optString("hub_url", ""), !preview)
+                ?: return error(400, "hub-url-invalid")
+            return envelope(
+                200,
+                JSONObject()
+                    .put("source", "available")
+                    .put("hub_url", result.first)
+                    .put("changed", result.second)
+                    .put("paired", paired())
+                    .put("preview", preview),
+            )
+        }
         if (path == "/api/client/unpair" && method == "POST") {
             forget()
             return envelope(200, JSONObject().put("source", "available").put("paired", false))
@@ -150,14 +180,22 @@ class DeviceBridge(
             if (!allows(method, hubPath, paired())) return error(403, "client-refused")
             if (method == "POST" && hubPath.substringBefore('?') == "/api/pairing/redeem") {
                 val input = runCatching { JSONObject(body ?: "{}") }.getOrElse { JSONObject() }
-                var code = input.optString("code", "").trim()
-                if (code.lowercase().startsWith("ghub:pair:")) code = code.substring("ghub:pair:".length)
+                // A scanned payload may be `ghub:pair:CODE@ADDRESS`. Only the code is
+                // sent: the address was shown to the user and set through
+                // setHubUrl before this point.
+                val code = parsePairingCode(input.optString("code", ""))
                 val payload = JSONObject().put("code", code)
                 if (input.has("label")) payload.put("label", input.optString("label"))
+                val startedAt = generation
                 val (status, text) = open("POST", "/api/pairing/redeem", payload.toString(), null)
+                if (startedAt != generation) return staleReply()
+                if (status == REDIRECTED) return error(502, "redirect-refused")
                 return redeemResponse(status, text)
             }
+            val startedAt = generation
             val (status, text) = open(method, hubPath, body, token())
+            if (startedAt != generation) return staleReply()
+            if (status == REDIRECTED) return error(502, "redirect-refused")
             if (status == 401) {
                 // Revoked or expired: drop the token so the page asks for a new code.
                 forget()
@@ -172,10 +210,12 @@ class DeviceBridge(
         return error(404, "not-found")
     }
 
+    private fun staleReply(): JSONObject = error(409, "hub-changed")
+
     private fun open(method: String, path: String, body: String?, bearer: String?): Pair<Int, String> {
         val connection = (URL("$hubUrl$path").openConnection() as HttpURLConnection).apply {
             requestMethod = method
-            // A redirect would carry the bearer token to another place.
+            // A redirect could carry the token or the code to another host.
             instanceFollowRedirects = false
             connectTimeout = 15_000
             readTimeout = 15_000
@@ -192,7 +232,7 @@ class DeviceBridge(
         val status = connection.responseCode
         if (status in 300..399) {
             connection.disconnect()
-            return 502 to "{\"error\":\"redirect-refused\",\"reason\":\"redirect-refused\"}"
+            return REDIRECTED to ""
         }
         val stream = if (status in 200..299) connection.inputStream else connection.errorStream
         val text = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() } ?: ""
@@ -206,12 +246,76 @@ class DeviceBridge(
     private fun error(status: Int, reason: String): JSONObject =
         envelope(status, JSONObject().put("error", reason).put("reason", reason))
 
-    private companion object {
-        const val TOKEN_KEY = "device-token"
-        const val PATH_BASE = "http://hub.invalid"
+    companion object {
+        private const val TOKEN_KEY = "device-token"
+        private const val REDIRECTED = -300
+        private const val MAX_ADDRESS_LENGTH = 200
+
+        private fun originOf(url: String): String = URL(url).let { "${it.protocol}://${it.authority}" }
+
+        /** `ghub:pair:CODE@ADDRESS`, `ghub:pair:CODE` or a bare code: the code. */
+        fun parsePairingCode(raw: String): String {
+            var text = raw.trim()
+            if (text.lowercase().startsWith("ghub:pair:")) text = text.substring("ghub:pair:".length)
+            return text.substringBefore('@').trim()
+        }
+
+        /**
+         * Validate and normalise a hub address; null when refused. Mirrors
+         * normalizeHubAddress in tools/ghub-hub-address.mjs: http or https only,
+         * no user info, query or fragment, trailing slash removed, and plain
+         * http only to a loopback or private-network host.
+         */
+        fun normalizeHubAddress(raw: String): String? {
+            val text = raw.trim()
+            if (text.isEmpty() || text.length > MAX_ADDRESS_LENGTH) return null
+            if (Regex("[?#\\\\\\s]").containsMatchIn(text)) return null
+            val uri = runCatching { URI(text) }.getOrNull() ?: return null
+            val scheme = uri.scheme?.lowercase() ?: return null
+            if (scheme != "http" && scheme != "https") return null
+            val authority = text.substringAfter("://").substringBefore('/')
+            if (authority.contains('@')) return null
+            val host = uri.host?.lowercase() ?: return null
+            if (host.isEmpty()) return null
+            if (scheme != "https" && !isPrivateHost(host)) return null
+            val port = uri.port
+            val defaultPort = if (scheme == "https") 443 else 80
+            val portPart = if (port == -1 || port == defaultPort) "" else ":$port"
+            val path = (uri.normalize().rawPath ?: "").trimEnd('/')
+            // java.net.URI keeps the brackets on an IPv6 host's literal form
+            // only in rawAuthority; add them back so the URL stays valid.
+            val urlHost = if (host.contains(':') && !host.startsWith("[")) "[$host]" else host
+            return "$scheme://$urlHost$portPart$path"
+        }
+
+        /**
+         * Loopback or private-network host, where plain HTTP is allowed:
+         * 127/8, 10/8, 172.16/12, 192.168/16, the tailnet range 100.64/10, ::1,
+         * fc00::/7 (which holds the tailnet IPv6 range), localhost names and
+         * bare single-label names.
+         */
+        fun isPrivateHost(host: String): Boolean {
+            val lower = host.lowercase().trim('[', ']')
+            if (lower == "localhost" || lower.endsWith(".localhost")) return true
+            if (lower == "::1") return true
+            if (!lower.contains('.') && !lower.contains(':')) return true
+            if (lower.startsWith("127.") || lower.startsWith("10.") || lower.startsWith("192.168.")) return true
+            if (lower.startsWith("172.")) {
+                val second = lower.split('.').getOrNull(1)?.toIntOrNull() ?: return false
+                return second in 16..31
+            }
+            if (lower.startsWith("100.")) {
+                val second = lower.split('.').getOrNull(1)?.toIntOrNull() ?: return false
+                return second in 64..127
+            }
+            if (Regex("^f[cd][0-9a-f]{2}:").containsMatchIn(lower)) return true
+            return lower.startsWith("::ffff:127.")
+        }
+
+        private const val PATH_BASE = "http://hub.invalid"
         // Mirrors UNSAFE_PATH in tools/ghub-client.mjs.
-        val UNSAFE_PATH = Regex("\\\\|#|(^|/)\\.\\.?(/|$)|//|%(2f|5c)", RegexOption.IGNORE_CASE)
-        val READ_PATTERN = Regex("^/api/mail/(peers|recipients|mesh|threads(/[^/]+)?|commands/[^/]+)$")
-        val SEND_PATHS = setOf("/api/mail/messages", "/api/mail/mesh/sync")
+        private val UNSAFE_PATH = Regex("\\\\|#|(^|/)\\.\\.?(/|$)|//|%(2f|5c)", RegexOption.IGNORE_CASE)
+        private val READ_PATTERN = Regex("^/api/mail/(peers|recipients|mesh|threads(/[^/]+)?|commands/[^/]+)$")
+        private val SEND_PATHS = setOf("/api/mail/messages", "/api/mail/mesh/sync")
     }
 }

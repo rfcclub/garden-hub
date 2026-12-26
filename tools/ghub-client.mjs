@@ -16,7 +16,12 @@
 // and reports `pairing-required`, so the UI asks for a new pairing code.
 
 import { createSecureStore, SecureStoreError } from './ghub-secure-store.mjs';
-import { approvalTransportAllowed, hubUrlAllowed, pathStable, proxyAllows, storeDecision, tokenVisible } from './ghub-client-rules.ts';
+import {
+  approvalTransportAllowed, hubChangeKeepsToken, hubUrlAllowed, pathStable, proxyAllows, replyDelivered, storeDecision, tokenVisible,
+} from './ghub-client-rules.ts';
+import { isPrivateHost, normalizeHubAddress, parsePairingText } from './ghub-hub-address.mjs';
+
+export { isPrivateHost };
 
 export class ClientBridgeError extends Error {
   constructor(message, reason = 'client-refused', status = 403) {
@@ -92,32 +97,6 @@ function hostOf(hubUrl) {
   }
 }
 
-/**
- * Whether a hub host is loopback or on the owner's private network, where the
- * plain-HTTP default listener is safe. Public hosts need https.
- */
-export function isPrivateHost(host) {
-  if (typeof host !== 'string' || host === '') return false;
-  const lower = host.toLowerCase().replace(/^\[|\]$/g, '');
-  if (lower === 'localhost' || lower.endsWith('.localhost')) return true;
-  if (lower === '::1') return true;
-  // A bare single-label name (for example a LAN hostname like `hub`) is only
-  // resolvable inside the private network.
-  if (!lower.includes('.') && !lower.includes(':')) return true;
-  if (/^127\./.test(lower)) return true;
-  if (/^10\./.test(lower)) return true;
-  if (/^192\.168\./.test(lower)) return true;
-  const match = /^172\.(\d{1,3})\./.exec(lower);
-  if (match) {
-    const second = Number(match[1]);
-    return second >= 16 && second <= 31;
-  }
-  if (/^f[cd][0-9a-f]{2}:/.test(lower)) return true;
-  // IPv4-mapped IPv6 loopback, e.g. ::ffff:127.0.0.1.
-  if (/^::ffff:127\./.test(lower)) return true;
-  return false;
-}
-
 /** Whether a host is this machine: the only place plain HTTP may carry an approval. */
 export function isLoopbackHost(host) {
   if (typeof host !== 'string' || host === '') return false;
@@ -133,13 +112,12 @@ export function isGithubIssueUrl(value) {
   return typeof value === 'string' && value.length <= 300 && GITHUB_ISSUE_URL.test(value);
 }
 
+
+// A scanned payload may carry the hub address (`ghub:pair:CODE@ADDRESS`). The
+// bridge only ever sends the code: the address was shown to the user and set
+// through setHubUrl before this point, so it is never read from here.
 function parsePairingCode(raw) {
-  if (typeof raw !== 'string') return null;
-  let text = raw.trim();
-  // A scanned QR carries the payload `ghub:pair:XXXX-XXXX-XXXX`; a typed code
-  // may omit the prefix. Both name the same single-use code.
-  if (text.toLowerCase().startsWith('ghub:pair:')) text = text.slice('ghub:pair:'.length);
-  return text === '' ? null : text;
+  return parsePairingText(raw).code;
 }
 
 /**
@@ -161,13 +139,28 @@ export function createClientBridge({
   if (!store || typeof store.load !== 'function' || typeof store.save !== 'function') {
     throw new ClientBridgeError('secure storage adapter is required', 'invalid-store');
   }
-  const base = String(hubUrl).replace(/\/+$/, '');
-  if (hubUrlAllowed(isHttps(base) ? 1 : 0, isPrivateHost(hostOf(base)) ? 1 : 0) !== 1) {
-    throw new ClientBridgeError('A public hub over plain HTTP is refused', 'hub-url-refused', 400);
+  // The address rule (http or https only, no user info, query or fragment,
+  // plain HTTP only to a loopback or private-network host) lives in
+  // ghub-hub-address.mjs; the Android bridge mirrors it.
+  function checkedAddress(raw) {
+    const checked = normalizeHubAddress(String(raw ?? ''));
+    if (!checked.ok) {
+      throw new ClientBridgeError(
+        checked.reason === 'hub-url-refused' ? 'A public hub over plain HTTP is refused' : 'The hub address is not valid',
+        checked.reason,
+        400,
+      );
+    }
+    return checked.url;
   }
-  const hubOrigin = originOf(base);
+  let base = checkedAddress(hubUrl);
+  let hubOrigin = originOf(base);
+  // Bumped on every address change. A reply that began under an older
+  // generation is dropped, so an answer from the old hub never lands on the
+  // new one (proven rule replyDelivered).
+  let generation = 0;
   // Approvals write to GitHub for the owner, so plain HTTP is accepted only on this machine.
-  const secureTransport = approvalTransportAllowed(isHttps(base) ? 1 : 0, isLoopbackHost(hostOf(base)) ? 1 : 0);
+  const transportFor = (url) => approvalTransportAllowed(isHttps(url) ? 1 : 0, isLoopbackHost(hostOf(url)) ? 1 : 0);
 
   function storedToken() {
     try {
@@ -191,18 +184,37 @@ export function createClientBridge({
     }
   }
 
+  /**
+   * Point the client at another hub. `apply: false` only validates and reports
+   * what would change. A changed address forgets the stored device token (it is
+   * never sent to the new address) and drops replies still in flight; an
+   * unchanged address keeps both (proven rule hubChangeKeepsToken).
+   */
+  function setHubUrl(raw, { apply = true } = {}) {
+    const next = checkedAddress(raw);
+    const changed = next !== base ? 1 : 0;
+    if (apply && changed === 1) {
+      if (hubChangeKeepsToken(changed) !== 1) forget();
+      generation += 1;
+      base = next;
+      hubOrigin = originOf(next);
+    }
+    return { hubUrl: apply ? base : next, changed: changed === 1, paired: paired() };
+  }
+
   async function callHub(method, path, { token = null, body = undefined, origin = null } = {}) {
     const headers = { accept: 'application/json' };
     if (token !== null) headers.authorization = `Bearer ${token}`;
     if (body !== undefined) headers['content-type'] = 'application/json';
     if (origin !== null) headers.origin = origin;
+    const target = base;
     let response;
     try {
-      response = await fetchImpl(`${base}${path}`, {
+      response = await fetchImpl(`${target}${path}`, {
         method,
         headers,
         ...(body === undefined ? {} : { body: JSON.stringify(body) }),
-        // A redirect would carry the bearer token to another place.
+        // A redirect could carry the token or the code to another host.
         redirect: 'manual',
         signal: AbortSignal.timeout(timeoutMs),
       });
@@ -240,9 +252,14 @@ export function createClientBridge({
     }
     const pathKind = classifyPath(verb, clean);
     const methodKind = verb === 'GET' ? 0 : verb === 'POST' ? 1 : 2;
+    const startedAt = generation;
+    const staleReply = () => ({
+      status: 409,
+      body: { error: 'The hub address changed; this reply was dropped', reason: 'hub-changed' },
+    });
     const token = storedToken();
     const hasToken = token !== null ? 1 : 0;
-    if (proxyAllows(methodKind, pathKind, hasToken, secureTransport) !== 1) {
+    if (proxyAllows(methodKind, pathKind, hasToken, transportFor(base)) !== 1) {
       throw new ClientBridgeError('The client does not forward this request', 'client-refused', 403);
     }
 
@@ -253,6 +270,7 @@ export function createClientBridge({
       const code = parsePairingCode(input.code);
       const payload = { code, label: typeof input.label === 'string' ? input.label : undefined };
       const result = await callHub('POST', '/api/pairing/redeem', { body: payload, origin: hubOrigin });
+      if (replyDelivered(startedAt === generation ? 1 : 0) !== 1) return staleReply();
       const issued = result.status >= 200 && result.status < 300 && result.body && typeof result.body === 'object'
         ? result.body
         : null;
@@ -293,6 +311,7 @@ export function createClientBridge({
     }
 
     const result = await callHub(verb, clean, { token, body, origin: hubOrigin });
+    if (replyDelivered(startedAt === generation ? 1 : 0) !== 1) return staleReply();
     if (result.status === 401) {
       // The hub refused the stored token: revoked, expired or unknown. Drop it
       // so the UI asks for a fresh pairing code instead of retrying forever.
@@ -306,7 +325,8 @@ export function createClientBridge({
   }
 
   return {
-    hubUrl: base,
+    get hubUrl() { return base; },
+    setHubUrl,
     paired,
     forget,
     request,
