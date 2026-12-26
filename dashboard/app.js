@@ -2037,6 +2037,7 @@ const eventsBody = $('#events-body'), eventsStatus = $('#events-status'), events
     composeSending: false,
     pendingUncertainCompose: null,
     replyCommandId: null,
+    replyFrozen: null,
     replySending: false,
     pendingUncertainReply: null,
   };
@@ -2977,6 +2978,13 @@ const eventsBody = $('#events-body'), eventsStatus = $('#events-status'), events
       const latestMsg = mailState.messages.length ? mailState.messages[mailState.messages.length - 1] : null;
       if (latestMsg && typeof latestMsg.id === 'string') replyTo = latestMsg.id;
       to = mailState.selectedThreadPeer || (latestMsg ? (latestMsg.from === mailState.actor ? latestMsg.to : latestMsg.from) : '');
+      // A retry of the same command must repeat the same request: reuse the
+      // target frozen with the command id, not the refreshed thread's tail.
+      const frozen = mailState.replyFrozen;
+      if (frozen && mailState.replyCommandId && frozen.commandId === mailState.replyCommandId && frozen.threadId === threadId) {
+        replyTo = frozen.replyTo;
+        to = frozen.to;
+      }
     } else if (mailState.colony) {
       to = '@colony';
     } else if (mailState.group.size > 0) {
@@ -2998,6 +3006,9 @@ const eventsBody = $('#events-body'), eventsStatus = $('#events-status'), events
       commandId = generateMailCommandId();
       if (isReply) mailState.replyCommandId = commandId;
       else mailState.composeCommandId = commandId;
+    }
+    if (isReply && (!mailState.replyFrozen || mailState.replyFrozen.commandId !== commandId)) {
+      mailState.replyFrozen = { commandId, threadId, replyTo, to };
     }
 
     if (isReply) mailState.replySending = true;
