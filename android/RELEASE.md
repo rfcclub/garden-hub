@@ -1,6 +1,6 @@
 # Android release build (Google Play internal testing)
 
-This app uses **Play App Signing**. Google holds the app signing key; the repository secrets hold only the **upload key**, which can be reset in Play Console if lost. Still keep an offline backup of the upload keystore and its passwords outside GitHub.
+This app uses **Play App Signing**. Google holds the app signing key; the `play-release` environment secrets hold only the **upload key**, which can be reset in Play Console if lost. Still keep an offline backup of the upload keystore and its passwords outside GitHub.
 
 ## 1. Create the upload key (once, on a trusted machine)
 
@@ -17,7 +17,7 @@ Back up `garden-hub-upload.jks` and both passwords offline. Delete `garden-hub-u
 ## 2. Configure GitHub
 
 1. Create a GitHub Environment named `play-release` and restrict deployment branches to `main` only.
-2. Add four secrets (repository or `play-release` environment secrets):
+2. Add four secrets to the `play-release` environment. Do not add them as repository secrets: a workflow on any branch can read repository secrets.
    - `ANDROID_KEYSTORE_BASE64`: contents of `garden-hub-upload.b64`
    - `ANDROID_KEYSTORE_PASSWORD`: keystore password
    - `ANDROID_KEY_ALIAS`: key alias (for example `garden-hub-upload`)
