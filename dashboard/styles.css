@@ -659,7 +659,8 @@ td:first-child { color: var(--muted); }
 .pairing-devices-box h3 { margin: 0 0 6px; font-size: 13px; }
 .pairing-devices { list-style: none; margin: 0; padding: 0; display: grid; gap: 8px; }
 .pairing-device { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 6px; font-size: 12px; }
-.pairing-revoke { min-height: 0; padding: 4px 10px; font-size: 12px; }
+.pairing-device-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.pairing-approval, .pairing-revoke { min-height: 0; padding: 4px 10px; font-size: 12px; }
 @media (max-width: 900px) {
   .pairing-grid { grid-template-columns: 1fr; }
 }

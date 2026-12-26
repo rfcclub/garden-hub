@@ -1339,3 +1339,78 @@ test('CHAT-UI-2: delivery stages say accepted, not delivered; pairing panel show
     dom.window.close();
   }
 });
+
+test('CHAT-UI-277: paired-device list grants/withdraws approval with confirmation, disables in flight, reloads on error, and hides controls on expired/revoked', async () => {
+  const approvalCalls = [];
+  let devices = [
+    { id: 'dev-active', label: 'Pixel', created_at: '2026-12-10T10:00:00.000Z', revoked_at: null, active: true, can_approve: false },
+    { id: 'dev-expired', label: 'OldPhone', created_at: '2026-12-01T10:00:00.000Z', revoked_at: null, active: false, expired: true, can_approve: false },
+    { id: 'dev-revoked', label: 'LostPhone', created_at: '2026-12-02T10:00:00.000Z', revoked_at: '2026-12-05T10:00:00.000Z', active: false, can_approve: false },
+  ];
+  let nextStatus = 200;
+  let releasePost = null;
+  const { dom, doc, errors } = openChatDom((url, options) => {
+    if (url.pathname === '/api/mail/peers') return replyJson({ source: 'available', actor: 'owner', peers: [] });
+    if (url.pathname === '/api/mail/recipients') return replyJson({ source: 'available', actor: 'owner', colony: '@colony', recipients: [], unavailable_states: [] });
+    if (url.pathname === '/api/mail/threads') return replyJson({ source: 'available', actor: 'owner', complete: true, next: null, incomplete_reasons: [], dropped: 0, unavailable_states: [], threads: [] });
+    if (url.pathname === '/api/pairing/devices' && options.method === 'GET') {
+      return replyJson({ source: 'available', devices });
+    }
+    if (url.pathname === '/api/pairing/devices/dev-active/approval' && options.method === 'POST') {
+      const payload = JSON.parse(options.body);
+      approvalCalls.push(payload);
+      const finish = () => {
+        if (nextStatus !== 200) return replyJson({ error: 'device-expired', reason: 'device-expired' }, nextStatus);
+        devices = devices.map((d) => (d.id === 'dev-active' ? { ...d, can_approve: payload.enabled } : d));
+        return replyJson({ source: 'available', device: devices[0] });
+      };
+      if (releasePost) return releasePost.then(finish);
+      return finish();
+    }
+    throw new Error(`Unexpected URL ${url.pathname}`);
+  });
+
+  const confirmAnswers = [];
+  dom.window.confirm = () => confirmAnswers.shift() ?? false;
+
+  try {
+    doc.querySelector('[data-go="mail"]').click();
+    await waitFor(() => doc.querySelectorAll('.pairing-device').length === 3, 'three devices listed');
+    assert.equal(doc.querySelectorAll('.pairing-approval').length, 1, 'only active device gets approval button');
+    assert.match(doc.querySelectorAll('.pairing-device')[0].textContent, /approve off/);
+
+    // Cancelled confirmation sends nothing.
+    confirmAnswers.push(false);
+    doc.querySelector('.pairing-approval').click();
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(approvalCalls.length, 0);
+
+    // Accepted confirmation disables button while request runs, then grants approval.
+    let resolveInFlight;
+    releasePost = new Promise((resolve) => { resolveInFlight = resolve; });
+    confirmAnswers.push(true);
+    const btn = doc.querySelector('.pairing-approval');
+    btn.click();
+    assert.equal(btn.disabled, true, 'button disabled while request runs');
+    resolveInFlight();
+    releasePost = null;
+    await waitFor(() => doc.querySelectorAll('.pairing-device')[0].textContent.includes('may approve'), 'approval granted');
+    assert.deepEqual(approvalCalls, [{ enabled: true }]);
+    assert.equal(doc.querySelector('.pairing-approval').textContent, 'Remove approval');
+
+    // Removing approval runs without confirmation prompt.
+    doc.querySelector('.pairing-approval').click();
+    await waitFor(() => doc.querySelectorAll('.pairing-device')[0].textContent.includes('approve off'), 'approval removed');
+    assert.deepEqual(approvalCalls, [{ enabled: true }, { enabled: false }]);
+
+    // On failure, list reloads real state and status preserves the error message.
+    nextStatus = 409;
+    confirmAnswers.push(true);
+    doc.querySelector('.pairing-approval').click();
+    await waitFor(() => doc.getElementById('pairing-devices-status').textContent.includes('device-expired'), 'error kept after reload');
+    assert.match(doc.querySelectorAll('.pairing-device')[0].textContent, /approve off/);
+    assert.equal(errors.length, 0);
+  } finally {
+    dom.window.close();
+  }
+});
