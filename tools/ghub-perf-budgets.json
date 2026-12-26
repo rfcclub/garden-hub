@@ -1,0 +1,31 @@
+{
+  "rule": "Set from the first run (see docs/testing.md): bytes = 1.1 x measured, milliseconds = 4 x measured, at least 10. Tighten by hand when a change earns it.",
+  "budgets": {
+    "small.mail_threads.p50_ms": 10,
+    "small.mail_threads.p95_ms": 11,
+    "small.mail_threads.bytes": 5223,
+    "small.status.p50_ms": 10,
+    "small.status.p95_ms": 10,
+    "small.status.bytes": 1470,
+    "small.approvals.p50_ms": 10,
+    "small.approvals.p95_ms": 10,
+    "small.approvals.bytes": 2203,
+    "small.floor_redraw.p50_ms": 556,
+    "small.floor_redraw.p95_ms": 897,
+    "small.chat_redraw.p50_ms": 270,
+    "small.chat_redraw.p95_ms": 601,
+    "large.mail_threads.p50_ms": 66,
+    "large.mail_threads.p95_ms": 73,
+    "large.mail_threads.bytes": 10450,
+    "large.status.p50_ms": 10,
+    "large.status.p95_ms": 10,
+    "large.status.bytes": 7895,
+    "large.approvals.p50_ms": 10,
+    "large.approvals.p95_ms": 10,
+    "large.approvals.bytes": 21063,
+    "large.floor_redraw.p50_ms": 855,
+    "large.floor_redraw.p95_ms": 862,
+    "large.chat_redraw.p50_ms": 1684,
+    "large.chat_redraw.p95_ms": 1923
+  }
+}
