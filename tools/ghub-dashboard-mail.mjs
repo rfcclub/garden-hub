@@ -185,6 +185,16 @@ function meshMessageId(prefix, conversationId, suffix) {
   return SAFE_ID_PATTERN.test(id) && !id.includes('..') ? id : null;
 }
 
+// A reply can reach the hub twice: once from the recorded events of the sent
+// message's conversation, once as a copy in the inbox under another
+// conversation id. Both carry the same text and answer the same message, so
+// the second one is the same reply and is not recorded again.
+function findSameReply(store, replyTo, body) {
+  if (typeof replyTo !== 'string' || replyTo === '') return null;
+  const { messages } = store.listMessages();
+  return messages.find((m) => m.replyTo === replyTo && m.body === body) ?? null;
+}
+
 function computePayloadHash({ to, body, threadId, replyTo }) {
   return createHash('sha256')
     .update(JSON.stringify({
@@ -802,10 +812,16 @@ export function createDashboardMail({
         }
         const origin = typeof item.replyTo === 'string' ? origins.get(item.replyTo) ?? null : null;
         try {
+          const clipped = body.slice(0, MAX_BODY_CHARS);
+          if (origin && findSameReply(store, origin.messageId, clipped)) {
+            // Already recorded from the conversation's own events: skip the copy.
+            if (shouldAdvanceInboxCursor(1, 0) === 1 && item.cursor > nextCursor) nextCursor = item.cursor;
+            continue;
+          }
           const result = store.recordInbound({
             id,
             from,
-            body: body.slice(0, MAX_BODY_CHARS),
+            body: clipped,
             ...(origin && origin.threadId ? { threadId: origin.threadId } : {}),
             ...(origin ? { replyTo: origin.messageId } : {}),
             ...(typeof item.createdAt === 'string' && item.createdAt !== '' ? { createdAt: item.createdAt } : {}),
@@ -911,6 +927,12 @@ export function createDashboardMail({
           if (replyId === null) continue;
           const replyFrom = typeof entry.mesh_id === 'string' && MESH_ID_PATTERN.test(entry.mesh_id) ? entry.mesh_id : entry.to;
           try {
+            const sameReply = findSameReply(store, messageId, reply.content.slice(0, MAX_BODY_CHARS));
+            if (sameReply && sameReply.id !== replyId) {
+              // The inbox already delivered this reply: keep that record.
+              replyIds.push(sameReply.id);
+              continue;
+            }
             store.recordInbound({
               id: replyId,
               from: replyFrom,

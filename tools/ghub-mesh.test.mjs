@@ -509,6 +509,40 @@ test('MESH-9: two replies recorded in one Mesh conversation are both kept', asyn
   }
 });
 
+test('MESH-266: a reply seen in both conversation events and the inbox is shown once', async () => {
+  for (const inboxFirst of [false, true]) {
+    const dir = makeTempDir();
+    try {
+      const mesh = fakeMesh();
+      const transport = createMeshTransport({ fetchImpl: mesh.fetchImpl, now: () => Date.parse('2026-12-10T10:00:00.000Z') });
+      const mail = createDashboardMail({
+        mailDir: dir, actor: 'owner', peers: ['codex-codex-9f8e7d6c@nams-mac'], meshTransport: transport,
+        now: () => new Date('2026-12-10T10:00:00.000Z'),
+      });
+      const sent = await mail.sendMessage({ commandId: `cmd-266-${inboxFirst}`, to: 'codex-codex-9f8e7d6c@nams-mac', body: 'question' });
+      const conversationId = sent.outcome.conversation_id;
+      const events = [
+        { sequence: 1, type: 'accepted', createdAt: '2026-12-10T10:00:00.000Z' },
+        { sequence: 2, type: 'replied', content: 'the answer', createdAt: '2026-12-10T10:02:00.000Z' },
+      ];
+      const copy = {
+        cursor: 3, conversationId: 'conv-other',
+        content: `[mesh reply from codex-codex-9f8e7d6c@nams-mac re conversation_id=${conversationId}]\nthe answer`,
+        createdAt: '2026-12-10T10:02:00.000Z',
+      };
+      if (inboxFirst) mesh.state.inbox.push(copy); else mesh.state.conversations[conversationId] = events;
+      await mail.syncMesh({ waitMs: 20 });
+      if (inboxFirst) mesh.state.conversations[conversationId] = events; else mesh.state.inbox.push(copy);
+      await mail.syncMesh({ waitMs: 20 });
+      const answers = mail.getThreadHistory(sent.outcome.thread_id).messages.filter((m) => m.body === 'the answer');
+      assert.equal(answers.length, 1);
+      assert.equal(answers[0].reply_to, sent.outcome.message_id);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});
+
 test('MESH-10: the inbox cursor skips an unrecordable frame but never past an item that failed to record', async () => {
   const dir = makeTempDir();
   try {
