@@ -899,6 +899,76 @@ test('MAIL-UI-4: response lost AFTER write reconciles via GET /api/mail/commands
   }
 });
 
+test('MAIL-UI-5 (#270): reply retry after a lost response keeps its frozen target and is stored once', async () => {
+  const stored = [];
+  const posts = [];
+  let serverUp = true;
+  const msg = (id, from, to, body) => ({
+    id, thread_id: 'thr-1', from, to, body,
+    created_at: '2026-12-10T10:10:00.000Z',
+    delivery: { state: 'queued', provenance: 'mail-store', observed_at: '2026-12-10T10:10:00.000Z' },
+  });
+  stored.push(msg('msg-1', 'codex', 'owner', 'Hello'));
+  const page = { source: 'available', actor: 'owner', next: null, complete: true, incomplete_reasons: [], dropped: 0, unavailable_states: ['delivered', 'answered'] };
+
+  const { dom, doc, errors } = openMailDom((url, options) => {
+    if (url.pathname === '/api/mail/peers') return replyJson({ source: 'available', actor: 'owner', peers: ['codex'] });
+    if (url.pathname === '/api/mail/threads') {
+      return replyJson({ ...page, threads: [{ thread_id: 'thr-1', peer: 'codex', message_count: stored.length, latest_at: '2026-12-10T10:10:00.000Z', latest_message: stored[stored.length - 1] }] });
+    }
+    if (url.pathname === '/api/mail/threads/thr-1') return replyJson({ ...page, thread_id: 'thr-1', messages: stored.slice() });
+    if (url.pathname === '/api/mail/messages' && options.method === 'POST') {
+      const payload = JSON.parse(options.body);
+      posts.push(payload);
+      const same = stored.find((m) => m.command_id === payload.commandId);
+      if (!same) {
+        const m = msg(`msg-${stored.length + 1}`, 'owner', 'codex', payload.body);
+        m.command_id = payload.commandId;
+        m.reply_to = payload.replyTo;
+        stored.push(m);
+        m.target = payload.replyTo;
+      } else if (same.reply_to !== payload.replyTo) {
+        return replyJson({ error: 'command-id-conflict' }, 409);
+      }
+      if (!serverUp || posts.length === 1) throw new Error('response lost');
+      const m = stored.find((x) => x.command_id === payload.commandId);
+      return replyJson({ source: 'available', receipt: { id: 'rcpt-1', command_id: payload.commandId, type: 'mail-send', outcome: { message_id: m.id, thread_id: 'thr-1', to: 'codex', status: 'queued' }, recorded_at: '2026-12-10T10:10:00.000Z', duplicate: posts.length > 1 } });
+    }
+    if (url.pathname.startsWith('/api/mail/commands/')) throw new Error('server unreachable');
+    throw new Error(`Unexpected URL ${url.pathname}`);
+  });
+
+  try {
+    doc.querySelector('[data-go="mail"]').click();
+    await waitFor(() => doc.querySelectorAll('.mail-thread-item').length === 1, 'threads');
+    doc.querySelector('.mail-thread-item').click();
+    await waitFor(() => doc.getElementById('mail-thread-messages').textContent.includes('Hello'), 'history');
+
+    const bodyEl = doc.getElementById('mail-reply-body');
+    bodyEl.value = 'My reply';
+    const submit = () => doc.getElementById('mail-reply-form').dispatchEvent(new dom.window.Event('submit', { bubbles: true, cancelable: true }));
+    submit();
+    await waitFor(() => /remains uncertain/i.test(doc.getElementById('mail-reply-status').textContent), 'uncertain');
+    await waitFor(() => !doc.getElementById('mail-reply-submit').disabled, 'send finished');
+
+    // Refresh shows the committed message as the new thread tail.
+    doc.getElementById('mail-refresh').click();
+    await waitFor(() => doc.getElementById('mail-thread-messages').textContent.includes('My reply'), 'refreshed');
+
+    serverUp = true;
+    submit();
+    await waitFor(() => posts.length === 2, 'retry posted');
+    await waitFor(() => /Already queued/.test(doc.getElementById('mail-reply-status').textContent), 'retry accepted');
+
+    assert.equal(posts[1].commandId, posts[0].commandId);
+    assert.equal(posts[1].replyTo, posts[0].replyTo, 'retry repeats the original reply target');
+    assert.equal(stored.filter((m) => m.body === 'My reply').length, 1, 'stored exactly once');
+    assert.equal(errors.length, 0);
+  } finally {
+    dom.window.close();
+  }
+});
+
 // ---------------------------------------------------------------------------
 // 7. Real headless Chrome CDP phone-viewport walkthrough (390x844)
 // ---------------------------------------------------------------------------
