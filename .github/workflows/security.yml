@@ -102,22 +102,23 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-      - name: Create the bad sample outside the workspace
+      - name: Create the bad sample at run time
         run: |
-          mkdir -p "$RUNNER_TEMP/bad-js"
-          cat > "$RUNNER_TEMP/bad-js/bad.js" <<'EOF'
+          mkdir -p control-sample
+          cat > control-sample/bad.js <<'EOF'
           const http = require("http");
           const cp = require("child_process");
+          const url = require("url");
           http.createServer((req, res) => {
-            const url = new URL(req.url, "http://x");
-            cp.execSync("ls " + url.searchParams.get("dir"));
-            res.end(eval(url.searchParams.get("code")));
+            const query = url.parse(req.url, true).query;
+            cp.execSync("ls " + query.dir);
+            res.end(eval(query.code));
           }).listen(0);
           EOF
       - uses: github/codeql-action/init@107d1bed955603d0450c957e04541fd3660ec063 # v3
         with:
           languages: javascript-typescript
-          source-root: ${{ runner.temp }}/bad-js
+          source-root: control-sample
           build-mode: none
       - uses: github/codeql-action/analyze@107d1bed955603d0450c957e04541fd3660ec063 # v3
         with:
