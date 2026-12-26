@@ -2785,6 +2785,8 @@ const eventsBody = $('#events-body'), eventsStatus = $('#events-status'), events
   // it for its own token kept in the operating system's secure storage. The hub
   // stores only digests, each device can be revoked, wrong codes are rate
   // limited, and there are no accounts, logins or passwords.
+  const pairingPendingApproval = new Set();
+
   function renderPairingDevices(devices) {
     if (!pairingDevices || !pairingDevicesStatus) return;
     pairingDevices.replaceChildren();
@@ -2797,17 +2799,28 @@ const eventsBody = $('#events-body'), eventsStatus = $('#events-status'), events
     for (const device of list) {
       const item = element('li', undefined, 'pairing-device');
       const active = device.active === true;
+      const canApprove = device.can_approve === true;
       const label = typeof device.label === 'string' && device.label ? device.label : device.id;
       const created = formatTime(device.created_at) || 'unknown';
       const status = device.revoked_at ? `revoked ${formatTime(device.revoked_at) || ''}` : active ? 'active' : 'expired';
+      const approvalText = canApprove ? 'may approve' : 'approve off';
       item.append(
-        element('span', `${label} · ${status} · paired ${created}`, 'pairing-device-detail'),
+        element('span', `${label} · ${status} · ${approvalText} · paired ${created}`, 'pairing-device-detail'),
       );
       if (!device.revoked_at) {
+        const actions = element('div', undefined, 'pairing-device-actions');
+        if (active) {
+          const toggle = element('button', canApprove ? 'Remove approval' : 'Grant approval', 'secondary-button pairing-approval');
+          toggle.type = 'button';
+          toggle.disabled = pairingPendingApproval.has(device.id);
+          toggle.addEventListener('click', () => { void setPairingDeviceApproval(device.id, label, !canApprove, toggle); });
+          actions.append(toggle);
+        }
         const revoke = element('button', 'Revoke', 'secondary-button pairing-revoke');
         revoke.type = 'button';
         revoke.addEventListener('click', () => { void revokePairingDevice(device.id); });
-        item.append(revoke);
+        actions.append(revoke);
+        item.append(actions);
       }
       pairingDevices.append(item);
     }
@@ -2866,6 +2879,32 @@ const eventsBody = $('#events-body'), eventsStatus = $('#events-status'), events
       await loadPairingDevices();
     } catch {
       if (pairingStatus) pairingStatus.textContent = 'Pairing code is unavailable (could not reach server).';
+    }
+  }
+
+  async function setPairingDeviceApproval(deviceId, label, enabled, button) {
+    if (typeof deviceId !== 'string' || deviceId === '' || pairingPendingApproval.has(deviceId)) return;
+    if (enabled) {
+      const confirmed = window.confirm(`Allow "${label}" to approve waiting issues?`);
+      if (!confirmed) return;
+    }
+    pairingPendingApproval.add(deviceId);
+    if (button) button.disabled = true;
+    let errorMessage = '';
+    try {
+      const res = await mailFetch(`/api/pairing/devices/${encodeURIComponent(deviceId)}/approval`, {
+        method: 'POST',
+        jsonBody: { enabled },
+      });
+      if (!res.ok) {
+        errorMessage = mailErrorMessage(res.status, res.body);
+      }
+    } catch {
+      errorMessage = 'Approval update failed (could not reach server).';
+    } finally {
+      pairingPendingApproval.delete(deviceId);
+      await loadPairingDevices();
+      if (errorMessage && pairingDevicesStatus) pairingDevicesStatus.textContent = errorMessage;
     }
   }
 

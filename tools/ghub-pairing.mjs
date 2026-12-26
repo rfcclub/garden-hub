@@ -299,6 +299,8 @@ export function createPairingStore({
       const device = state.devices[deviceId];
       if (!plainObject(device)) return { ok: false, status: 404, reason: 'device-not-found' };
       if (device.revokedAt) return { ok: false, status: 409, reason: 'device-revoked' };
+      const expired = device.expiresAt ? nowMs() >= Date.parse(device.expiresAt) : false;
+      if (expired) return { ok: false, status: 409, reason: 'device-expired' };
       device.canApprove = enabled;
       save(state);
       return { ok: true, status: 200, device: deviceView(device) };

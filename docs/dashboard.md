@@ -492,6 +492,24 @@ revoked or expired device token is refused. Pairing is off unless a store
 directory is configured (`pairingDir` / `GHUB_PAIRING_DIR`; default
 `<mailDir>/pairing`).
 
+**Approval permission.** Each paired device starts with `can_approve: false`.
+In the paired-device list (`#pairing-panel`), the operator can grant or remove
+approval permission for active devices only; granting asks for confirmation,
+disables the button while the request runs, and reloads the list on completion
+or failure. Expired and revoked devices cannot be granted approval (enforced by
+the hub with `409 device-expired` / `409 device-revoked`). No approval control
+is added to the floor view.
+
+**Device address in the pairing QR (`deviceAddress`).** Optional startup-only
+configuration field in the dashboard config file (never read from requests).
+It must use `https:` (`http:` is allowed only for loopback); an invalid value
+stops startup. When configured, `POST /api/pairing/code` puts that address in
+the QR payload. If the payload exceeds the maximum QR size, it returns the bare
+code (`hub_address: null`) and never falls back to the dashboard's own origin.
+Deployments exposing a separate `deviceAddress` must serve only the device
+routes on that address (keep owner routes such as `/api/pairing/devices*` off
+it) and ensure forwarded `Host` and `Origin` headers match.
+
 **Who may use chat.** A paired device presents its own bearer token; a native
 client sends no browser `Origin`, so a valid device token is accepted without
 one, and a foreign `Origin` is refused for every request. The web view reached

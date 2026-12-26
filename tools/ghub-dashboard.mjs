@@ -479,6 +479,24 @@ function intentPath(value) {
   return value;
 }
 
+function isLoopbackDeviceHost(hostname) {
+  const lower = hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  return lower === 'localhost' || lower.endsWith('.localhost') || lower === '::1' ||
+    /^127\./.test(lower) || /^::ffff:127\./.test(lower);
+}
+
+function validateDeviceAddress(value) {
+  if (value === undefined || value === null) return null;
+  if (typeof value !== 'string') fail('deviceAddress must be a string');
+  const normalized = normalizeHubAddress(value);
+  if (!normalized.ok) fail('deviceAddress must be a valid https URL (or http loopback URL)');
+  const parsed = new URL(normalized.url);
+  if (parsed.protocol !== 'https:' && !isLoopbackDeviceHost(parsed.hostname)) {
+    fail('deviceAddress must use https (http is allowed only for loopback)');
+  }
+  return normalized.url;
+}
+
 // Returns a plain, validated configuration object.
 export function normalizeConfig(raw) {
   if (raw === undefined || raw === null) {
@@ -499,6 +517,7 @@ export function normalizeConfig(raw) {
       mailActor: undefined,
       mailPeers: [],
       pairingDir: undefined,
+      deviceAddress: null,
       chatNoTokenWeb: true,
       meshUrl: undefined,
       meshIdentityUrl: undefined,
@@ -537,6 +556,7 @@ export function normalizeConfig(raw) {
     mailActor: validateOptionalNonEmptyString(raw.mailActor, 'mailActor'),
     mailPeers: stringList(raw.mailPeers, 'mailPeers'),
     pairingDir: validateOptionalNonEmptyString(raw.pairingDir, 'pairingDir'),
+    deviceAddress: validateDeviceAddress(raw.deviceAddress),
     chatNoTokenWeb: chatNoTokenWeb(raw.chatNoTokenWeb),
     meshUrl: validateOptionalNonEmptyString(raw.meshUrl, 'meshUrl'),
     meshIdentityUrl: validateOptionalNonEmptyString(raw.meshIdentityUrl, 'meshIdentityUrl'),
@@ -614,6 +634,7 @@ function compileConfig(raw) {
     mailActor: config.mailActor,
     mailPeers: config.mailPeers,
     pairingDir: config.pairingDir,
+    deviceAddress: config.deviceAddress,
     chatNoTokenWeb: config.chatNoTokenWeb,
     meshUrl: config.meshUrl,
     meshIdentityUrl: config.meshIdentityUrl,
@@ -1934,9 +1955,11 @@ export function createDashboardServer(options = {}) {
       const owner = ownerRequest(req);
       if (!owner.ok) return json(res, owner.status, { error: 'Unauthorized', reason: owner.reason });
       try {
-        // The owner reached the hub at this origin, so a phone on the same
-        // network can too. An address the client rule would refuse is left out.
-        const address = normalizeHubAddress(originHeader);
+        // When deviceAddress is configured at startup, always use it for the QR;
+        // if it overflows QR size, fall back to the bare code and never to originHeader.
+        const address = config.deviceAddress
+          ? { ok: true, url: config.deviceAddress }
+          : normalizeHubAddress(originHeader);
         const issued = await pairing.issueCode({ hubAddress: address.ok ? address.url : null });
         // A payload too long for the largest QR falls back to the bare code.
         const carriesAddress = address.ok && qrSvg(issued.qr) !== null;

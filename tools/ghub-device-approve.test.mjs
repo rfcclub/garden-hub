@@ -8,7 +8,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { JSDOM, VirtualConsole } from 'jsdom';
 
-import { createDashboardServer } from './ghub-dashboard.mjs';
+import { createDashboardServer, normalizeConfig } from './ghub-dashboard.mjs';
 import { createPairingStore } from './ghub-pairing.mjs';
 import { approvalAdmitted, deviceMayApprove } from './ghub-device-approve-rules.ts';
 import { approvalTransportAllowed, proxyAllows } from './ghub-client-rules.ts';
@@ -247,4 +247,73 @@ test('DEVICE-APPROVE-UI-1 the page shows titles as text, approves one request pe
   } finally {
     dom.window.close();
   }
+});
+
+test('DEVICE-APPROVE-277 expired device cannot be granted approval, and deviceAddress config controls pairing QR without origin fallback', async t => {
+  // Expired device is rejected server-side with 409 device-expired.
+  const dir = mkdtempSync(join(tmpdir(), 'ghub-277-expired-'));
+  let now = Date.parse('2026-06-01T00:00:00Z');
+  const store = createPairingStore({ dir, now: () => new Date(now), tokenTtlSeconds: 60 });
+  const { code } = await store.issueCode();
+  const redeemed = await store.redeem({ code, label: 'ExpiringPhone' });
+  assert.equal(redeemed.ok, true);
+  now += 61_000;
+  const expiredRes = await store.setApproval(redeemed.device.id, true);
+  assert.equal(expiredRes.ok, false);
+  assert.equal(expiredRes.status, 409);
+  assert.equal(expiredRes.reason, 'device-expired');
+
+  // deviceAddress config validation: https or http loopback only; fail otherwise.
+  assert.equal(normalizeConfig({ deviceAddress: 'https://devices.example.com/' }).deviceAddress, 'https://devices.example.com');
+  assert.equal(normalizeConfig({ deviceAddress: 'http://127.0.0.1:47820/' }).deviceAddress, 'http://127.0.0.1:47820');
+  assert.equal(normalizeConfig({ deviceAddress: 'http://[::1]:47820/' }).deviceAddress, 'http://[::1]:47820');
+  for (const bad of ['http://devices.example.com', 'http://192.168.1.10:47820', 'http://100.64.0.1:47820', 'https://u:p@devices.example.com', 'https://devices.example.com/?x=1', 'ftp://devices.example.com', 'not-a-url', 123]) {
+    assert.throws(() => normalizeConfig({ deviceAddress: bad }), String(bad));
+  }
+
+  // POST /api/pairing/code uses configured deviceAddress (not request Origin).
+  const dir2 = mkdtempSync(join(tmpdir(), 'ghub-277-qr-'));
+  const owner = 'owner-token-owner-token-owner-token-0001';
+  const server = createDashboardServer({
+    config: { repositories: [repo], approvalLabels: labels, deviceAddress: 'https://devices.example.com' },
+    sessionToken: owner,
+    pairingDir: dir2,
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const origin = 'http://127.0.0.1:' + server.address().port;
+  const qrRes = await fetch(origin + '/api/pairing/code', {
+    method: 'POST',
+    headers: { origin, authorization: 'Bearer ' + owner, 'content-type': 'application/json' },
+    body: '{}',
+  });
+  assert.equal(qrRes.status, 200);
+  const qrBody = await qrRes.json();
+  assert.equal(qrBody.hub_address, 'https://devices.example.com');
+  assert.equal(qrBody.qr, `ghub:pair:${qrBody.code}@https://devices.example.com`);
+  assert.ok(qrBody.qr_svg.startsWith('<svg'));
+
+  // Configured deviceAddress that overflows QR falls back to bare code, never to request Origin.
+  const longAddress = `https://${'a'.repeat(110)}.example.com`;
+  const dir3 = mkdtempSync(join(tmpdir(), 'ghub-277-qr-overflow-'));
+  const overflowServer = createDashboardServer({
+    config: { repositories: [repo], approvalLabels: labels, deviceAddress: longAddress },
+    sessionToken: owner,
+    pairingDir: dir3,
+  });
+  overflowServer.listen(0, '127.0.0.1');
+  await once(overflowServer, 'listening');
+  t.after(() => new Promise(resolve => overflowServer.close(resolve)));
+  const overflowOrigin = 'http://127.0.0.1:' + overflowServer.address().port;
+  const overflowRes = await fetch(overflowOrigin + '/api/pairing/code', {
+    method: 'POST',
+    headers: { origin: overflowOrigin, authorization: 'Bearer ' + owner, 'content-type': 'application/json' },
+    body: '{}',
+  });
+  assert.equal(overflowRes.status, 200);
+  const overflowBody = await overflowRes.json();
+  assert.equal(overflowBody.hub_address, null);
+  assert.equal(overflowBody.qr, `ghub:pair:${overflowBody.code}`);
+  assert.ok(!overflowBody.qr.includes('127.0.0.1'), 'must never fall back to dashboard origin');
 });
