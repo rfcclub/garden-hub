@@ -265,7 +265,10 @@ class DeviceBridge(
             val defaultPort = if (scheme == "https") 443 else 80
             val portPart = if (port == -1 || port == defaultPort) "" else ":$port"
             val path = (uri.normalize().rawPath ?: "").trimEnd('/')
-            return "$scheme://$host$portPart$path"
+            // java.net.URI keeps the brackets on an IPv6 host's literal form
+            // only in rawAuthority; add them back so the URL stays valid.
+            val urlHost = if (host.contains(':') && !host.startsWith("[")) "[$host]" else host
+            return "$scheme://$urlHost$portPart$path"
         }
 
         /**

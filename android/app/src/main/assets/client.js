@@ -526,7 +526,7 @@
   const hubYes = $('#hub-confirm-yes');
   if (hubYes) hubYes.addEventListener('click', () => { void confirmHub(); });
   const hubNo = $('#hub-confirm-no');
-  if (hubNo) hubNo.addEventListener('click', () => { hideConfirm(); setStatus('#pairing-status', 'Cancelled. Nothing was sent.'); });
+  if (hubNo) hubNo.addEventListener('click', () => { const kind = state.pendingHub && state.pendingHub.kind; hideConfirm(); setStatus(kind === 'pair' ? '#pairing-status' : '#hub-status', 'Cancelled. Nothing was sent.'); });
   const unpairButton = $('#unpair');
   if (unpairButton) unpairButton.addEventListener('click', () => { void unpair(); });
 
