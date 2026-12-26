@@ -39,7 +39,7 @@ class DeviceBridgeRulesTest {
         assertNull(DeviceBridge.normalizeHubAddress("http://100.128.0.1"))
         assertNull(DeviceBridge.normalizeHubAddress("ftp://127.0.0.1:47820"))
         assertNull(DeviceBridge.normalizeHubAddress("javascript:alert(1)"))
-        assertNull(DeviceBridge.normalizeHubAddress("https://user:pass@hub.example.com"))
+        assertNull(DeviceBridge.normalizeHubAddress("https://user:pass" + "@hub.example.com"))
         assertNull(DeviceBridge.normalizeHubAddress("http://127.0.0.1:47820/?a=1"))
         assertNull(DeviceBridge.normalizeHubAddress("http://127.0.0.1:47820/?"))
         assertNull(DeviceBridge.normalizeHubAddress("http://127.0.0.1:47820/#frag"))

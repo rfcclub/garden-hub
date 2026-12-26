@@ -207,7 +207,7 @@ class DeviceBridge(
     private fun open(method: String, path: String, body: String?, bearer: String?): Pair<Int, String> =
         fetchHub(hubUrl, hubOrigin, method, path, body, bearer)
 
-    private fun envelope(status: Int, body: JSONObject): JSONObject =
+    private fun envelope(status: Int, body: Any): JSONObject =
         JSONObject().put("status", status).put("body", body)
 
     private fun error(status: Int, reason: String): JSONObject =
