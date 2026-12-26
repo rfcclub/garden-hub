@@ -27,12 +27,13 @@
 // bodies never enter receipts, the ledger, the audit log or events.
 
 import { createHash, randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { createStore } from './ghub-mcp-store.mjs';
+import { createStore, writeDurableJsonAtomically } from './ghub-mcp-store.mjs';
 import { assertCommandId, receiptFor, TransportHostError } from './ghub-transport-host.mjs';
 import { deliveryLevel, fanoutCommand, fanoutCount } from './ghub-chat-rules.ts';
 import { MeshTransportError, meshStageName } from './ghub-mesh-transport.mjs';
+import { shouldAdvanceInboxCursor, shouldClaimReplied, shouldRetryConversation } from './ghub-mesh-sync-rules.ts';
 
 const LEDGER_FILE = 'owner-mail-receipts.json';
 const LEDGER_VERSION = 1;
@@ -73,11 +74,8 @@ function ensureDir(dir) {
   mkdirSync(dir, { recursive: true, mode: 0o700 });
 }
 
-function writeJsonAtomically(path, value) {
-  const temporary = `${path}.${randomUUID()}.tmp`;
-  writeFileSync(temporary, `${JSON.stringify(value)}\n`, { encoding: 'utf8', flag: 'wx', mode: 0o600 });
-  renameSync(temporary, path);
-}
+// Durable atomic write is shared with ghub-mcp-store.mjs so mail records and
+// state commits use the same fsync (file + parent dir) barrier.
 
 function assertSafeId(value, field, reason) {
   if (typeof value !== 'string' || !SAFE_ID_PATTERN.test(value) || value.includes('..')) {
@@ -240,7 +238,9 @@ export function createDashboardMail({
   retentionDays = DEFAULT_RETENTION_DAYS,
   maxStoredMessages = DEFAULT_MAX_STORED_MESSAGES,
   now = () => new Date(),
+  fileOps = null,
 } = {}) {
+  const writeJsonAtomically = (path, value) => writeDurableJsonAtomically(path, value, fileOps ?? undefined);
   const normalizedActor = typeof actor === 'string' ? actor.trim() : '';
   if (normalizedActor === '') {
     throw new Error('actor must be a non-empty string');
@@ -317,7 +317,7 @@ export function createDashboardMail({
   function storeFor(peerSet) {
     const key = [...peerSet].sort().join('\u0000');
     if (cachedStore && key === cachedPeerKey) return cachedStore;
-    cachedStore = createStore({ root: normalizedMailDir, actor: normalizedActor, peers: [...peerSet], now });
+    cachedStore = createStore({ root: normalizedMailDir, actor: normalizedActor, peers: [...peerSet], now, fileOps });
     cachedPeerKey = key;
     return cachedStore;
   }
@@ -436,6 +436,7 @@ export function createDashboardMail({
       conversation_id: entry.conversation_id,
       ...(typeof entry.mesh_id === 'string' && entry.mesh_id !== '' ? { mesh_id: entry.mesh_id } : {}),
       ...(typeof entry.reply_message_id === 'string' ? { reply_message_id: entry.reply_message_id } : {}),
+      ...(entry.reply_pending === true ? { reply_pending: true } : {}),
     };
   }
 
@@ -521,6 +522,7 @@ export function createDashboardMail({
           accepted_at: at,
           observed_at: at,
           events: ['accepted'],
+          stage_pending: true,
         };
         if (outcome.mesh_id) state.addresses[to] = outcome.mesh_id;
       } else {
@@ -586,6 +588,7 @@ export function createDashboardMail({
     }
 
     let inbound = 0;
+    let inboundFailed = 0;
     let cursor = state.inbox_cursor;
     for (const item of list) {
       if (!item || typeof item !== 'object') continue;
@@ -595,11 +598,11 @@ export function createDashboardMail({
       // An item that can never be recorded is skipped, and the cursor moves
       // past it so one malformed frame cannot stall the inbox forever.
       if (!MESH_ID_PATTERN.test(from) || body === '') {
-        if (item.cursor > cursor) cursor = item.cursor;
+        if (shouldAdvanceInboxCursor(0, 1) === 1 && item.cursor > cursor) cursor = item.cursor;
         continue;
       }
       if (typeof item.conversationId !== 'string' || item.conversationId === '') {
-        if (item.cursor > cursor) cursor = item.cursor;
+        if (shouldAdvanceInboxCursor(0, 1) === 1 && item.cursor > cursor) cursor = item.cursor;
         continue;
       }
       // One conversation can carry several inbound messages: the id carries
@@ -607,7 +610,7 @@ export function createDashboardMail({
       // is its own record and never collides with the first.
       const id = meshMessageId('mesh', item.conversationId, String(item.cursor));
       if (id === null) {
-        if (item.cursor > cursor) cursor = item.cursor;
+        if (shouldAdvanceInboxCursor(0, 1) === 1 && item.cursor > cursor) cursor = item.cursor;
         continue;
       }
       const origin = typeof item.replyTo === 'string' ? origins.get(item.replyTo) ?? null : null;
@@ -628,27 +631,51 @@ export function createDashboardMail({
           ...(typeof item.replyTo === 'string' && item.replyTo !== '' ? { reply_to: item.replyTo } : {}),
           received_at: typeof item.createdAt === 'string' && item.createdAt !== '' ? item.createdAt : clockIso(),
         };
-        if (item.cursor > cursor) cursor = item.cursor;
+        if (shouldAdvanceInboxCursor(1, 0) === 1 && item.cursor > cursor) cursor = item.cursor;
       } catch {
-        // The store could not record this item: stop here and leave the
-        // cursor before it, so the next sync retries it instead of losing its
-        // text permanently.
+        // The store could not durably record this item: stop here and leave
+        // the cursor before it so the next sync retries it.
+        if (shouldAdvanceInboxCursor(0, 0) === 0) inboundFailed += 1;
         break;
       }
     }
     state.inbox_cursor = cursor;
     saveMeshState(state);
 
-    // Re-read the recorded events of the most recent tracked conversations.
-    const tracked = Object.entries(state.messages)
+    // Always retry conversations with interrupted stage refresh or failed reply
+    // writes ahead of (and in addition to) the most recent MAX_MESH_TRACKED window.
+    const allTracked = Object.entries(state.messages)
       .filter(([, entry]) => entry && typeof entry.conversation_id === 'string' && entry.conversation_id !== '')
-      .sort((left, right) => String(right[1].accepted_at ?? '').localeCompare(String(left[1].accepted_at ?? '')))
-      .slice(0, MAX_MESH_TRACKED);
+      .sort((left, right) => String(right[1].accepted_at ?? '').localeCompare(String(left[1].accepted_at ?? '')));
+    const recentKeys = new Set(allTracked.slice(0, MAX_MESH_TRACKED).map(([messageId]) => messageId));
+    const retryEntries = [];
+    const recentEntries = [];
+    for (const pair of allTracked) {
+      const [messageId, entry] = pair;
+      const stagePending = entry.stage_pending === true ? 1 : 0;
+      const replyPending = entry.reply_pending === true ? 1 : 0;
+      const inRecent = recentKeys.has(messageId) ? 1 : 0;
+      if (shouldRetryConversation(stagePending, replyPending, inRecent) !== 1) continue;
+      if (stagePending || replyPending) retryEntries.push(pair);
+      else recentEntries.push(pair);
+    }
+    const tracked = [...retryEntries, ...recentEntries];
+    let replyFailed = 0;
+    let stageFailed = 0;
     for (const [messageId, trackedEntry] of tracked) {
       let stage;
       try {
         stage = await meshTransport.stageFor(trackedEntry.conversation_id, { accepted: true });
       } catch {
+        stageFailed += 1;
+        if (trackedEntry.stage_pending !== true) {
+          state = loadMeshState();
+          const entry = state.messages[messageId];
+          if (entry && entry.conversation_id === trackedEntry.conversation_id && entry.stage_pending !== true) {
+            entry.stage_pending = true;
+            saveMeshState(state);
+          }
+        }
         continue;
       }
       if (!stage || typeof stage !== 'object') continue;
@@ -657,7 +684,7 @@ export function createDashboardMail({
       state = loadMeshState();
       const entry = state.messages[messageId];
       if (!entry || entry.conversation_id !== trackedEntry.conversation_id) continue;
-      entry.events = Array.isArray(stage.events) ? [...stage.events] : ['accepted'];
+      const remoteEvents = Array.isArray(stage.events) ? [...stage.events] : ['accepted'];
       if (typeof stage.observed_at === 'string' && stage.observed_at !== '') entry.observed_at = stage.observed_at;
       // Recorded replies are stored as messages in the mail store, never in
       // the Mesh state file; only their ids are kept here. One conversation
@@ -670,6 +697,7 @@ export function createDashboardMail({
           ? [stage.reply]
           : []);
       const replyIds = [];
+      let failedForConversation = 0;
       for (const reply of recorded) {
         if (!reply || typeof reply.content !== 'string' || reply.content === '') continue;
         // A reply's identity: its recorded sequence when the conversation
@@ -702,11 +730,26 @@ export function createDashboardMail({
             received_at: typeof reply.at === 'string' && reply.at !== '' ? reply.at : clockIso(),
           };
         } catch {
-          // The reply text could not be recorded; the stage still reflects
-          // the recorded event.
+          failedForConversation += 1;
+          replyFailed += 1;
         }
       }
       if (replyIds.length > 0) entry.reply_message_id = replyIds[replyIds.length - 1];
+      const remoteReplied = remoteEvents.includes('replied') || recorded.length > 0;
+      if (shouldClaimReplied(remoteReplied ? 1 : 0, failedForConversation) === 1) {
+        entry.events = remoteEvents;
+        delete entry.reply_pending;
+        delete entry.stage_pending;
+      } else {
+        entry.events = remoteEvents.filter((event) => event !== 'replied');
+        if (failedForConversation > 0) {
+          entry.reply_pending = true;
+          entry.stage_pending = true;
+        } else {
+          delete entry.reply_pending;
+          delete entry.stage_pending;
+        }
+      }
       saveMeshState(state);
     }
     return {
@@ -714,6 +757,9 @@ export function createDashboardMail({
       configured: true,
       agent: typeof meshTransport.agent === 'string' ? meshTransport.agent : null,
       inbound,
+      inbound_failed: inboundFailed,
+      reply_failed: replyFailed,
+      stage_failed: stageFailed,
       cursor: state.inbox_cursor,
       tracked: tracked.length,
     };

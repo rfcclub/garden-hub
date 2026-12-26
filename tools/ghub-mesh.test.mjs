@@ -729,3 +729,222 @@ test('MESH-251: overlapping syncs and a send during stage lookup preserve state'
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('MESH-254: failed reply write withholds answered stage and retries past MAX_MESH_TRACKED once storage recovers', async () => {
+  const dir = makeTempDir();
+  try {
+    const recipient = 'worker-codex-1234abcd@example-host';
+    const mesh = fakeMesh({ recipient });
+    const transport = createMeshTransport({ fetchImpl: mesh.fetchImpl });
+    const mail = createDashboardMail({
+      mailDir: dir, actor: 'owner', peers: [recipient], meshTransport: transport,
+      now: () => new Date('2026-12-10T10:00:00.000Z'),
+    });
+    const first = await mail.sendMessage({ commandId: 'cmd-254-first', to: recipient, body: 'question one' });
+    const firstConv = first.outcome.conversation_id;
+    mesh.state.conversations[firstConv] = [
+      { sequence: 1, type: 'accepted', createdAt: '2026-12-10T10:00:00.000Z' },
+      { sequence: 2, type: 'delivered', createdAt: '2026-12-10T10:01:00.000Z' },
+      { sequence: 3, type: 'visible', createdAt: '2026-12-10T10:02:00.000Z' },
+      { sequence: 4, type: 'replied', content: 'recovered answer', createdAt: '2026-12-10T10:03:00.000Z' },
+    ];
+
+    // Block mail-store writes so the reply record fails while remote reports replied.
+    const blocked = join(dir, 'messages');
+    const existingMessages = readFileSync(join(blocked, `${first.outcome.message_id}.json`), 'utf8');
+    rmSync(blocked, { recursive: true, force: true });
+    writeFileSync(blocked, 'not a directory');
+
+    const failedSync = await mail.syncMesh({ waitMs: 20 });
+    assert.equal(failedSync.reply_failed, 1, 'sync reports the failed reply record write');
+    const stateDuringFailure = JSON.parse(readFileSync(join(dir, 'mesh-deliveries.json'), 'utf8'));
+    assert.ok(
+      !stateDuringFailure.messages[first.outcome.message_id].events.includes('replied'),
+      'must not claim replied/answered before the reply record is stored',
+    );
+    assert.equal(stateDuringFailure.messages[first.outcome.message_id].reply_pending, true);
+
+    // Restore storage and send 55 newer messages so firstConv drops out of MAX_MESH_TRACKED (50).
+    rmSync(blocked, { force: true });
+    const { mkdirSync } = await import('node:fs');
+    mkdirSync(blocked, { recursive: true, mode: 0o700 });
+    writeFileSync(join(blocked, `${first.outcome.message_id}.json`), existingMessages, { mode: 0o600 });
+    for (let i = 0; i < 55; i++) {
+      await mail.sendMessage({ commandId: `cmd-254-filler-${i}`, to: recipient, body: `filler ${i}` });
+    }
+
+    const recovered = await mail.syncMesh({ waitMs: 20 });
+    assert.equal(recovered.reply_failed, 0);
+    const history = mail.getThreadHistory(first.outcome.thread_id);
+    assert.ok(
+      history.messages.some((message) => message.body === 'recovered answer'),
+      'failed reply must be retried and recorded even after falling outside MAX_MESH_TRACKED',
+    );
+    const stateAfter = JSON.parse(readFileSync(join(dir, 'mesh-deliveries.json'), 'utf8'));
+    assert.ok(stateAfter.messages[first.outcome.message_id].events.includes('replied'));
+    assert.equal(Boolean(stateAfter.messages[first.outcome.message_id].reply_pending), false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('MESH-254: interrupted stage refresh after cursor save stays retryable across restart and past MAX_MESH_TRACKED', async () => {
+  const dir = makeTempDir();
+  try {
+    const recipient = 'worker-codex-1234abcd@example-host';
+    const mesh = fakeMesh({
+      recipient,
+      inbox: [{
+        cursor: 1, conversationId: 'conv-in-1', sender: 'mesh-service@local',
+        content: `[mesh from ${recipient}]\ninbound before exit`,
+        createdAt: '2026-12-10T10:01:00.000Z',
+      }],
+    });
+    const transport1 = createMeshTransport({ fetchImpl: mesh.fetchImpl });
+    const mail1 = createDashboardMail({
+      mailDir: dir, actor: 'owner', peers: [recipient], meshTransport: transport1,
+      now: () => new Date('2026-12-10T10:00:00.000Z'),
+    });
+    const first = await mail1.sendMessage({ commandId: 'cmd-254-stage-1', to: recipient, body: 'track me' });
+    const firstConv = first.outcome.conversation_id;
+    mesh.state.conversations[firstConv] = [
+      { sequence: 1, type: 'accepted', createdAt: '2026-12-10T10:00:00.000Z' },
+      { sequence: 2, type: 'delivered', createdAt: '2026-12-10T10:01:00.000Z' },
+      { sequence: 3, type: 'replied', content: 'delayed stage reply', createdAt: '2026-12-10T10:02:00.000Z' },
+    ];
+
+    // Simulate interruption right after cursor save before stage refresh completes.
+    transport1.stageFor = async () => { throw new Error('interrupted after cursor save'); };
+    const interrupted = await mail1.syncMesh({ waitMs: 20 });
+    assert.equal(interrupted.cursor, 1, 'cursor persisted after durable inbound write');
+    assert.equal(interrupted.stage_failed, 1);
+
+    // Ordinary restart on the same directory must retain the already-written inbound record.
+    const transport2 = createMeshTransport({ fetchImpl: mesh.fetchImpl });
+    const mail2 = createDashboardMail({
+      mailDir: dir, actor: 'owner', peers: [recipient], meshTransport: transport2,
+      now: () => new Date('2026-12-10T10:05:00.000Z'),
+    });
+    const bodiesAfterRestart = mail2.listThreads({}).threads
+      .flatMap((thread) => mail2.getThreadHistory(thread.thread_id).messages)
+      .map((message) => message.body);
+    assert.ok(bodiesAfterRestart.includes('inbound before exit'), 'ordinary exit keeps written inbound record');
+
+    // Push firstConv out of MAX_MESH_TRACKED (50), then resume sync.
+    for (let i = 0; i < 55; i++) {
+      await mail2.sendMessage({ commandId: `cmd-254-stage-filler-${i}`, to: recipient, body: `s-filler ${i}` });
+    }
+    const resumed = await mail2.syncMesh({ waitMs: 20 });
+    assert.equal(resumed.stage_failed, 0);
+    const history = mail2.getThreadHistory(first.outcome.thread_id);
+    assert.ok(
+      history.messages.some((message) => message.body === 'delayed stage reply'),
+      'interrupted stage refresh must remain retryable past MAX_MESH_TRACKED',
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('MESH-254: inbound record is fsynced (file + dir) before cursor commit; durability faults hold cursor and recover without duplicates', async () => {
+  const { closeSync, fsyncSync, openSync, renameSync, unlinkSync, writeFileSync: writeFs, readdirSync } = await import('node:fs');
+  const dir = makeTempDir();
+  try {
+    const ops = [];
+    const fdPaths = new Map();
+    let failFsyncForMessage = true;
+    let failStateCommitOnce = false;
+    const fileOps = {
+      openSync(path, flags, mode) {
+        const fd = openSync(path, flags, mode);
+        fdPaths.set(fd, path);
+        return fd;
+      },
+      writeFileSync(fd, data, enc) {
+        ops.push(`write:${String(fdPaths.get(fd) ?? '')}`);
+        return writeFs(fd, data, enc);
+      },
+      fsyncSync(fd) {
+        const path = String(fdPaths.get(fd) ?? '');
+        ops.push(`fsync:${path}`);
+        if (failFsyncForMessage && path.includes('messages/mesh-')) {
+          throw Object.assign(new Error('injected fsync EIO'), { code: 'EIO' });
+        }
+        if (failStateCommitOnce && path.endsWith('mesh-deliveries.json')) {
+          failStateCommitOnce = false;
+          throw Object.assign(new Error('injected dir fsync EIO'), { code: 'EIO' });
+        }
+        return fsyncSync(fd);
+      },
+      closeSync(fd) {
+        fdPaths.delete(fd);
+        return closeSync(fd);
+      },
+      renameSync(from, to) {
+        ops.push(`rename:${to}`);
+        if (failStateCommitOnce && to.endsWith('mesh-deliveries.json')) {
+          failStateCommitOnce = false;
+          throw Object.assign(new Error('injected state rename EIO'), { code: 'EIO' });
+        }
+        return renameSync(from, to);
+      },
+      unlinkSync(path) {
+        ops.push(`unlink:${path}`);
+        return unlinkSync(path);
+      },
+    };
+
+    const recipient = 'worker-codex-1234abcd@example-host';
+    const mesh = fakeMesh({
+      recipient,
+      inbox: [{
+        cursor: 1, conversationId: 'conv-dur-1', sender: 'mesh-service@local',
+        content: `[mesh from ${recipient}]\ndurable inbound`,
+        createdAt: '2026-12-10T10:01:00.000Z',
+      }],
+    });
+    const transport = createMeshTransport({ fetchImpl: mesh.fetchImpl });
+    const mail = createDashboardMail({
+      mailDir: dir, actor: 'owner', peers: [recipient], meshTransport: transport,
+      fileOps, now: () => new Date('2026-12-10T10:02:00.000Z'),
+    });
+
+    // 1. File fsync failure before rename: temp file cleaned up, cursor stays 0.
+    const failed = await mail.syncMesh({ waitMs: 20 });
+    assert.equal(failed.inbound, 0);
+    assert.equal(failed.inbound_failed, 1);
+    assert.equal(failed.cursor, 0);
+    assert.equal(readdirSync(join(dir, 'messages')).filter((f) => f.endsWith('.tmp')).length, 0);
+
+    // 2. Recover file fsync, fail mesh-deliveries.json commit after recordInbound succeeds.
+    failFsyncForMessage = false;
+    failStateCommitOnce = true;
+    ops.length = 0;
+    await assert.rejects(() => mail.syncMesh({ waitMs: 20 }), /injected state rename EIO/);
+    const stateAfterFailedCommit = JSON.parse(readFileSync(join(dir, 'mesh-deliveries.json'), 'utf8'));
+    assert.equal(stateAfterFailedCommit.inbox_cursor, 0, 'cursor remains 0 when state commit fails');
+
+    // Verify recordInbound finished write -> fsync(file) -> rename -> fsync(dir) BEFORE state commit started.
+    const idxMsgFsync = ops.findIndex((o) => o.startsWith('fsync:') && o.includes('messages/mesh-') && o.endsWith('.tmp'));
+    const idxMsgRename = ops.findIndex((o) => o.startsWith('rename:') && o.includes('messages/mesh-'));
+    const idxMsgDirFsync = ops.findIndex((o) => o.startsWith('fsync:') && o.endsWith('/messages'));
+    const idxStateWrite = ops.findIndex((o) => o.startsWith('write:') && o.includes('mesh-deliveries.json'));
+    assert.ok(idxMsgFsync !== -1 && idxMsgRename > idxMsgFsync && idxMsgDirFsync > idxMsgRename && idxStateWrite > idxMsgDirFsync);
+
+    // 3. Restart on same directory: item is already stored, cursor catches up with zero duplicates.
+    const restarted = createDashboardMail({
+      mailDir: dir, actor: 'owner', peers: [recipient],
+      meshTransport: createMeshTransport({ fetchImpl: mesh.fetchImpl }),
+      fileOps, now: () => new Date('2026-12-10T10:03:00.000Z'),
+    });
+    const recovered = await restarted.syncMesh({ waitMs: 20 });
+    assert.equal(recovered.cursor, 1);
+    assert.equal(recovered.inbound, 0, 'deduplicated without creating a second copy');
+    const allBodies = restarted.listThreads({}).threads
+      .flatMap((t) => restarted.getThreadHistory(t.thread_id).messages)
+      .map((m) => m.body);
+    assert.deepEqual(allBodies, ['durable inbound']);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
