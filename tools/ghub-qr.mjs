@@ -1,10 +1,12 @@
 // ghub-qr - a small QR Code encoder for the pairing payload (#236).
 //
 // A desktop or mobile client pairs by scanning a QR code the hub shows. The
-// payload is short (`ghub:pair:XXXX-XXXX-XXXX`, 24 bytes), so this encoder
-// covers exactly one shape: QR version 2, error correction level L, byte mode,
-// one Reed-Solomon block. Anything longer than 32 bytes is refused rather than
-// silently truncated, and the caller falls back to showing the code itself.
+// payload is the single-use code and, when the hub knows its own address, that
+// address (`ghub:pair:XXXX-XXXX-XXXX@https://hub.example`). This encoder covers
+// QR versions 2 to 5, error correction level L, byte mode, one Reed-Solomon
+// block each (up to 106 bytes). The smallest version that fits is used. Anything
+// longer is refused rather than silently truncated, and the caller falls back to
+// showing the text itself.
 //
 // No dependency: the matrix is computed here and rendered as an inline SVG on
 // the server, so the page needs no script and the CSP needs no exception.
@@ -13,12 +15,23 @@
 // placement follow the standard; the tests re-derive the format information and
 // check the Reed-Solomon codewords against the generator polynomial.
 
-const VERSION = 2;
-const SIZE = 17 + 4 * VERSION; // 25
-const DATA_CODEWORDS = 34;
+// Versions 2 to 5 at error correction level L: one block, one alignment pattern
+// (centred at 4 * version + 10), no version information.
+const VERSIONS = [
+  { version: 2, dataCodewords: 34, ecCodewords: 10 },
+  { version: 3, dataCodewords: 55, ecCodewords: 15 },
+  { version: 4, dataCodewords: 80, ecCodewords: 20 },
+  { version: 5, dataCodewords: 108, ecCodewords: 26 },
+];
+const sizeOf = (spec) => 17 + 4 * spec.version;
+const maxBytesOf = (spec) => spec.dataCodewords - 2; // 4-bit mode + 8-bit length
 const EC_CODEWORDS = 10;
-const TOTAL_CODEWORDS = DATA_CODEWORDS + EC_CODEWORDS;
-const MAX_BYTES = DATA_CODEWORDS - 2; // 4-bit mode + 8-bit length
+export const QR_MAX_BYTES = maxBytesOf(VERSIONS[VERSIONS.length - 1]);
+
+function specFor(text) {
+  const length = Buffer.byteLength(text, 'utf8');
+  return VERSIONS.find((spec) => length <= maxBytesOf(spec)) ?? null;
+}
 // Error correction level L has format bits 01.
 const EC_LEVEL_L = 1;
 
@@ -32,16 +45,18 @@ function gfMultiply(a, b) {
   return result & 0xff;
 }
 
-// Generator polynomial of degree 10, highest coefficient first (leading 1 omitted).
+// Generator polynomial of the given degree, highest coefficient first (leading 1 omitted).
 function generatorPolynomial(degree) {
   let poly = [1];
+  let root = 1; // 2^i in GF(256)
   for (let i = 0; i < degree; i++) {
     const next = new Array(poly.length + 1).fill(0);
     for (let j = 0; j < poly.length; j++) {
       next[j] ^= poly[j];
-      next[j + 1] ^= gfMultiply(poly[j], [1, 2, 4, 8, 16, 32, 64, 128, 29, 58, 116][i]);
+      next[j + 1] ^= gfMultiply(poly[j], root);
     }
     poly = next;
+    root = gfMultiply(root, 2);
   }
   return poly;
 }
@@ -60,9 +75,10 @@ export function reedSolomonRemainder(data, degree = EC_CODEWORDS) {
   return remainder;
 }
 
-function encodeCodewords(text) {
+function encodeCodewords(text, spec) {
+  const { dataCodewords: DATA_CODEWORDS, ecCodewords } = spec;
   const bytes = Buffer.from(text, 'utf8');
-  if (bytes.length > MAX_BYTES) return null;
+  if (bytes.length > maxBytesOf(spec)) return null;
   const bits = [];
   const push = (value, length) => {
     for (let i = length - 1; i >= 0; i--) bits.push((value >>> i) & 1);
@@ -80,7 +96,7 @@ function encodeCodewords(text) {
     data.push(byte);
   }
   for (let pad = 0xec; data.length < DATA_CODEWORDS; pad ^= 0xec ^ 0x11) data.push(pad);
-  const ec = reedSolomonRemainder(data);
+  const ec = reedSolomonRemainder(data, ecCodewords);
   return [...data, ...ec];
 }
 
@@ -104,7 +120,9 @@ export function formatBits(mask) {
   return (((data << 10) | remainder) ^ 0x5412) & 0x7fff;
 }
 
-function buildMatrix(text, mask) {
+function buildMatrix(text, mask, spec) {
+  const SIZE = sizeOf(spec);
+  const TOTAL_CODEWORDS = spec.dataCodewords + spec.ecCodewords;
   const matrix = Array.from({ length: SIZE }, () => new Array(SIZE).fill(false));
   const isFunction = Array.from({ length: SIZE }, () => new Array(SIZE).fill(false));
   const set = (x, y, dark) => {
@@ -134,10 +152,11 @@ function buildMatrix(text, mask) {
     set(6, i, i % 2 === 0);
   }
 
-  // The single alignment pattern of version 2, centred at (18, 18).
+  // The single alignment pattern of versions 2 to 5, centred at (c, c).
+  const centre = SIZE - 7;
   for (let dy = -2; dy <= 2; dy++) {
     for (let dx = -2; dx <= 2; dx++) {
-      set(18 + dx, 18 + dy, Math.max(Math.abs(dx), Math.abs(dy)) !== 1);
+      set(centre + dx, centre + dy, Math.max(Math.abs(dx), Math.abs(dy)) !== 1);
     }
   }
 
@@ -157,7 +176,7 @@ function buildMatrix(text, mask) {
   set(8, SIZE - 8, true); // always-dark module
 
   // Data modules, two columns at a time, zigzagging. Column 6 is the timing pattern.
-  const codewords = encodeCodewords(text);
+  const codewords = encodeCodewords(text, spec);
   const bitAt = (index) => ((codewords[index >>> 3] >>> (7 - (index & 7))) & 1) === 1;
   let placed = 0;
   for (let right = SIZE - 1; right >= 1; right -= 2) {
@@ -181,6 +200,7 @@ function buildMatrix(text, mask) {
 
 // Penalty score from the standard: runs, 2x2 blocks, and the dark-module balance.
 function penalty(matrix) {
+  const SIZE = matrix.length;
   let score = 0;
   for (let y = 0; y < SIZE; y++) {
     let runColor = matrix[y][0];
@@ -225,12 +245,12 @@ function penalty(matrix) {
 
 /**
  * The QR matrix for a pairing payload, or null when the payload is too long for
- * the one shape this encoder covers. `true` is a dark module.
+ * the largest shape this encoder covers. `true` is a dark module.
  */
-function bestMask(text) {
+function bestMask(text, spec) {
   let best = null;
   for (let mask = 0; mask < 8; mask++) {
-    const matrix = buildMatrix(text, mask);
+    const matrix = buildMatrix(text, mask, spec);
     const score = penalty(matrix);
     if (best === null || score < best.score) best = { matrix, mask, score };
   }
@@ -239,19 +259,21 @@ function bestMask(text) {
 
 /**
  * The QR matrix for a pairing payload, or null when the payload is too long for
- * the one shape this encoder covers. `true` is a dark module.
+ * the largest shape this encoder covers. `true` is a dark module.
  */
 export function qrMatrix(text, forcedMask = null) {
   if (typeof text !== 'string' || text === '') return null;
-  if (Buffer.byteLength(text, 'utf8') > MAX_BYTES) return null;
-  if (Number.isInteger(forcedMask) && forcedMask >= 0 && forcedMask < 8) return buildMatrix(text, forcedMask);
-  return bestMask(text).matrix;
+  const spec = specFor(text);
+  if (spec === null) return null;
+  if (Number.isInteger(forcedMask) && forcedMask >= 0 && forcedMask < 8) return buildMatrix(text, forcedMask, spec);
+  return bestMask(text, spec).matrix;
 }
 
 export function qrMaskOf(text) {
   if (typeof text !== 'string' || text === '') return null;
-  if (Buffer.byteLength(text, 'utf8') > MAX_BYTES) return null;
-  return bestMask(text).mask;
+  const spec = specFor(text);
+  if (spec === null) return null;
+  return bestMask(text, spec).mask;
 }
 
 /**
@@ -262,6 +284,7 @@ export function qrMaskOf(text) {
 export function qrSvg(text, { dark = '#0b0f14', light = '#ffffff', quietZone = 4, label = 'Pairing QR code' } = {}) {
   const matrix = qrMatrix(text);
   if (matrix === null) return null;
+  const SIZE = matrix.length;
   const dimension = SIZE + quietZone * 2;
   let path = '';
   for (let y = 0; y < SIZE; y++) {

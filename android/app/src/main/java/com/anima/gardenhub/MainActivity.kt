@@ -65,7 +65,11 @@ class MainActivity : AppCompatActivity() {
         val hubUrl = if (requestedAllowed) requestedHub!! else storedHub
         if (hubUrl != savedHub) prefs.edit().putString("hubUrl", hubUrl).apply()
 
-        bridge = DeviceBridge(applicationContext, hubUrl)
+        // A hub address the user sets in the page is saved here; the bridge has
+        // already forgotten the device token for the old address.
+        bridge = DeviceBridge(applicationContext, hubUrl) { changed ->
+            prefs.edit().putString("hubUrl", changed).apply()
+        }
         val assetLoader = WebViewAssetLoader.Builder()
             .addPathHandler("/", WebViewAssetLoader.AssetsPathHandler(this))
             .build()

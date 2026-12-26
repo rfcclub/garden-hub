@@ -25,6 +25,10 @@
     unavailableStates: [],
     composeCommandId: null,
     replyCommandId: null,
+    // Bumped when the hub address changes; a reply that began under an older
+    // epoch is dropped.
+    epoch: 0,
+    pendingHub: null,
   };
 
   function element(tag, text, className) {
@@ -111,7 +115,11 @@
   }
 
   async function hub(path, options) {
+    const epoch = state.epoch;
     const result = await call(`/api/hub${path}`, options);
+    if (epoch !== state.epoch) {
+      return { ok: false, status: 409, body: { reason: 'hub-changed' }, dropped: true };
+    }
     if (result.status === 401 && result.body && result.body.reason === 'pairing-required') {
       state.paired = false;
       renderPairing();
@@ -232,6 +240,8 @@
     if (result.ok && result.body) {
       state.paired = result.body.paired === true;
       state.hubUrl = typeof result.body.hub_url === 'string' ? result.body.hub_url : '';
+      const field = $('#hub-address');
+      if (field && document.activeElement !== field) field.value = state.hubUrl;
     }
     renderPairing();
     if (state.paired) await refreshChat();
@@ -347,27 +357,143 @@
     await refreshChat();
   }
 
-  async function pair(event) {
-    event.preventDefault();
-    const codeField = $('#pairing-code');
-    const labelField = $('#pairing-label');
-    const code = codeField ? codeField.value.trim() : '';
-    if (code === '') {
-      setStatus('#pairing-status', 'Enter the pairing code shown on the hub.', 'error');
-      return;
-    }
-    const label = labelField && labelField.value.trim() !== '' ? labelField.value.trim() : 'Garden Hub client';
+  // What a scan or paste holds: `ghub:pair:CODE@ADDRESS`, `ghub:pair:CODE` or
+  // the bare code. The shell validates the address; this only splits it.
+  function splitPairingText(text) {
+    let rest = text.trim();
+    if (rest.toLowerCase().startsWith('ghub:pair:')) rest = rest.slice('ghub:pair:'.length);
+    const at = rest.indexOf('@');
+    if (at === -1) return { code: rest.trim(), hub: '' };
+    return { code: rest.slice(0, at).trim(), hub: rest.slice(at + 1).trim() };
+  }
+
+  async function checkHub(address) {
+    return call('/api/client/hub', { method: 'POST', body: { hub_url: address, preview: true } });
+  }
+
+  // Applying a new address forgets the old device token and everything cached
+  // from the old hub, and drops replies still on their way.
+  function resetForHubChange() {
+    state.epoch += 1;
+    state.paired = false;
+    state.recipients = [];
+    state.group = new Set();
+    state.colony = false;
+    state.threads = [];
+    state.messages = [];
+    state.selectedThreadId = null;
+    state.selectedPeer = null;
+    state.composeCommandId = null;
+    state.replyCommandId = null;
+    renderRecipients();
+    renderThreads();
+    renderMessages();
+  }
+
+  async function applyHub(address) {
+    const result = await call('/api/client/hub', { method: 'POST', body: { hub_url: address } });
+    if (!result.ok || !result.body) return result;
+    if (result.body.changed === true) resetForHubChange();
+    state.hubUrl = typeof result.body.hub_url === 'string' ? result.body.hub_url : state.hubUrl;
+    const field = $('#hub-address');
+    if (field) field.value = state.hubUrl;
+    renderPairing();
+    return result;
+  }
+
+  function showConfirm(text, pending) {
+    state.pendingHub = pending;
+    const box = $('#hub-confirm');
+    const label = $('#hub-confirm-text');
+    if (label) label.textContent = text;
+    if (box) box.hidden = false;
+  }
+
+  function hideConfirm() {
+    state.pendingHub = null;
+    const box = $('#hub-confirm');
+    if (box) box.hidden = true;
+  }
+
+  async function redeem(code, label) {
     const result = await call('/api/hub/api/pairing/redeem', { method: 'POST', body: { code, label } });
     if (!result.ok || !result.body || result.body.paired !== true) {
       const reason = result.body && result.body.reason ? result.body.reason : 'pairing-refused';
       setStatus('#pairing-status', `Pairing refused: ${reason}`, 'error');
       return;
     }
+    const codeField = $('#pairing-code');
     if (codeField) codeField.value = '';
     state.paired = true;
     renderPairing();
     setStatus('#pairing-status', 'Paired. This device now has its own token in secure storage.');
     await refreshChat();
+  }
+
+  async function pair(event) {
+    event.preventDefault();
+    const codeField = $('#pairing-code');
+    const labelField = $('#pairing-label');
+    const parsed = splitPairingText(codeField ? codeField.value : '');
+    if (parsed.code === '') {
+      setStatus('#pairing-status', 'Enter the pairing code shown on the hub.', 'error');
+      return;
+    }
+    const label = labelField && labelField.value.trim() !== '' ? labelField.value.trim() : 'Garden Hub client';
+    if (parsed.hub !== '') {
+      // The code is only sent once the user has seen the address it goes to.
+      const checked = await checkHub(parsed.hub);
+      if (!checked.ok || !checked.body) {
+        const reason = checked.body && checked.body.reason ? checked.body.reason : 'hub-url-invalid';
+        setStatus('#pairing-status', `The scanned hub address was refused: ${reason}`, 'error');
+        return;
+      }
+      if (checked.body.changed === true) {
+        showConfirm(
+          `Send this pairing code to ${checked.body.hub_url}? This device will be signed out of ${state.hubUrl || 'its current hub'}.`,
+          { kind: 'pair', hub: checked.body.hub_url, code: parsed.code, label },
+        );
+        setStatus('#pairing-status', 'Confirm the hub address to continue.');
+        return;
+      }
+    }
+    await redeem(parsed.code, label);
+  }
+
+  async function saveHub(event) {
+    event.preventDefault();
+    const field = $('#hub-address');
+    const checked = await checkHub(field ? field.value : '');
+    if (!checked.ok || !checked.body) {
+      const reason = checked.body && checked.body.reason ? checked.body.reason : 'hub-url-invalid';
+      setStatus('#hub-status', `Hub address refused: ${reason}`, 'error');
+      return;
+    }
+    if (checked.body.changed !== true) {
+      setStatus('#hub-status', 'That is already the hub address.');
+      return;
+    }
+    showConfirm(
+      `Use ${checked.body.hub_url} as the hub? This device will forget its pairing with ${state.hubUrl || 'the current hub'} and must pair again.`,
+      { kind: 'hub', hub: checked.body.hub_url },
+    );
+  }
+
+  async function confirmHub() {
+    const pending = state.pendingHub;
+    hideConfirm();
+    if (!pending) return;
+    const applied = await applyHub(pending.hub);
+    if (!applied.ok) {
+      const reason = applied.body && applied.body.reason ? applied.body.reason : 'hub-url-invalid';
+      setStatus(pending.kind === 'pair' ? '#pairing-status' : '#hub-status', `Hub address refused: ${reason}`, 'error');
+      return;
+    }
+    if (pending.kind === 'pair') {
+      await redeem(pending.code, pending.label);
+    } else {
+      setStatus('#hub-status', `Hub address set to ${state.hubUrl}. Pair this device again.`);
+    }
   }
 
   async function unpair() {
@@ -395,6 +521,12 @@
   if (composeForm) composeForm.addEventListener('submit', (event) => { void sendMessage(event); });
   const replyForm = $('#reply-form');
   if (replyForm) replyForm.addEventListener('submit', (event) => { void sendReply(event); });
+  const hubForm = $('#hub-form');
+  if (hubForm) hubForm.addEventListener('submit', (event) => { void saveHub(event); });
+  const hubYes = $('#hub-confirm-yes');
+  if (hubYes) hubYes.addEventListener('click', () => { void confirmHub(); });
+  const hubNo = $('#hub-confirm-no');
+  if (hubNo) hubNo.addEventListener('click', () => { hideConfirm(); setStatus('#pairing-status', 'Cancelled. Nothing was sent.'); });
   const unpairButton = $('#unpair');
   if (unpairButton) unpairButton.addEventListener('click', () => { void unpair(); });
 

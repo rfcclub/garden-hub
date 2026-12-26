@@ -282,7 +282,7 @@ test('CHAT-5: QR encoder produces a version 2-L matrix for the pairing payload',
     assert.equal(matrix[i][6], i % 2 === 0);
   }
   // Too long a payload is refused rather than truncated.
-  assert.equal(qrMatrix('x'.repeat(64)), null);
+  assert.equal(qrMatrix('x'.repeat(107)), null);
 
   const svg = qrSvg(payload);
   assert.match(svg, /^<svg xmlns="http:\/\/www\.w3\.org\/2000\/svg"/);

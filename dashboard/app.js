@@ -2814,7 +2814,7 @@ const eventsBody = $('#events-body'), eventsStatus = $('#events-status'), events
         return;
       }
       const body = res.body || {};
-      if (pairingCode) pairingCode.textContent = typeof body.code === 'string' ? body.code : '—';
+      if (pairingCode) pairingCode.textContent = typeof body.hub_address === 'string' && typeof body.qr === 'string' ? body.qr : (typeof body.code === 'string' ? body.code : '—');
       if (pairingExpiry) {
         const expires = formatTime(body.expires_at);
         pairingExpiry.textContent = expires ? `Expires ${expires} · single use` : 'Single use · expires in 10 minutes';

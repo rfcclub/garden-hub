@@ -160,9 +160,9 @@ if [ "$mesh_q_poison_rc" -ne 1 ] || ! grep -q "broken" <<<"$mesh_q_poison_out"; 
   echo "$mesh_q_poison_out"; echo "ERROR: poisoned mesh queue rule was not refused" >&2; exit 1
 fi
 
-echo "==> Paired client rules (expect 26 proven)"
+echo "==> Paired client rules (expect 30 proven)"
 client_out="$(gdp-wired check --no-propose tools/ghub-client-rules.ts 2>&1)" || { echo "$client_out"; exit 1; }
-grep -q "26 of 26 stated laws proven" <<<"$client_out" || { echo "$client_out"; echo "ERROR: client rules not proven" >&2; exit 1; }
+grep -q "30 of 30 stated laws proven" <<<"$client_out" || { echo "$client_out"; echo "ERROR: client rules not proven" >&2; exit 1; }
 
 echo "==> Negative control: client rule that exposes a token or forwards management (expect broken)"
 set +e
@@ -180,6 +180,15 @@ client_path_broken_rc=$?
 set -e
 if [ "$client_path_broken_rc" -ne 1 ] || ! grep -q "broken" <<<"$client_path_broken_out"; then
   echo "$client_path_broken_out"; echo "ERROR: broken client path rules were not refused" >&2; exit 1
+fi
+
+echo "==> Negative control: client rules that keep the token across a hub change or deliver another hub's reply (expect broken)"
+set +e
+client_hub_broken_out="$(gdp-wired check --no-propose tests/fixtures/gdp/broken-client-hub-change.ts 2>&1)"
+client_hub_broken_rc=$?
+set -e
+if [ "$client_hub_broken_rc" -ne 1 ] || ! grep -q "broken" <<<"$client_hub_broken_out"; then
+  echo "$client_hub_broken_out"; echo "ERROR: broken client hub-change rules were not refused" >&2; exit 1
 fi
 
 echo "gdp-wired self-test passed."

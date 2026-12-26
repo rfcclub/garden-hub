@@ -14,6 +14,7 @@ import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { deviceUsable, pairingAttemptAllowed, pairingRedeems } from './ghub-chat-rules.ts';
+import { pairingPayload } from './ghub-hub-address.mjs';
 
 const STATE_FILE = 'pairing.json';
 const STATE_VERSION = 1;
@@ -143,7 +144,7 @@ export function createPairingStore({
 
   // The hub shows one active code at a time; issuing again replaces it, so a
   // screenshot of an older code is never redeemable after the owner refreshes.
-  async function issueCode() {
+  async function issueCode({ hubAddress = null } = {}) {
     return withLock(() => {
       const state = load();
       const atMs = nowMs();
@@ -161,8 +162,10 @@ export function createPairingStore({
         code,
         expires_at: state.code.expiresAt,
         expires_in_seconds: codeTtlSeconds,
-        // The payload a QR code carries. Clients may also type the code itself.
-        qr: `ghub:pair:${code}`,
+        // The payload a QR code carries: the code and, when the hub knows its
+        // own address, that address after an `@`. Clients also accept the bare
+        // code and `ghub:pair:<code>`.
+        qr: pairingPayload(code, hubAddress),
       };
     });
   }
