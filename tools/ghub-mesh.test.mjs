@@ -543,6 +543,43 @@ test('MESH-266: a reply seen in both conversation events and the inbox is shown 
   }
 });
 
+test('MESH-266: a skipped duplicate never drops a later reply, and equal text for another message is kept', async () => {
+  const dir = makeTempDir();
+  try {
+    const mesh = fakeMesh();
+    const transport = createMeshTransport({ fetchImpl: mesh.fetchImpl, now: () => Date.parse('2026-12-10T10:00:00.000Z') });
+    const mail = createDashboardMail({
+      mailDir: dir, actor: 'owner', peers: ['codex-codex-9f8e7d6c@nams-mac'], meshTransport: transport,
+      now: () => new Date('2026-12-10T10:00:00.000Z'),
+    });
+    const peer = 'codex-codex-9f8e7d6c@nams-mac';
+    const first = await mail.sendMessage({ commandId: 'cmd-266-a', to: peer, body: 'question one' });
+    const second = await mail.sendMessage({ commandId: 'cmd-266-b', to: peer, body: 'question two' });
+    const c1 = first.outcome.conversation_id;
+    const c2 = second.outcome.conversation_id;
+    mesh.state.conversations[c1] = [
+      { sequence: 1, type: 'replied', content: 'the answer', createdAt: '2026-12-10T10:02:00.000Z' },
+    ];
+    await mail.syncMesh({ waitMs: 20 });
+    const copy = (cursor, conv, text) => ({
+      cursor, conversationId: 'conv-other',
+      content: `[mesh reply from ${peer} re conversation_id=${conv}]\n${text}`,
+      createdAt: '2026-12-10T10:03:00.000Z',
+    });
+    // The duplicate comes first, then a different reply and an equal text for another message.
+    mesh.state.inbox.push(copy(3, c1, 'the answer'), copy(4, c1, 'a later answer'), copy(5, c2, 'the answer'));
+    const synced = await mail.syncMesh({ waitMs: 20 });
+    assert.equal(synced.cursor, 5);
+    const one = mail.getThreadHistory(first.outcome.thread_id).messages.map((m) => m.body);
+    assert.equal(one.filter((b) => b === 'the answer').length, 1);
+    assert.ok(one.includes('a later answer'), 'the reply after the skipped duplicate is recorded');
+    const two = mail.getThreadHistory(second.outcome.thread_id).messages.map((m) => m.body);
+    assert.ok(two.includes('the answer'), 'equal text answering another message is kept');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('MESH-10: the inbox cursor skips an unrecordable frame but never past an item that failed to record', async () => {
   const dir = makeTempDir();
   try {
