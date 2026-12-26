@@ -2187,7 +2187,9 @@ const eventsBody = $('#events-body'), eventsStatus = $('#events-status'), events
   // Quick intervention from the floor (#268), not the main chat: one input and
   // the last few messages with one agent.
   const AGENT_CHAT_REFRESH_MS = 5000;
-  const AGENT_CHAT_SHOWN = 4;
+  // Ten exchanges: ten from the operator and ten from the agent.
+  const AGENT_CHAT_SHOWN = 20;
+  const AGENT_CHAT_THREADS = 20;
   const agentChatDialog = $('#agent-chat');
   const agentChatList = $('#agent-chat-messages');
   const agentChatForm = $('#agent-chat-form');
@@ -2197,9 +2199,17 @@ const eventsBody = $('#events-body'), eventsStatus = $('#events-status'), events
   const agentChat = { peer: '', threadId: null, latestId: null, timer: null, token: 0, loading: '', texts: new Map(), pending: new Map(), sending: new Set() };
 
   function renderAgentChat(actor, messages) {
+    // A refresh must not move the reader: redraw only on a change, and follow the
+    // newest message only when the view was already at the bottom.
+    const drawn = JSON.stringify(messages.map((msg) => [msg.id, msg.delivery?.stage, msg.delivery?.state]));
+    if (agentChatList.dataset.drawn === drawn) return;
+    const follow = !agentChatList.dataset.drawn
+      || agentChatList.scrollHeight - agentChatList.scrollTop - agentChatList.clientHeight < 24;
+    const position = agentChatList.scrollTop;
+    agentChatList.dataset.drawn = drawn;
     agentChatList.replaceChildren();
     if (!messages.length) agentChatList.append(element('p', 'No messages yet.', 'meta'));
-    for (const msg of messages.slice(-AGENT_CHAT_SHOWN)) {
+    for (const msg of messages) {
       const mine = msg.from === actor;
       const row = element('article', undefined, 'agent-chat-message');
       row.dataset.mine = String(mine);
@@ -2210,19 +2220,37 @@ const eventsBody = $('#events-body'), eventsStatus = $('#events-status'), events
       );
       agentChatList.append(row);
     }
+    agentChatList.scrollTop = follow ? agentChatList.scrollHeight : position;
   }
 
-  async function findAgentThread(peer) {
+  // Threads with this agent, newest first. An instruction sent after a reload
+  // continues the newest one.
+  async function findAgentThreads(peer) {
+    const ids = [];
+    let actor = '';
     let cursor = null;
-    for (let pages = 0; pages < 5; pages += 1) {
+    for (let pages = 0; pages < 5 && ids.length < AGENT_CHAT_THREADS; pages += 1) {
       const res = await mailFetch('/api/mail/threads', { params: cursor ? { cursor } : null });
       if (!res.ok || !Array.isArray(res.body?.threads)) throw new Error(mailErrorMessage(res.status, res.body));
-      const thread = res.body.threads.find((entry) => entry.peer === peer);
-      if (thread) return { actor: res.body.actor, id: thread.thread_id };
+      actor = res.body.actor;
+      for (const entry of res.body.threads) if (entry.peer === peer) ids.push(entry.thread_id);
       cursor = res.body.next;
-      if (!cursor) return { actor: res.body.actor, id: null };
+      if (!cursor) break;
     }
-    return { actor: '', id: null };
+    return { actor, ids: ids.slice(0, AGENT_CHAT_THREADS) };
+  }
+
+  async function lastThreadMessages(threadId) {
+    let messages = [];
+    let cursor = null;
+    for (let pages = 0; pages < 10; pages += 1) {
+      const res = await mailFetch(`/api/mail/threads/${encodeURIComponent(threadId)}`, { params: cursor ? { limit: 100, cursor } : { limit: 100 } });
+      if (!res.ok || !Array.isArray(res.body?.messages)) throw new Error(mailErrorMessage(res.status, res.body));
+      messages = messages.concat(res.body.messages).slice(-AGENT_CHAT_SHOWN);
+      cursor = res.body.next;
+      if (!cursor) break;
+    }
+    return messages;
   }
 
   async function loadAgentChat() {
@@ -2233,22 +2261,24 @@ const eventsBody = $('#events-body'), eventsStatus = $('#events-status'), events
     try {
       // A reply over Mesh reaches the store only when the inbox is read.
       await mailFetch('/api/mail/mesh/sync', { method: 'POST', jsonBody: {} }).catch(() => null);
-      const thread = await findAgentThread(peer);
+      const { actor, ids } = await findAgentThreads(peer);
       let messages = [];
-      let cursor = null;
-      for (let pages = 0; thread.id && pages < 10; pages += 1) {
-        const res = await mailFetch(`/api/mail/threads/${encodeURIComponent(thread.id)}`, { params: cursor ? { limit: 100, cursor } : { limit: 100 } });
-        if (!res.ok || !Array.isArray(res.body?.messages)) throw new Error(mailErrorMessage(res.status, res.body));
-        messages = messages.concat(res.body.messages).slice(-AGENT_CHAT_SHOWN);
-        cursor = res.body.next;
-        if (!cursor) break;
+      let latestId = null;
+      // Threads come newest first, so stop once enough messages are collected.
+      for (const id of ids) {
+        if (messages.length >= AGENT_CHAT_SHOWN) break;
+        const found = await lastThreadMessages(id);
+        if (latestId === null && found.length) latestId = found[found.length - 1].id;
+        messages = messages.concat(found);
       }
       if (token !== agentChat.token || peer !== agentChat.peer) return;
-      agentChat.threadId = thread.id;
-      agentChat.latestId = messages.length ? messages[messages.length - 1].id : null;
-      renderAgentChat(thread.actor, messages);
+      messages.sort((left, right) => String(left.created_at).localeCompare(String(right.created_at)));
+      agentChat.threadId = ids[0] || null;
+      agentChat.latestId = latestId;
+      renderAgentChat(actor, messages.slice(-AGENT_CHAT_SHOWN));
     } catch (error) {
       if (token === agentChat.token && peer === agentChat.peer) {
+        delete agentChatList.dataset.drawn;
         agentChatList.replaceChildren(element('p', error.message || 'Messages are unavailable.', 'meta'));
       }
     } finally {
@@ -2272,6 +2302,7 @@ const eventsBody = $('#events-body'), eventsStatus = $('#events-status'), events
     agentChat.latestId = null;
     agentChat.loading = '';
     $('#agent-chat-title').textContent = name;
+    delete agentChatList.dataset.drawn;
     agentChatList.replaceChildren(element('p', 'Loading…', 'meta'));
     agentChatStatus.textContent = '';
     agentChatBody.value = agentChat.texts.get(peer) || '';
