@@ -1423,6 +1423,7 @@ export function createDashboardServer(options = {}) {
     peers: resolvedMailPeers,
     transportHost,
     recipientProvider: mailRecipients,
+    recipientAddresses: config.cliAgents.map((agent) => agent.registration),
     ...(resolvedMeshTransport === null ? {} : { meshTransport: resolvedMeshTransport }),
     ...(now === undefined ? {} : { now }),
   });

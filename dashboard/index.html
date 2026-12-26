@@ -303,5 +303,14 @@
       <nav class="mobile-nav" aria-label="Mobile navigation"><button type="button" data-go="floor"><span>⌂</span>Floor</button><button type="button" data-go="track"><span>▥</span>Track</button><button type="button" data-go="mail"><span>✉</span>Mail</button><button type="button" data-go="project"><span>◇</span>Project</button><button type="button" data-go="crew"><span>◉</span>Crew</button><button type="button" data-go="meeting"><span>▤</span>Meeting</button><button type="button" data-go="shift"><span>◷</span>Shift</button><button type="button" data-go="status"><span>⌁</span>Status</button><button type="button" data-go="layout" data-layout-nav hidden><span>⬒</span>Layout</button></nav>
     </main>
   </div>
+  <dialog id="agent-chat" class="agent-chat" aria-labelledby="agent-chat-title">
+    <header><h2 id="agent-chat-title">Agent</h2><button type="button" class="secondary-button" id="agent-chat-close">Close</button></header>
+    <div id="agent-chat-messages" class="agent-chat-messages" aria-live="polite"></div>
+    <form id="agent-chat-form">
+      <textarea id="agent-chat-body" rows="3" placeholder="Send an instruction…" aria-label="Instruction"></textarea>
+      <button type="submit" class="secondary-button" id="agent-chat-submit">Send</button>
+    </form>
+    <p id="agent-chat-status" class="meta" role="status"></p>
+  </dialog>
 </body>
 </html>

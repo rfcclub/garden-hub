@@ -262,6 +262,7 @@ export function createDashboardMail({
   peers = [],
   transportHost = null,
   recipientProvider = null,
+  recipientAddresses = [],
   meshTransport = null,
   retentionDays = DEFAULT_RETENTION_DAYS,
   maxStoredMessages = DEFAULT_MAX_STORED_MESSAGES,
@@ -330,6 +331,12 @@ export function createDashboardMail({
   function currentPeers() {
     const set = new Set(configuredPeers);
     for (const name of providerNames()) set.add(name);
+    // Exact Mesh addresses the operator registered for the agent cards (#268).
+    if (hasMesh) {
+      for (const address of recipientAddresses) {
+        if (MESH_ID_PATTERN.test(address)) set.add(address);
+      }
+    }
     // A Mesh installation address the hub has resolved (or that wrote to the
     // hub) can be answered, so it is a valid recipient for a reply.
     if (hasMesh) {

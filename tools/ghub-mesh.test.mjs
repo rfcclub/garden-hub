@@ -329,6 +329,26 @@ test('MESH-4: a message travels through Mesh and its stage comes from recorded e
   }
 });
 
+test('MESH-268: a registered card address is a valid recipient, any other mesh address is not', async () => {
+  const dir = makeTempDir();
+  try {
+    const mesh = fakeMesh();
+    const transport = createMeshTransport({ fetchImpl: mesh.fetchImpl, now: () => Date.parse('2026-12-10T10:00:00.000Z') });
+    const mail = createDashboardMail({
+      mailDir: dir, actor: 'owner', peers: [], meshTransport: transport,
+      recipientAddresses: ['codex-codex-9f8e7d6c@nams-mac'],
+    });
+    const sent = await mail.sendMessage({ commandId: 'cmd-card-1', to: 'codex-codex-9f8e7d6c@nams-mac', body: 'report' });
+    assert.equal(sent.outcome.mesh_status, 'accepted');
+    await assert.rejects(
+      async () => mail.sendMessage({ commandId: 'cmd-card-2', to: 'other-codex-00000000@nams-mac', body: 'report' }),
+      /Invalid recipient/,
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('MESH-5: an inbound Mesh item is recorded as delivered evidence and can be answered', async () => {
   const dir = makeTempDir();
   try {
