@@ -51,6 +51,7 @@ import {
 import { readBody as readTransportBody } from './ghub-assignment-api.mjs';
 import { createDashboardMail, DashboardMailError } from './ghub-dashboard-mail.mjs';
 import { createPairingStore } from './ghub-pairing.mjs';
+import { approvalAdmitted, deviceMayApprove } from './ghub-device-approve-rules.ts';
 import { qrSvg } from './ghub-qr.mjs';
 import { chatAccess } from './ghub-chat-rules.ts';
 import { createMeshTransport } from './ghub-mesh-transport.mjs';
@@ -1701,6 +1702,86 @@ export function createDashboardServer(options = {}) {
     }
   }
 
+  // Approving waiting issues from a paired client (#265). Only a paired device's
+  // own token is accepted: never the owner token, a session cookie or the
+  // no-token web view. The master switch (approveFromDashboard), the device's
+  // own grant and its live revocation state are decided by deviceMayApprove,
+  // and the same issue check as the dashboard route runs in the approver.
+  const deviceApprovalsInFlight = new Set();
+  async function handleDeviceApproval(req, res, url, host, origin) {
+    if (approver === null || pairing === null) return json(res, 404, { error: 'Not found' });
+    const isList = url.pathname === '/api/device/approvals';
+    const wanted = isList ? 'GET' : 'POST';
+    if (req.method !== wanted) return json(res, 405, { error: 'Method not allowed' }, { Allow: wanted });
+    if (origin === undefined || !isAllowedOrigin(origin, host, { requireHostMatch: true })) {
+      return json(res, 403, { error: 'Forbidden', reason: 'invalid-origin' });
+    }
+    const device = deviceFromRequest(req);
+    if (device === null) {
+      return json(res, 401, { error: 'Unauthorized', reason: 'invalid-credentials' }, { 'WWW-Authenticate': 'Bearer' });
+    }
+    const permitted = device => deviceMayApprove(1, 1, device.can_approve === true ? 1 : 0, device.revoked_at ? 1 : 0);
+    if (permitted(device) !== 1) return json(res, 403, { error: 'Forbidden', reason: 'approval-not-granted' });
+    if (isList) {
+      const issues = [];
+      let partial = false;
+      for (const repo of github.repositories()) {
+        try {
+          const project = await github.project(repo);
+          if (project.partial) partial = true;
+          for (const issue of project.issues) {
+            if (issue.intentApprovalRequested !== true || typeof issue.updatedAt !== 'string') continue;
+            if (issues.length >= 100) { partial = true; continue; }
+            issues.push({ repo: project.repo, number: issue.number, title: issue.title, updatedAt: issue.updatedAt,
+              url: `https://github.com/${project.repo}/issues/${issue.number}` });
+          }
+        } catch {
+          partial = true;
+        }
+      }
+      return json(res, 200, { source: 'available', partial, issues });
+    }
+    if (!/^application\/json\s*(;|$)/i.test(req.headers['content-type'] ?? '')) {
+      return json(res, 415, { error: 'Content-Type must be application/json' });
+    }
+    let body;
+    try {
+      body = JSON.parse(await readTransportBody(req));
+    } catch {
+      return json(res, 400, { error: 'Invalid request' });
+    }
+    const keys = body && typeof body === 'object' && !Array.isArray(body) ? Object.keys(body).sort().join() : '';
+    if (keys !== 'number,repo,updatedAt' || !Number.isSafeInteger(body.number) || body.number < 1 ||
+        typeof body.updatedAt !== 'string' || body.updatedAt.length > 40 || typeof body.repo !== 'string') {
+      return json(res, 400, { error: 'Invalid request' });
+    }
+    if (!approver.has(body.repo)) return json(res, 403, { error: 'Repository not configured' });
+    // The device may have been revoked while the body was read.
+    const current = deviceFromRequest(req);
+    if (current === null) return json(res, 401, { error: 'Unauthorized', reason: 'invalid-credentials' }, { 'WWW-Authenticate': 'Bearer' });
+    if (permitted(current) !== 1) return json(res, 403, { error: 'Forbidden', reason: 'approval-not-granted' });
+    const key = `${body.repo.toLowerCase()}#${body.number}`;
+    if (approvalAdmitted(1, deviceApprovalsInFlight.has(key) ? 1 : 0) !== 1) {
+      return json(res, 409, { status: 'refused', reason: 'in-progress' });
+    }
+    deviceApprovalsInFlight.add(key);
+    const record = entry => {
+      try { pairing.recordApproval(current, { repo: body.repo, number: body.number, ...entry }); } catch { /* the answer still goes out */ }
+      console.log(`Garden Hub dashboard: device approve ${current.id} ${body.repo}#${body.number} ${entry.status}${entry.reason ? ' ' + entry.reason : ''}`);
+    };
+    try {
+      const result = await approver.approve(body.repo, body.number, body.updatedAt);
+      record({ status: result.status, ...(result.reason ? { reason: result.reason } : {}) });
+      return json(res, result.status === 'approved' ? 200 : 409, result);
+    } catch (error) {
+      const reason = error instanceof ApproveError ? error.reason : 'unavailable';
+      record({ status: 'failed', reason });
+      return json(res, 502, { error: 'GitHub write failed', reason });
+    } finally {
+      deviceApprovalsInFlight.delete(key);
+    }
+  }
+
   function transportJsonError(res, error) {
     if (error instanceof TransportHostError) {
       return json(res, error.status, { error: error.message });
@@ -1906,6 +1987,34 @@ export function createDashboardServer(options = {}) {
       const owner = ownerRequest(req);
       if (!owner.ok) return json(res, owner.status, { error: 'Unauthorized', reason: owner.reason });
       return json(res, 200, pairing.listDevices());
+    }
+    // POST /api/pairing/devices/:id/approval: the operator grants or withdraws
+    // the permission to approve waiting issues for one device (#265).
+    const approvalMatch = /^\/api\/pairing\/devices\/([^/]+)\/approval$/.exec(url.pathname);
+    if (approvalMatch) {
+      if (req.method !== 'POST') return json(res, 405, { error: 'Method not allowed' }, { Allow: 'POST' });
+      if (originHeader === undefined || !isAllowedOrigin(originHeader, host, { requireHostMatch: true })) {
+        return json(res, 403, { error: 'Forbidden', reason: 'invalid-origin' });
+      }
+      const owner = ownerRequest(req);
+      if (!owner.ok) return json(res, owner.status, { error: 'Unauthorized', reason: owner.reason });
+      let grantId;
+      try {
+        grantId = decodeURIComponent(approvalMatch[1]);
+      } catch {
+        return json(res, 400, { error: 'Invalid device id', reason: 'invalid-device' });
+      }
+      const parsed = await readJsonObject(req);
+      if (parsed.error || parsed.invalid || typeof parsed.value.enabled !== 'boolean') {
+        return json(res, 400, { error: 'Invalid request', reason: 'invalid-request' });
+      }
+      try {
+        const result = await pairing.setApproval(grantId, parsed.value.enabled);
+        if (!result.ok) return json(res, result.status, { error: result.reason, reason: result.reason });
+        return json(res, 200, { source: 'available', device: result.device });
+      } catch {
+        return json(res, 503, { error: 'Pairing store unavailable', reason: 'pairing-unavailable' });
+      }
     }
     const deviceMatch = /^\/api\/pairing\/devices\/([^/]+)$/.exec(url.pathname);
     if (deviceMatch) {
@@ -2174,6 +2283,12 @@ export function createDashboardServer(options = {}) {
 
     if (url.pathname.startsWith('/api/pairing/')) {
       return void handlePairingRequest(req, res, url, host, origin);
+    }
+
+    // Paired-device approval routes (#265) authenticate with the device token
+    // alone, so they run before the owner gate and never accept its credentials.
+    if (url.pathname === '/api/device/approvals' || url.pathname === '/api/device/approve') {
+      return void handleDeviceApproval(req, res, url, host, origin);
     }
 
     // Chat routes (#236) run their own proven access rule before the gate:

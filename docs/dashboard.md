@@ -165,6 +165,27 @@ Set `"approveFromDashboard": true` to show **Approve all** in the approval panel
 It opens the full list with every issue ticked; one confirmation then adds the
 approval label to the ticked issues, one request each.
 
+#### From a paired client (#265)
+
+With `approveFromDashboard` on, a paired desktop or Android client can list the
+waiting issues and approve them one at a time or all shown. It shows the title
+as text and a link that opens in the external browser. Rules:
+
+- Each paired device has its own approval permission, off by default. Existing
+  devices do not get it. Grant or withdraw it on the hub with
+  `POST /api/pairing/devices/<id>/approval` and `{"enabled": true}` (owner
+  credential and exact Origin required). Revoking a device stops it at once.
+- `GET /api/device/approvals` and `POST /api/device/approve` accept the device
+  token only, never the owner token, a session cookie or the no-token web view.
+  The Origin and Host checks still apply, and the same issue checks as above
+  (exact issue, last-updated time, closed or changed refused).
+- Every approval is appended to `device-approvals.jsonl` in the pairing
+  directory with the device id and label, never the token.
+- The client refuses approvals over plain HTTP unless the hub is on this
+  machine, does not follow redirects, and sends one request per issue, so a
+  revoked device stops the batch. A second request for an issue already being
+  approved is refused with `in-progress`.
+
 `approvalLabels` decides what is listed. `also` adds labels that put an issue in
 the list, and `skip` keeps parked work out (default `orca:backlog`):
 

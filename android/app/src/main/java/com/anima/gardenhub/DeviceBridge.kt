@@ -89,6 +89,20 @@ class DeviceBridge(
         return rebuilt == rawPath
     }
 
+    /**
+     * Mirrors the proven `approvalTransportAllowed` rule: an approval travels
+     * over https, or over plain HTTP only to this machine, never a shared network.
+     */
+    private val secureTransport: Boolean = URL(hubUrl).let {
+        it.protocol == "https" || isLoopbackHost(it.host)
+    }
+
+    private fun isLoopbackHost(host: String): Boolean {
+        val lower = host.lowercase().trim('[', ']')
+        return lower == "localhost" || lower.endsWith(".localhost") || lower == "::1" ||
+            lower.startsWith("127.") || lower.startsWith("::ffff:127.")
+    }
+
     /** May this request be forwarded? Mirrors the proven `proxyAllows` rule. */
     fun allows(method: String, path: String, hasToken: Boolean): Boolean {
         if (!pathStable(path)) return false
@@ -96,6 +110,9 @@ class DeviceBridge(
         if (method == "POST" && clean == "/api/pairing/redeem") return true
         if (method == "GET" && READ_PATTERN.matches(clean)) return hasToken
         if (method == "POST" && SEND_PATHS.contains(clean)) return hasToken
+        // Approval list and approval: the device token and a secure transport are required.
+        if (method == "GET" && clean == "/api/device/approvals") return hasToken && secureTransport
+        if (method == "POST" && clean == "/api/device/approve") return hasToken && secureTransport
         return false
     }
 
@@ -158,6 +175,8 @@ class DeviceBridge(
     private fun open(method: String, path: String, body: String?, bearer: String?): Pair<Int, String> {
         val connection = (URL("$hubUrl$path").openConnection() as HttpURLConnection).apply {
             requestMethod = method
+            // A redirect would carry the bearer token to another place.
+            instanceFollowRedirects = false
             connectTimeout = 15_000
             readTimeout = 15_000
             setRequestProperty("accept", "application/json")
@@ -171,6 +190,10 @@ class DeviceBridge(
             }
         }
         val status = connection.responseCode
+        if (status in 300..399) {
+            connection.disconnect()
+            return 502 to "{\"error\":\"redirect-refused\",\"reason\":\"redirect-refused\"}"
+        }
         val stream = if (status in 200..299) connection.inputStream else connection.errorStream
         val text = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() } ?: ""
         connection.disconnect()
