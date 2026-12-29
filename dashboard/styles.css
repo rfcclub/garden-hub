@@ -550,7 +550,8 @@ td:first-child { color: var(--muted); }
 .colony-avatar { position: relative; }
 .colony-reviewer[data-activity="running"] .colony-avatar, .colony-reviewer[data-activity="reserved"] .colony-avatar { border-color: #ffb020; }
 .colony-reviewer[data-activity="running"] .colony-avatar::after, .colony-reviewer[data-activity="reserved"] .colony-avatar::after { content: ''; position: absolute; left: 13px; top: -5px; width: 8px; height: 8px; border-radius: 50%; background: #ffb020; box-shadow: 0 0 6px #ffb020; transform-origin: 4px 22px; animation: colony-turn 1.2s linear infinite; }
-@media (prefers-reduced-motion: reduce) { .colony-reviewer[data-activity] .colony-avatar::after { animation: none; } }
+/* Reduced motion stops every animation on the colony floor, as the Motion button does. */
+@media (prefers-reduced-motion: reduce) { .colony-floor *, .colony-floor *::before, .colony-floor *::after { animation: none !important; transition: none !important; } }
 .colony-reviewer strong { display: block; font-size: 12px; line-height: 16px; font-weight: 400; text-transform: capitalize; }
 .colony-bench small { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
 .colony-review-orders { display: flex; flex-direction: column; gap: 3px; align-items: center; margin-top: 2px; }
