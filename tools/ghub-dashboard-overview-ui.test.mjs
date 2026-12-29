@@ -684,6 +684,13 @@ test('ARTBOARD-13: a card at work is animated and the motion switch still stops 
   assert.ok(css.includes(off + '*, ' + off + '*::before, ' + off + '*::after { animation: none !important;'));
 });
 
+test('ARTBOARD-13b: reduced motion stops every animation on the colony floor', () => {
+  const css = readFileSync(new URL('../dashboard/styles.css', import.meta.url), 'utf8');
+  const floor = '.colony-floor ';
+  const rule = floor + '*, ' + floor + '*::before, ' + floor + '*::after { animation: none !important;';
+  assert.ok(css.includes('@media (prefers-reduced-motion: reduce) { ' + rule), 'reduced-motion rule must reach the card and both pseudo-elements');
+});
+
 test('ARTBOARD-14: a held work lane names its provider and an unknown one says nothing', async () => {
   const orders = ['known', 'unknown'].map((id, i) => ({ kind: 'implement', state: 'claimed', open: true, order_id: id, repository: repo, issue: i + 1, assignee: 'worker' }));
   const { dom, doc } = openDom(url => new URL(String(url)).pathname === '/api/work-orders'
