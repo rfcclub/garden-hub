@@ -107,7 +107,8 @@ node tools/ghub-commit-identity.mjs install                           # owner ac
 
 Set `MESH_SIDECAR_SOCKET` to the Unix socket of this MCP server's own
 harness session to report successful PR creation and confirmed merges.
-The server posts a bounded repository and PR reference to the sidecar's
+The server posts a bounded repository and PR reference (plus the confirmed
+merge commit SHA for a merge) to the sidecar's
 `POST /activity` endpoint. It confirms merged state, expected head and
 merge commit from GitHub using the same installation token as the merge.
 The sidecar supplies sequencing and forwards activity on its existing

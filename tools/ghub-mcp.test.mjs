@@ -1039,7 +1039,7 @@ test('OP-215-5 MCP merge projects confirmed receipt and ignores failed merge', a
     params: { name, arguments: { prUrl: ref.url, ...args } } });
   await call('pr_watch', { mode: 'author' });
   assert.equal((await call('pr_merge')).result.isError, undefined);
-  assert.deepEqual(reports, [{ activity: 'merged', state: 'completed', repo: ref.repo, pr: 7 }]);
+  assert.deepEqual(reports, [{ activity: 'merged', state: 'completed', repo: ref.repo, pr: 7, merge_sha: 'b'.repeat(40) }]);
   eligible = false;
   await call('pr_merge');
   assert.equal(reports.length, 1);

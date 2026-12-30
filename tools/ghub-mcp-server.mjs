@@ -288,7 +288,8 @@ export function createMcpServer({
         !/^[A-Za-z0-9_-]{1,100}\/(?!\.{1,2}$)[A-Za-z0-9_.-]{1,100}$/.test(ref.repo) ||
         !Number.isSafeInteger(ref.pr) || ref.pr < 1) return;
     try {
-      await activityReporter({ activity, state, repo: ref.repo, pr: ref.pr });
+      const evidence = /^[0-9a-f]{40}$/.test(ref.merge_sha ?? "") ? { merge_sha: ref.merge_sha } : {};
+      await activityReporter({ activity, state, repo: ref.repo, pr: ref.pr, ...evidence });
     } catch {
       // Reporting must not change the operation outcome.
     }
