@@ -69,6 +69,12 @@ jobs:
         with:
           distribution: temurin
           java-version: "17"
+      # A Kotlin pull request run in diff-informed mode reported a finding that the
+      # full analysis of the same code does not. Analyse the whole code for Kotlin
+      # only; nothing is excluded or suppressed.
+      - name: Analyse the whole Kotlin code on pull requests
+        if: matrix.language == 'java-kotlin'
+        run: echo "CODEQL_ACTION_DIFF_INFORMED_QUERIES=false" >> "$GITHUB_ENV"
       - uses: github/codeql-action/init@107d1bed955603d0450c957e04541fd3660ec063 # v3
         with:
           languages: ${{ matrix.language }}
