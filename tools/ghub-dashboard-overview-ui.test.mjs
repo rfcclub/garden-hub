@@ -684,11 +684,9 @@ test('ARTBOARD-13: a card at work is animated and the motion switch still stops 
   assert.ok(css.includes(off + '*, ' + off + '*::before, ' + off + '*::after { animation: none !important;'));
 });
 
-test('ARTBOARD-13b: reduced motion stops every animation on the colony floor', () => {
+test('ARTBOARD-13b: the Motion button, not the device setting, decides whether the floor moves', () => {
   const css = readFileSync(new URL('../dashboard/styles.css', import.meta.url), 'utf8');
-  const floor = '.colony-floor ';
-  const rule = floor + '*, ' + floor + '*::before, ' + floor + '*::after { animation: none !important;';
-  assert.ok(css.includes('@media (prefers-reduced-motion: reduce) { ' + rule), 'reduced-motion rule must reach the card and both pseudo-elements');
+  assert.ok(!css.includes('prefers-reduced-motion'), 'a device setting must not stop the floor; the Motion button does');
 });
 
 test('ARTBOARD-14: a held work lane names its provider and an unknown one says nothing', async () => {
