@@ -386,3 +386,41 @@ test('WINNOTIFY-13: no third-party push service, and the page opens a clicked ro
   assert.match(page, /result\.body\.room_id/);
   assert.equal(page, readFileSync(new URL('android/app/src/main/assets/client.js', root), 'utf8'));
 });
+
+test('WINNOTIFY-14: a setting changed while a poll waits on the hub is kept, and the poll obeys it', async () => {
+  const hub = makeHub();
+  const posted = [];
+  const file = join(dir(), 'notify.json');
+  hub.threads = [thread('t1', 'codex', message('m1', '2026-12-01T10:00:00.000Z', 'codex'))];
+  const notifier = makeNotifier({ hub, file, posted });
+  notifier.change({ enabled: true, show_text: true });
+  await notifier.poll();
+
+  hub.threads = [thread('t1', 'codex', message('m2', '2026-12-01T10:05:00.000Z', 'codex', 'secret'))];
+  const inner = hub.fetchJson;
+  let release;
+  const gate = new Promise((resolveGate) => { release = resolveGate; });
+  hub.fetchJson = async (path) => { await gate; return inner(path); };
+  const pending = notifier.poll();
+  notifier.change({ show_text: false });
+  notifier.change({ mute: { thread_id: 't1', muted: true } });
+  release();
+  await pending;
+  const saved = createNotifyStore(file).load();
+  assert.equal(saved.show_text, false);
+  assert.deepEqual(saved.muted, ['thread:t1']);
+  assert.equal(posted.length, 0, 'the muted conversation stays silent');
+
+  hub.fetchJson = async (path) => { await gate; return inner(path); };
+  const second = notifier.poll();
+  notifier.change({ enabled: false });
+  await second;
+  assert.equal(createNotifyStore(file).load().enabled, false, 'turning it off mid-poll is not undone');
+  assert.equal(posted.length, 0);
+});
+
+test('WINNOTIFY-15: the link handler ignores a hub or port that rides along with a link', () => {
+  const text = readFileSync(new URL('tools/ghub-desktop.mjs', root), 'utf8');
+  assert.match(text, /args\.open === null && process\.argv\.includes\('--hub'\)/);
+  assert.match(text, /if \(out\.open !== null\)/);
+});

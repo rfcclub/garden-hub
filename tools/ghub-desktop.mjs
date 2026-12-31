@@ -407,6 +407,11 @@ function parseArgs(argv) {
     else if (arg === '--background') out.background = true;
     else if (arg === '--open' && argv[i + 1]) out.open = argv[++i];
   }
+  // The link handler never needs these; a quote in the link must not inject them.
+  if (out.open !== null) {
+    out.hub = process.env.GHUB_HUB_URL ?? 'http://127.0.0.1:47820';
+    out.port = 47830;
+  }
   return out;
 }
 
@@ -458,7 +463,7 @@ async function main() {
   const args = parseArgs(process.argv.slice(2));
   const hubFile = hubStatePath();
   // An address given on the command line or in the environment wins; otherwise the one the owner chose last.
-  const explicitHub = process.argv.includes('--hub') || process.env.GHUB_HUB_URL !== undefined;
+  const explicitHub = (args.open === null && process.argv.includes('--hub')) || process.env.GHUB_HUB_URL !== undefined;
   const hubUrl = explicitHub ? args.hub : (readSavedHub(hubFile) ?? args.hub);
   const target = args.open !== null ? parseOpenLink(args.open) : null;
   const pending = target && target.kind !== null ? target : null;

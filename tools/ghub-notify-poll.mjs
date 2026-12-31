@@ -184,8 +184,7 @@ export function createNotifier({ store, fetchJson, paired, hubUrl, post, interva
 
   /** One poll. The cursor is saved before the caller posts, so a message shows once. */
   async function pollOnce() {
-    const settings = store.load();
-    if (!settings.enabled) { state = 'off'; return state; }
+    if (!store.load().enabled) { state = 'off'; return state; }
     if (!paired()) { state = 'not-paired'; return state; }
     const hub = hubUrl();
     let threads;
@@ -196,6 +195,9 @@ export function createNotifier({ store, fetchJson, paired, hubUrl, post, interva
       state = 'disconnected';
       return state;
     }
+    // The owner may have changed a setting while the hub answered: read it again and use only that copy.
+    const settings = store.load();
+    if (!settings.enabled) { state = 'off'; return state; }
     // A refused token: the bridge already dropped it. Keep the cursor of other hubs, drop this one.
     if (threads.status === 401 || rooms.status === 401) {
       const cursors = { ...settings.cursors };
