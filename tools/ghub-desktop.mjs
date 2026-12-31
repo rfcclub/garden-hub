@@ -19,15 +19,17 @@
 // exchanges the single-use code for its own token, kept in secure storage.
 
 import { createServer } from 'node:http';
-import { readFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawn } from 'node:child_process';
-import { platform as osPlatform } from 'node:os';
+import { homedir, platform as osPlatform } from 'node:os';
 
 import { createClientBridge, ClientBridgeError, isGithubIssueUrl } from './ghub-client.mjs';
 import { shellRequestAllowed } from './ghub-client-rules.ts';
 import { createSecureStore } from './ghub-secure-store.mjs';
+import { createNotifier, createNotifyStore } from './ghub-notify-poll.mjs';
+import { createWindowsPoster, parseOpenLink } from './ghub-notify-windows.mjs';
 
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
 const CLIENT_DIR = join(ROOT, 'clients', 'shared');
@@ -100,6 +102,10 @@ const CLIENT_HEADER = 'x-ghub-client';
  *   host     bind host, default 127.0.0.1 (loopback only)
  *   store    secure storage adapter (tests inject a fake)
  *   fetchImpl fetch implementation (tests substitute it)
+ *   saveHub   called with the hub address after the page changed it, so the
+ *             next start (and the background notifier) keeps it
+ *   notifier  message notifier, or a function of the bridge that makes one (#353); without one the notification routes
+ *             answer 404 and the page hides its Notifications panel
  */
 export function createDesktopHost({
   hubUrl = 'http://127.0.0.1:47820',
@@ -109,8 +115,12 @@ export function createDesktopHost({
   store = createSecureStore(),
   fetchImpl = globalThis.fetch,
   openExternal = (target) => openInBrowser(target),
+  notifier = null,
+  saveHub = null,
 } = {}) {
   const bridge = createClientBridge({ hubUrl, store, fetchImpl });
+  // A notifier may be given as a function of the bridge it will poll through.
+  const notify = typeof notifier === 'function' ? notifier(bridge) : notifier;
   // The origin this host actually listens on. A Host header is chosen by the
   // client, so comparing an Origin against it proves nothing; the authority
   // comes from the bound address instead. Until the server is listening, the
@@ -178,6 +188,9 @@ export function createDesktopHost({
       }
       try {
         const result = bridge.setHubUrl(input.hub_url, { apply: input.preview !== true });
+        if (input.preview !== true && saveHub !== null) {
+          try { saveHub(result.hubUrl); } catch { /* the address still applies for this run */ }
+        }
         return json(res, 200, {
           source: 'available',
           hub_url: result.hubUrl,
@@ -191,6 +204,36 @@ export function createDesktopHost({
         }
         return json(res, 500, { error: 'Client request failed' });
       }
+    }
+
+    // Message notifications (#353): the setting, and the conversation a
+    // clicked notification named, handed to the page once.
+    if (notify !== null && url.pathname === '/api/client/notify') {
+      if (req.method === 'GET') return json(res, 200, notify.view());
+      if (req.method !== 'POST') return json(res, 405, { error: 'Method not allowed' }, { Allow: 'GET, POST' });
+      let input;
+      try {
+        const text = await readBody(req);
+        input = text.trim() === '' ? {} : JSON.parse(text);
+      } catch {
+        return json(res, 400, { error: 'Invalid request body', reason: 'invalid-body' });
+      }
+      if (input === null || typeof input !== 'object' || Array.isArray(input)) {
+        return json(res, 400, { error: 'Invalid request body', reason: 'invalid-body' });
+      }
+      return json(res, 200, notify.change(input));
+    }
+    if (notify !== null && url.pathname === '/api/client/pending-thread') {
+      if (req.method === 'GET') return json(res, 200, notify.takePending());
+      if (req.method !== 'POST') return json(res, 405, { error: 'Method not allowed' }, { Allow: 'GET, POST' });
+      let input;
+      try {
+        input = JSON.parse(await readBody(req));
+      } catch {
+        return json(res, 400, { error: 'Invalid request body', reason: 'invalid-body' });
+      }
+      notify.setPending(input);
+      return json(res, 200, { source: 'available' });
     }
 
     if (url.pathname === '/api/client/unpair') {
@@ -271,6 +314,7 @@ export function createDesktopHost({
   return {
     server,
     bridge,
+    notifier: notify,
     listen() {
       return new Promise((resolve, reject) => {
         server.once('error', reject);
@@ -286,6 +330,7 @@ export function createDesktopHost({
       });
     },
     close() {
+      if (notify !== null) notify.stop();
       return new Promise((resolve) => server.close(resolve));
     },
   };
@@ -353,23 +398,104 @@ function spawnQuietly(spawnImpl, command, args) {
 }
 
 function parseArgs(argv) {
-  const out = { hub: process.env.GHUB_HUB_URL ?? 'http://127.0.0.1:47820', port: 47830, window: false };
+  const out = { hub: process.env.GHUB_HUB_URL ?? 'http://127.0.0.1:47820', port: 47830, window: false, background: false, open: null };
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (arg === '--hub' && argv[i + 1]) out.hub = argv[++i];
     else if (arg === '--port' && argv[i + 1]) out.port = Number(argv[++i]);
     else if (arg === '--window') out.window = true;
+    else if (arg === '--background') out.background = true;
+    else if (arg === '--open' && argv[i + 1]) out.open = argv[++i];
   }
   return out;
 }
 
+/** Where the chosen hub address is kept between runs; holds no secret. */
+export function hubStatePath(options) {
+  return join(dirname(notifyStatePath(options)), 'hub.json');
+}
+
+function readSavedHub(path) {
+  try {
+    const value = JSON.parse(readFileSync(path, 'utf8'));
+    return value && typeof value.hub_url === 'string' ? value.hub_url : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Where the notifier keeps its setting and cursor; holds no secret. */
+export function notifyStatePath({ platform = osPlatform(), env = process.env, home = homedir() } = {}) {
+  if (platform === 'win32') return join(env.LOCALAPPDATA || join(home, 'AppData', 'Local'), 'garden-hub', 'notify.json');
+  return join(env.XDG_CONFIG_HOME || join(home, '.config'), 'garden-hub', 'notify.json');
+}
+
+/** The notifier a Windows desktop host runs; other systems have no toast poster yet. */
+export function createWindowsNotifier(bridge, { poster = createWindowsPoster(), statePath = notifyStatePath() } = {}) {
+  return createNotifier({
+    store: createNotifyStore(statePath),
+    paired: () => bridge.paired(),
+    hubUrl: () => bridge.hubUrl,
+    fetchJson: (path) => bridge.request({ method: 'GET', path }),
+    post: poster,
+  });
+}
+
+// Another copy of the app may already be running (started at sign-in, or from
+// the Start menu). Ask it before starting a second host on the same port.
+async function runningHost(port) {
+  const base = `http://127.0.0.1:${port}`;
+  try {
+    const reply = await fetch(`${base}/api/client/status`, { headers: { 'x-ghub-client': '1' }, signal: AbortSignal.timeout(2000) });
+    if (reply.ok && (await reply.json()).source === 'available') return base;
+  } catch {
+    // No host answers on this port.
+  }
+  return null;
+}
+
 async function main() {
   const args = parseArgs(process.argv.slice(2));
-  const host = createDesktopHost({ hubUrl: args.hub, port: args.port });
+  const hubFile = hubStatePath();
+  // An address given on the command line or in the environment wins; otherwise the one the owner chose last.
+  const explicitHub = process.argv.includes('--hub') || process.env.GHUB_HUB_URL !== undefined;
+  const hubUrl = explicitHub ? args.hub : (readSavedHub(hubFile) ?? args.hub);
+  const target = args.open !== null ? parseOpenLink(args.open) : null;
+  const pending = target && target.kind !== null ? target : null;
+
+  const existing = await runningHost(args.port);
+  if (existing !== null) {
+    if (pending !== null) {
+      await fetch(`${existing}/api/client/pending-thread`, {
+        method: 'POST',
+        headers: { origin: existing, 'content-type': 'application/json', 'x-ghub-client': '1' },
+        body: JSON.stringify(pending),
+      }).catch(() => {});
+    }
+    if (!args.background) {
+      const opened = await openWindow(`${existing}/`);
+      if (!opened.opened) console.log(`No app window could be opened; paste ${existing}/ into a browser.`);
+    }
+    return;
+  }
+
+  const host = createDesktopHost({
+    hubUrl,
+    port: args.port,
+    saveHub: (value) => {
+      mkdirSync(dirname(hubFile), { recursive: true });
+      writeFileSync(hubFile, JSON.stringify({ hub_url: value }));
+    },
+    notifier: osPlatform() === 'win32' ? (bridge) => createWindowsNotifier(bridge) : null,
+  });
   const address = await host.listen();
   const url = `http://127.0.0.1:${address.port}/`;
   console.log(`Garden Hub desktop: ${url}`);
-  if (args.window) {
+  if (host.notifier) {
+    if (pending !== null) host.notifier.setPending(pending);
+    host.notifier.start();
+  }
+  if (args.window && !args.background) {
     const opened = await openWindow(url);
     if (!opened.opened) console.log('No app window could be opened; paste the URL above into a browser.');
   }

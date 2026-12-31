@@ -345,13 +345,13 @@
 
   // ---- data ------------------------------------------------------------
 
-  // ---- notifications (Android shell only) ------------------------------
+  // ---- notifications (Android and Windows shells) ----------------------
   // The shell answers /api/client/notify. A host without it (the desktop
-  // shell) answers an error, and the panel stays hidden.
+  // shell on another system) answers an error, and the panel stays hidden.
   const NOTIFY_REASONS = {
     'permission-denied': 'Notifications are off: the notification permission was refused.',
     disconnected: 'Disconnected from the hub. New messages show only while the app is open.',
-    blocked: 'Notifications are blocked in system settings. Allow the Messages channel to see new messages.',
+    blocked: 'Notifications are blocked in system settings. Allow Garden Hub notifications to see new messages.',
     revoked: 'Notifications are off: this device was removed from the hub. Pair again.',
     'not-paired': 'Notifications are off: this device is not paired.',
     stopped: 'Notifications are off: the system stopped the background service.',
@@ -397,6 +397,12 @@
   async function openPendingThread() {
     if (!state.notify) return;
     const result = await call('/api/client/pending-thread');
+    // A clicked room notification names a room instead of a thread (#353).
+    const roomId = result.ok && result.body ? result.body.room_id : null;
+    if (typeof roomId === 'string' && roomId !== '') {
+      await openRoom(roomId);
+      return;
+    }
     const threadId = result.ok && result.body ? result.body.thread_id : null;
     if (typeof threadId !== 'string' || threadId === '') return;
     const known = state.threads.find((thread) => thread.thread_id === threadId);
