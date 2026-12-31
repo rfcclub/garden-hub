@@ -69,6 +69,28 @@ class NotifyRulesTest {
     }
 
     @Test
+    fun firstRunWithNoThreadsStillSetsABaselineSoTheFirstMessageNotifies() {
+        val prefs = MemoryPrefs()
+        val empty = NotifyRules.poll(hub, true, prefs, ok())
+        assertTrue(empty.notify.isEmpty())
+        assertEquals(NotifyRules.EMPTY_BASELINE, prefs.stored?.second)
+        val first = NotifyRules.poll(hub, true, prefs, ok(msg("a", 1)))
+        assertEquals(listOf(msg("a", 1)), first.notify)
+    }
+
+    @Test
+    fun blockedNotificationsKeepTheCursorSoMessagesShowWhenAllowed() {
+        val prefs = MemoryPrefs()
+        NotifyRules.poll(hub, true, prefs, ok(msg("a", 1)))
+        val blocked = NotifyRules.poll(hub, true, prefs, ok(msg("a", 2)), canPost = false)
+        assertTrue(blocked.notify.isEmpty())
+        assertEquals("blocked", blocked.state)
+        assertEquals(msg("a", 1).position(), prefs.stored?.second)
+        val later = NotifyRules.poll(hub, true, prefs, ok(msg("a", 2)))
+        assertEquals(listOf(msg("a", 2)), later.notify)
+    }
+
+    @Test
     fun oneNotificationPerMessageAcrossReconnectAndRestart() {
         val prefs = MemoryPrefs()
         NotifyRules.poll(hub, true, prefs, ok(msg("a", 1)))

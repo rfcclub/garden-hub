@@ -346,6 +346,7 @@
   const NOTIFY_REASONS = {
     'permission-denied': 'Notifications are off: the notification permission was refused.',
     disconnected: 'Disconnected from the hub. New messages show only while the app is open.',
+    blocked: 'Notifications are blocked in system settings. Allow the Messages channel to see new messages.',
     revoked: 'Notifications are off: this device was removed from the hub. Pair again.',
     'not-paired': 'Notifications are off: this device is not paired.',
     stopped: 'Notifications are off: the system stopped the background service.',

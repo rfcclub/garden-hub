@@ -104,8 +104,8 @@ class NotifyService : Service() {
         val current = bridge ?: return "disconnected"
         val paired = current.paired()
         val reply = if (store.enabledSetting && paired) fetchLatest(current) else NotifyRules.Reply(0, emptyList())
-        val outcome = NotifyRules.poll(bridgeHub ?: hubUrl, current.paired() && paired, store, reply)
-        if (outcome.notify.isNotEmpty() && canPost()) post(outcome, store.showText)
+        val outcome = NotifyRules.poll(bridgeHub ?: hubUrl, current.paired() && paired, store, reply, canPost())
+        if (outcome.notify.isNotEmpty()) post(outcome, store.showText)
         return outcome.state
     }
 
@@ -138,7 +138,15 @@ class NotifyService : Service() {
         return NotifyRules.Reply(status, latest)
     }
 
-    private fun canPost(): Boolean = notificationManager().areNotificationsEnabled()
+    private fun canPost(): Boolean {
+        val manager = notificationManager()
+        if (!manager.areNotificationsEnabled()) return false
+        if (Build.VERSION.SDK_INT >= 26) {
+            val channel = manager.getNotificationChannel(CHANNEL_MESSAGES)
+            if (channel != null && channel.importance == NotificationManager.IMPORTANCE_NONE) return false
+        }
+        return true
+    }
 
     private fun post(outcome: NotifyRules.Outcome, showText: Boolean) {
         val manager = notificationManager()
@@ -208,6 +216,7 @@ class NotifyService : Service() {
     private fun describe(state: String): String = when (state) {
         "connected" -> "Watching for new messages"
         "disconnected" -> "Disconnected from the hub. Retrying."
+        "blocked" -> "Messages are blocked in system settings"
         else -> "Notifications are off"
     }
 

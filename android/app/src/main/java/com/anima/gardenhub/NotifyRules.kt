@@ -26,6 +26,9 @@ object NotifyRules {
         fun position(): Cursor = Cursor(createdAt, messageId)
     }
 
+    /** The baseline cursor for a hub with no messages yet: it sorts before every real message. */
+    val EMPTY_BASELINE = Cursor("", "")
+
     /** What one poll decides: which conversations notify, and the cursor to store. */
     data class Plan(val notify: List<Latest>, val summary: Boolean, val cursor: Cursor?)
 
@@ -64,7 +67,7 @@ object NotifyRules {
     ): Plan {
         if (!enabled || !paired) return Plan(emptyList(), false, cursor)
         val seen = latest.maxOfOrNull { it.position() }
-        if (cursor == null) return Plan(emptyList(), false, seen)
+        if (cursor == null) return Plan(emptyList(), false, seen ?: EMPTY_BASELINE)
         val fresh = latest
             .filter {
                 notifyDecision(
@@ -100,7 +103,7 @@ object NotifyRules {
      * device credential (401) means the device was revoked: the cursor is dropped
      * and nothing notifies.
      */
-    fun poll(hubUrl: String, paired: Boolean, prefs: Prefs, reply: Reply): Outcome {
+    fun poll(hubUrl: String, paired: Boolean, prefs: Prefs, reply: Reply, canPost: Boolean = true): Outcome {
         if (!prefs.enabled()) return Outcome(emptyList(), false, "off")
         if (!paired) return Outcome(emptyList(), false, "not-paired")
         if (reply.status == 401) {
@@ -108,6 +111,8 @@ object NotifyRules {
             return Outcome(emptyList(), false, "revoked")
         }
         if (reply.status != 200) return Outcome(emptyList(), false, "disconnected")
+        // The system blocks our notifications: keep the cursor so the messages show once it is allowed.
+        if (!canPost && prefs.cursor(hubUrl) != null) return Outcome(emptyList(), false, "blocked")
         val before = prefs.cursor(hubUrl)
         val planned = plan(before, reply.latest, prefs.muted(), prefs.enabled(), paired)
         val after = planned.cursor
