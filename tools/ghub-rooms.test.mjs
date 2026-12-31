@@ -447,7 +447,8 @@ test('a mention in a reply is forwarded on the hub timer without reading the roo
   const annSend = sent.findIndex((s) => s.to === ann) + 1;
   items.push({
     cursor: 1, conversationId: 'conv-in-1', from: ann, sender: 'mesh-service@local', replyTo: `conv-${annSend}`,
-    body: 'over to you @ben-3c4d', createdAt: '2026-12-10T10:00:00.000Z',
+    // Written after the room exists: a reply belongs to the members of that moment.
+    body: 'over to you @ben-3c4d', createdAt: '2026-12-10T11:00:00.000Z',
   });
   tick();
   await new Promise((resolve) => setTimeout(resolve, 100));
