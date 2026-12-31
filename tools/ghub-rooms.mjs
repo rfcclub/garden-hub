@@ -423,6 +423,10 @@ export function createRoomService({ dir, mail, now = () => new Date(), fileOps =
       created_at: room.created_at,
       latest_at: last ? last.at : room.created_at,
       latest_body: last ? last.body.slice(0, 200) : null,
+      // Who wrote the latest message, so a client can tell a member's reply
+      // from the owner's own message and notify once per message (#353).
+      latest_id: last ? last.id : null,
+      latest_kind: last ? last.kind : null,
     };
   }
 

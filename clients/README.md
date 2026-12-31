@@ -23,6 +23,15 @@ opens the system window on macOS and an installed Chromium/Edge app window on
 Windows and Linux. A public hub over plain HTTP is refused; https anywhere and
 plain HTTP only to a loopback or private-network host are allowed.
 
+### Windows app and notifications (#353)
+
+`scripts/install-windows.ps1` installs the desktop host for the current user
+(Start menu entry, background start at sign-in, `garden-hub://` link). The host
+polls the hub with the device token and raises a Windows notification for each
+new message or room reply; clicking it opens that conversation. See
+[docs/windows-app.md](../docs/windows-app.md) for the design, the behavior and
+what was not checked on a real Windows machine.
+
 ## Android
 
 `android/` is a standard Gradle Android application (minSdk 26, compileSdk 35).
