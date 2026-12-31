@@ -696,12 +696,33 @@ test('ARTBOARD-13b: the Motion button, not the device setting, decides whether t
       if (stripped[end] === '{') depth++;
       else if (stripped[end] === '}' && --depth === 0) break;
     }
-    if (stripped.slice(at, open).includes('prefers-reduced-motion')) blocks.push(stripped.slice(open, end + 1));
+    if (/prefers-reduced-motion\s*:\s*reduce/.test(stripped.slice(at, open))) blocks.push(stripped.slice(open, end + 1));
   }
+  // A selector reaches the floor when it names the floor, a colony part or the motion switch,
+  // or its last compound is universal or a root element (so it matches inside the floor).
+  const reaches = selector => selector.split(',').some(part => {
+    const text = part.trim();
+    if (/colony-|data-motion/.test(text)) return true;
+    const last = text.split(/[\s>+~]+/).pop().replace(/::?[\w-]+(\([^)]*\))?/g, '').replace(/^$/, '*');
+    return last === '*' || /^(?:html|body)$/.test(last);
+  });
+  // A declaration removes motion when it sets none or a zero time (vendor prefix allowed).
+  const stopsMotion = decls => decls.split(';').some(decl => {
+    const m = /^\s*(?:-\w+-)?(animation|transition)(-[\w-]+)?\s*:\s*([^!]*)/.exec(decl);
+    if (!m) return false;
+    const [, , longhand, value] = m;
+    if (!longhand) return /\bnone\b|(?:^|\s)0(?:\.0+)?m?s\b/.test(value);
+    if (longhand === '-name' || longhand === '-property') return /^\s*none\s*$/.test(value);
+    if (longhand === '-duration') return /^\s*0(?:\.0+)?m?s\s*$/.test(value);
+    return false;
+  });
   for (const body of blocks) {
-    assert.ok(!/(?:^|[\s{;])(?:animation|transition)[\w-]*\s*:/.test(body), 'a device setting must not stop the floor; the Motion button does');
+    const inner = body.slice(1, -1);
+    for (const rule of inner.matchAll(/([^{}]+)\{([^{}]*)\}/g)) {
+      assert.ok(!(reaches(rule[1]) && stopsMotion(rule[2])), 'a device setting must not stop the floor; the Motion button does: ' + rule[1].trim());
+    }
   }
-  assert.ok(/\.colony-floor\[\s*data-motion\s*=\s*["']?off["']?\s*\]\s*\*[^{]*\{[^}]*animation\s*:\s*none/.test(css), 'the Motion button switch must reach the floor');
+  assert.ok(/\.colony-floor\[\s*data-motion\s*=\s*["']?off["']?\s*\]\s*\*[^{]*\{[^}]*animation\s*:\s*none/.test(stripped), 'the Motion button switch must reach the floor');
 });
 
 test('ARTBOARD-14: a held work lane names its provider and an unknown one says nothing', async () => {
