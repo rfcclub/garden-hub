@@ -2197,12 +2197,68 @@ const eventsBody = $('#events-body'), eventsStatus = $('#events-status'), events
   const agentChatBody = $('#agent-chat-body');
   const agentChatSubmit = $('#agent-chat-submit');
   const agentChatStatus = $('#agent-chat-status');
-  const agentChat = { peer: '', threadId: null, latestId: null, timer: null, token: 0, loading: '', texts: new Map(), pending: new Map(), sending: new Set() };
+  const agentChatFile = $('#agent-chat-file');
+  const agentChatFiles = $('#agent-chat-files');
+  const agentChat = { peer: '', threadId: null, latestId: null, timer: null, token: 0, loading: '', texts: new Map(), pending: new Map(), sending: new Set(), files: [] };
+
+  // Files of a message (#336). Images show inline; any other file is a download
+  // link. The name is display text set with textContent; the address is built
+  // from the id alone. An expired file shows as expired and has no link.
+  function attachmentNodes(attachments) {
+    const nodes = [];
+    for (const file of Array.isArray(attachments) ? attachments : []) {
+      if (!file || typeof file.id !== 'string' || !/^[a-f0-9]{32}$/.test(file.id)) continue;
+      const name = typeof file.name === 'string' ? file.name : 'file';
+      const href = `/api/mail/attachments/${file.id}`;
+      const box = element('div', undefined, 'agent-chat-attachment');
+      if (file.expired) {
+        box.append(element('span', `${name} (expired)`, 'meta'));
+      } else if (typeof file.type === 'string' && file.type.startsWith('image/')) {
+        const image = document.createElement('img');
+        image.src = href;
+        image.alt = name;
+        image.loading = 'lazy';
+        box.append(image);
+      } else {
+        const link = element('a', name);
+        link.href = href;
+        link.setAttribute('download', name);
+        box.append(link);
+      }
+      nodes.push(box);
+    }
+    return nodes;
+  }
+
+  function drawAgentChatFiles() {
+    if (!agentChatFiles) return;
+    agentChatFiles.replaceChildren(...agentChat.files.map((file) => element('span', file.name, 'meta')));
+  }
+
+  async function uploadAgentChatFile(file) {
+    const say = (words) => { agentChatStatus.textContent = words; };
+    say('Uploading…');
+    try {
+      const response = await fetch(`/api/mail/attachments?name=${encodeURIComponent(file.name)}`, {
+        method: 'POST', credentials: 'same-origin', headers: { 'content-type': 'application/octet-stream' }, body: file,
+      });
+      const body = await response.json().catch(() => null);
+      if (response.ok && body?.attachment?.id) {
+        agentChat.files.push(body.attachment);
+        drawAgentChatFiles();
+        say('');
+      } else {
+        say(mailErrorMessage(response.status, body));
+      }
+    } catch {
+      say('Upload failed.');
+    }
+  }
 
   function renderAgentChat(actor, messages) {
     // A refresh must not move the reader: redraw only on a change, and follow the
     // newest message only when the view was already at the bottom.
-    const drawn = JSON.stringify(messages.map((msg) => [msg.id, msg.delivery?.stage, msg.delivery?.state]));
+    const drawn = JSON.stringify(messages.map((msg) => [msg.id, msg.delivery?.stage, msg.delivery?.state, (msg.attachments || []).map((file) => [file.id, file.expired === true])]));
     if (agentChatList.dataset.drawn === drawn) return;
     const follow = !agentChatList.dataset.drawn
       || agentChatList.scrollHeight - agentChatList.scrollTop - agentChatList.clientHeight < 24;
@@ -2215,8 +2271,10 @@ const eventsBody = $('#events-body'), eventsStatus = $('#events-status'), events
       const row = element('article', undefined, 'agent-chat-message');
       row.dataset.mine = String(mine);
       const when = formatTime(msg.created_at) || 'time unknown';
+      const shown = (msg.body == null ? '' : String(msg.body)).replace(/\[attachment:[a-f0-9]{32}\]/g, '').trim();
       row.append(
-        element('p', msg.body == null ? '' : String(msg.body)),
+        element('p', shown),
+        ...attachmentNodes(msg.attachments),
         element('small', (mine ? 'You · ' + mailStageLabel(msg.delivery) + ' · ' : '') + when),
       );
       agentChatList.append(row);
@@ -2326,6 +2384,7 @@ const eventsBody = $('#events-body'), eventsStatus = $('#events-status'), events
     const pending = agentChat.pending.get(peer);
     if (pending && pending.body === text) return pending;
     const request = { commandId: generateMailCommandId(), to: peer, body: text };
+    if (agentChat.files.length) request.attachments = agentChat.files.map((file) => file.id);
     if (agentChat.threadId) request.threadId = agentChat.threadId;
     if (agentChat.threadId && agentChat.latestId) request.replyTo = agentChat.latestId;
     agentChat.pending.set(peer, request);
@@ -2339,8 +2398,8 @@ const eventsBody = $('#events-body'), eventsStatus = $('#events-status'), events
 
   async function sendAgentChat() {
     const peer = agentChat.peer;
-    const text = agentChatBody.value;
-    if (!peer || !text.trim() || agentChat.sending.has(peer)) return;
+    const text = agentChatBody.value.trim() === '' && agentChat.files.length ? 'Attachment' : agentChatBody.value;
+    if (!peer || (!text.trim() && !agentChat.files.length) || agentChat.sending.has(peer)) return;
     if (text.length > MAIL_MAX_BODY_CHARS) {
       agentChatStatus.textContent = 'Message is too long.';
       return;
@@ -2352,6 +2411,8 @@ const eventsBody = $('#events-body'), eventsStatus = $('#events-status'), events
       agentChat.pending.delete(peer);
       if (agentChat.texts.get(peer) === text) agentChat.texts.delete(peer);
       if (agentChat.peer === peer && agentChatBody.value === text) agentChatBody.value = '';
+      agentChat.files = [];
+      drawAgentChatFiles();
       say('Sent. Each message shows whether the mesh accepted it.');
       agentChat.loading = '';
       await loadAgentChat();
@@ -2376,6 +2437,15 @@ const eventsBody = $('#events-body'), eventsStatus = $('#events-status'), events
       event.preventDefault();
       void sendAgentChat();
     });
+    if (agentChatFile) {
+      agentChatFile.addEventListener('change', async () => {
+        for (const file of Array.from(agentChatFile.files || [])) {
+          if (agentChat.files.length >= 4) { agentChatStatus.textContent = 'A message holds at most 4 files.'; break; }
+          await uploadAgentChatFile(file);
+        }
+        agentChatFile.value = '';
+      });
+    }
     agentChatBody.addEventListener('input', () => {
       if (agentChat.peer) agentChat.texts.set(agentChat.peer, agentChatBody.value);
     });
@@ -3191,9 +3261,9 @@ const eventsBody = $('#events-body'), eventsStatus = $('#events-status'), events
       if (!quiet) roomsStatus('Could not open the room.', 'error');
       return;
     }
+    if (roomsState.selected !== roomId) roomsState.commandId = null;
     roomsState.selected = roomId;
     roomsState.room = res.body.room;
-    roomsState.commandId = null;
     renderRoom();
     await roomsCall(`/api/mail/rooms/${encodeURIComponent(roomId)}/read`, {});
     const summary = roomsState.rooms.find((room) => room.id === roomId);

@@ -51,6 +51,9 @@ import { decideSyncQueueAction } from './ghub-mesh-queue-rules.ts';
 import { acceptHistorySend } from './ghub-mesh-history-rules.ts';
 import { admitRecipient } from './ghub-mesh-recipient-rules.ts';
 import { readMeshHistory } from './ghub-mesh-history.mjs';
+import {
+  AttachmentError, createAttachmentStore, deliveryTrailer, stripDeliveryTrailer,
+} from './ghub-attachments.mjs';
 
 const LEDGER_FILE = 'owner-mail-receipts.json';
 const LEDGER_VERSION = 1;
@@ -199,13 +202,14 @@ function findSameReply(store, replyTo, body) {
   return messages.find((m) => m.replyTo === replyTo && m.body === body) ?? null;
 }
 
-function computePayloadHash({ to, body, threadId, replyTo }) {
+function computePayloadHash({ to, body, threadId, replyTo, attachments }) {
   return createHash('sha256')
     .update(JSON.stringify({
       to,
       body,
       threadId: threadId ?? null,
       replyTo: replyTo ?? null,
+      ...(Array.isArray(attachments) && attachments.length > 0 ? { attachments } : {}),
     }))
     .digest('hex');
 }
@@ -269,6 +273,7 @@ export function createDashboardMail({
   recipientAddresses = [],
   meshTransport = null,
   retentionDays = DEFAULT_RETENTION_DAYS,
+  attachmentLimits = {},
   maxStoredMessages = DEFAULT_MAX_STORED_MESSAGES,
   now = () => new Date(),
   fileOps = null,
@@ -297,6 +302,7 @@ export function createDashboardMail({
       getReceipt: unavailable,
       meshInfo: () => ({ source: 'available', configured: false, agent: null, addresses: {}, cursor: 0, tracked: 0 }),
       syncMesh: async () => unavailable(),
+      attachments: null,
     };
   }
 
@@ -304,6 +310,23 @@ export function createDashboardMail({
     throw new Error('mailDir must be a non-empty string');
   }
   const normalizedMailDir = mailDir.trim();
+
+  // Chat attachments (#336): the store beside the mail store. Files live as long
+  // as the messages do, so the retention is the mail retention.
+  const attachmentStore = createAttachmentStore({
+    dir: join(normalizedMailDir, 'attachments'),
+    limits: { ...attachmentLimits, retentionDays: Math.max(1, retentionDays) },
+    now,
+  });
+  // The store throws AttachmentError; the mail surface speaks DashboardMailError.
+  function viaAttachments(fn) {
+    try {
+      return fn();
+    } catch (error) {
+      if (error instanceof AttachmentError) fail(error.status, error.message, error.reason);
+      throw error;
+    }
+  }
 
   const configuredPeers = new Set(peers.map((peer) => peer.trim()));
   configuredPeers.add(normalizedActor);
@@ -1137,15 +1160,26 @@ export function createDashboardMail({
     };
   }
 
+  function attachmentsOf(messageId) {
+    let found = [];
+    try {
+      found = attachmentStore.forMessage(messageId);
+    } catch {
+      found = [];
+    }
+    return found.length === 0 ? {} : { attachments: found };
+  }
+
   function projectMessage(message, transportReceipts) {
     return {
       id: message.id,
       thread_id: message.threadId,
       from: message.from,
       to: message.to,
-      body: message.body,
+      body: stripDeliveryTrailer(message.body),
       created_at: message.createdAt,
       ...(message.replyTo === undefined ? {} : { reply_to: message.replyTo }),
+      ...attachmentsOf(message.id),
       delivery: message.delivery ?? deliveryFor(message, transportReceipts),
     };
   }
@@ -1302,7 +1336,7 @@ export function createDashboardMail({
   }
 
   // One recipient: the existing single-message path, unchanged in behaviour.
-  async function sendOne({ id, to, body, threadId, replyTo, payloadHash, original, peerSet, fanout = false }) {
+  async function sendOne({ id, to, body, threadId, replyTo, payloadHash, original, peerSet, fanout = false, attachmentMetas = [] }) {
     const store = hasHistory ? null : storeFor(peerSet);
     const running = inflight.get(`${id}\u0000${to}`);
     if (running) {
@@ -1313,8 +1347,20 @@ export function createDashboardMail({
       return { ...receipt, duplicate: true };
     }
 
+    // The recipient reads the files from the delivered text: a recipient on the
+    // hub's machine gets the local path, any other recipient is told it cannot
+    // fetch the file yet.
+    const attachmentIds = attachmentMetas.map((meta) => meta.id);
+    const localRecipient = !hasHistory && !MESH_ID_PATTERN.test(to);
+    const storeBody = body + deliveryTrailer(attachmentMetas, { local: localRecipient, pathFor: (fileId) => attachmentStore.localPath(fileId) });
+    const meshBody = body + deliveryTrailer(attachmentMetas, { local: false });
+
     const task = (async () => {
-      if (hasHistory) return sendHistoryOne({ id, to, body, threadId, payloadHash, fanout, original });
+      if (hasHistory) {
+        const sent = await sendHistoryOne({ id, to, body: meshBody, threadId, payloadHash, fanout, original });
+        attachmentStore.finalize(attachmentIds, id, sent?.outcome?.message_id ?? sent?.message_id);
+        return sent;
+      }
       const existing = await withLedgerLock(() => {
         const entries = loadLedger().entries;
         // A command id claimed by a fan-out holds a command-level snapshot; a
@@ -1334,10 +1380,10 @@ export function createDashboardMail({
       }
 
       const msg = original && original.to === normalizedActor
-        ? store.replyMessage({ messageId: original.id, body })
+        ? store.replyMessage({ messageId: original.id, body: storeBody })
         : store.sendMessage({
             to,
-            body,
+            body: storeBody,
             ...(threadId === null ? {} : { threadId }),
             ...(replyTo === null ? {} : { replyTo }),
           });
@@ -1346,7 +1392,8 @@ export function createDashboardMail({
       // is wired. The Mesh call is idempotent by message id, so a retry after a
       // crash reuses the same conversation instead of sending twice. A Mesh
       // failure never loses the local message: its stage simply stays accepted.
-      const meshOutcome = await sendOverMesh({ to: msg.to, body, messageId: msg.id });
+      attachmentStore.finalize(attachmentIds, id, msg.id);
+      const meshOutcome = await sendOverMesh({ to: msg.to, body: meshBody, messageId: msg.id });
       if (meshOutcome) recordMeshSend({ messageId: msg.id, threadId: msg.threadId, to: msg.to, outcome: meshOutcome });
 
       const at = clockIso();
@@ -1396,8 +1443,13 @@ export function createDashboardMail({
     return task;
   }
 
-  async function sendMessage({ commandId, to, body, threadId, replyTo } = {}) {
+  async function sendMessage({ commandId, to, body, threadId, replyTo, attachments } = {}) {
     const id = validateCommandId(commandId);
+    let attachmentIds = [];
+    if (attachments !== undefined && attachments !== null) {
+      if (!Array.isArray(attachments)) fail(400, 'attachments must be a list of ids', 'invalid-attachments');
+      attachmentIds = [...new Set(attachments)];
+    }
 
     if (typeof body !== 'string' || body.trim() === '') {
       fail(400, 'Message body must not be empty', 'empty-body');
@@ -1480,8 +1532,12 @@ export function createDashboardMail({
 
     // A single message keeps the original payload shape so existing receipts
     // and idempotent replays are unchanged.
+    if (attachmentIds.length > 0 && !single) {
+      fail(400, 'Attachments need a single recipient', 'attachments-single-recipient');
+    }
     const payloadBase = single
-      ? { to: recipients[0], body, threadId: resolvedThreadId, replyTo: normalizedReplyTo }
+      ? { to: recipients[0], body, threadId: resolvedThreadId, replyTo: normalizedReplyTo,
+          ...(attachmentIds.length > 0 ? { attachments: attachmentIds } : {}) }
       : { to: [...recipients].sort(), body, threadId: resolvedThreadId, replyTo: normalizedReplyTo };
 
     if (single) {
@@ -1492,16 +1548,23 @@ export function createDashboardMail({
       if (claimedByFanout) {
         fail(409, 'Command id already used with different payload', 'command-id-conflict');
       }
-      return sendOne({
-        id,
-        to: recipients[0],
-        body,
-        threadId: resolvedThreadId,
-        replyTo: normalizedReplyTo,
-        payloadHash,
-        original,
-        peerSet,
-      });
+      const attachmentMetas = viaAttachments(() => attachmentStore.claim(attachmentIds, id));
+      try {
+        return await sendOne({
+          id,
+          to: recipients[0],
+          body,
+          threadId: resolvedThreadId,
+          replyTo: normalizedReplyTo,
+          payloadHash,
+          original,
+          peerSet,
+          attachmentMetas,
+        });
+      } catch (error) {
+        attachmentStore.release(attachmentIds, id);
+        throw error;
+      }
     }
 
     // Fan-out: one receipt per recipient, each reporting its own outcome. A
@@ -1810,5 +1873,6 @@ export function createDashboardMail({
     getReceipt,
     meshInfo,
     syncMesh,
+    attachments: attachmentStore,
   };
 }

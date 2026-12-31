@@ -485,11 +485,13 @@ export function createRoomService({ dir, mail, now = () => new Date(), fileOps =
   }
 
   function addMember(roomId, value) {
-    return serial(() => {
+    return serial(async () => {
       const room = roomOf(roomId);
       const member = cleanMember(value, addressable());
       if (room.members.includes(member)) return { source: 'available', room: detail(room) };
       if (room.members.length >= MAX_MEMBERS) fail(400, 'Too many members', 'too-many-members');
+      // Store replies written so far with the membership they were written under.
+      await ingestReplies(room);
       room.members.push(member);
       notice(room, `${member} was added to the room.`);
       save();
@@ -498,10 +500,11 @@ export function createRoomService({ dir, mail, now = () => new Date(), fileOps =
   }
 
   function removeMember(roomId, value) {
-    return serial(() => {
+    return serial(async () => {
       const room = roomOf(roomId);
       const member = typeof value === 'string' ? value.trim() : '';
       if (!room.members.includes(member)) fail(404, 'Member not found', 'member-not-found');
+      await ingestReplies(room);
       room.members = room.members.filter((m) => m !== member);
       notice(room, `${member} was removed from the room.`);
       save();

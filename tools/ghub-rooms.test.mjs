@@ -284,6 +284,18 @@ test('a removed member receives nothing after removal, and nothing from the gap 
   assert.match(text, /\[room "Planning"\] members: alice, bob/);
 });
 
+test('a gap reply is stored before a re-add, so bob never gets it without the room being opened', async () => {
+  const env = setup();
+  const room = await makeRoom(env);
+  await env.rooms.postMessage(room.id, { commandId: 'g1', body: 'before' });
+  await env.rooms.removeMember(room.id, 'bob');
+  env.reply('alice', 'secret in the gap, @bob are you there');
+  await env.rooms.addMember(room.id, 'bob');
+  await env.rooms.postMessage(room.id, { commandId: 'g2', body: 'bob is back' });
+  await env.open(room.id);
+  for (const sent of env.sentTo('bob')) assert.doesNotMatch(sent.body, /secret in the gap/);
+});
+
 // ---------------------------------------------------------------------------
 // 5. Command id replay and restart
 

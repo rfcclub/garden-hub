@@ -6,6 +6,8 @@ import { mkdirSync, watch } from 'node:fs';
 
 import { createActivityReporter } from './ghub-mcp-activity.mjs';
 import { createStore } from './ghub-mcp-store.mjs';
+import { createAttachmentStore, referencedAttachmentIds } from './ghub-attachments.mjs';
+import { randomUUID } from 'node:crypto';
 import { createGithubAppAuth } from './ghub-mcp-github-app.mjs';
 import {
   CLAUDE_CHANNEL_CAPABILITY,
@@ -42,6 +44,15 @@ const tools = [
         body: { type: 'string' },
         threadId: { type: 'string' },
       },
+    },
+  },
+  {
+    name: 'attachment_add',
+    description: 'Copy a local file into the hub attachment store and return its attachment id. Put [attachment:<id>] in a message body to show the file to the owner. An id binds to the first message that references it.',
+    inputSchema: {
+      type: 'object',
+      required: ['path'],
+      properties: { path: { type: 'string' } },
     },
   },
   {
@@ -196,6 +207,25 @@ export function createMcpServer({
     throw new Error(`GHUB_MCP_WAKE_ADAPTER must be one of ${WAKE_MODES.join(', ')}, or empty for auto`);
   }
   const store = createStore({ root, actor, peers });
+  const attachments = createAttachmentStore({ dir: join(root, 'attachments') });
+
+  // A body that references [attachment:<id>] binds each id to the message it
+  // creates. A second message that references a bound id is refused.
+  function sendWithAttachments(body, send) {
+    const ids = referencedAttachmentIds(body);
+    if (ids.length === 0) return send();
+    const owner = `mcp-${randomUUID()}`;
+    attachments.claim(ids, owner);
+    let sent;
+    try {
+      sent = send();
+    } catch (error) {
+      attachments.release(ids, owner);
+      throw error;
+    }
+    attachments.finalize(ids, owner, sent.id);
+    return sent;
+  }
   let appAuthInstance;
   function appAuth() {
     appAuthInstance ??= githubApp ?? createGithubAppAuth();
@@ -298,7 +328,11 @@ export function createMcpServer({
   function callTool(name, args = {}) {
     switch (name) {
       case 'message_send':
-        return store.sendMessage(args);
+        return sendWithAttachments(args.body, () => store.sendMessage(args));
+      case 'attachment_add': {
+        const stored = attachments.addFromPath(args.path);
+        return { ...stored, reference: `[attachment:${stored.id}]` };
+      }
       case 'message_inbox':
         return store.inbox();
       case 'message_ack': {
@@ -307,7 +341,7 @@ export function createMcpServer({
         return acknowledged;
       }
       case 'message_reply':
-        return store.replyMessage(args);
+        return sendWithAttachments(args.body, () => store.replyMessage(args));
       case 'pr_watch': {
         if (!['author', 'reviewer'].includes(args.mode)) throw new Error('mode must be author or reviewer');
         const ref = github.parsePullRequestUrl(args.prUrl);
