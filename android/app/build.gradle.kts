@@ -73,5 +73,7 @@ dependencies {
     implementation("androidx.webkit:webkit:1.12.1")
     // The device token is kept in EncryptedSharedPreferences (Android Keystore).
     implementation("androidx.security:security-crypto:1.1.0-alpha06")
+    // QR decoding runs on the device: zxing's pure-Java reader, no network, no Play services.
+    implementation("com.google.zxing:core:3.5.3")
     testImplementation("junit:junit:4.13.2")
 }
