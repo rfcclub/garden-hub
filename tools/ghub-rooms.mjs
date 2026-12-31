@@ -27,7 +27,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { writeDurableJsonAtomically } from './ghub-mcp-store.mjs';
-import { carryMessage, forwardDecision, forwardsAfter, mayDeliver, roomCommand } from './ghub-rooms-rules.ts';
+import { carryMessage, forwardDecision, forwardsAfter, inRoomAt, mayDeliver, roomCommand } from './ghub-rooms-rules.ts';
 
 const STATE_FILE = 'rooms.json';
 const STATE_VERSION = 1;
@@ -290,6 +290,33 @@ export function createRoomService({ dir, mail, now = () => new Date(), fileOps =
     return found;
   }
 
+  // The members the room had at a moment. A room stored before stays were
+  // recorded keeps its current members.
+  function membersAt(room, atIso) {
+    const wrote = Date.parse(atIso);
+    const stays = room.stays ?? {};
+    if (Number.isNaN(wrote)) return [...room.members];
+    const found = [];
+    for (const [member, list] of Object.entries(stays)) {
+      if (list.some(([joined, left]) => inRoomAt(joined, left, wrote) === 1)) found.push(member);
+    }
+    for (const member of room.members) {
+      if (!stays[member] && !found.includes(member)) found.push(member);
+    }
+    return found;
+  }
+
+  function openStay(room, member) {
+    room.stays ??= {};
+    (room.stays[member] ??= []).push([Date.parse(clockIso()), -1]);
+  }
+
+  function closeStay(room, member) {
+    const list = room.stays?.[member];
+    const open = list?.find((stay) => stay[1] < 0);
+    if (open) open[1] = Date.parse(clockIso());
+  }
+
   async function ingestReplies(room) {
     const candidates = [];
     const recent = room.messages.filter((m) => m.kind !== 'notice').slice(-SCAN_WINDOW);
@@ -321,11 +348,12 @@ export function createRoomService({ dir, mail, now = () => new Date(), fileOps =
       || String(a.item.id).localeCompare(String(b.item.id)));
     for (const { item, origin } of candidates) {
       if (room.seen[item.id]) continue;
+      const writtenAt = typeof item.created_at === 'string' && item.created_at !== '' ? item.created_at : clockIso();
       const reply = appendMessage(room, {
         kind: 'reply',
         from: origin.member,
         body: item.body.slice(0, MAX_ROOM_BODY_CHARS),
-        members: [...room.members],
+        members: membersAt(room, writtenAt),
         root: origin.trigger.root,
         reply_to: origin.trigger.id,
       });
@@ -343,6 +371,7 @@ export function createRoomService({ dir, mail, now = () => new Date(), fileOps =
     const mentioned = mentionedMembers(reply.body, room.members);
     for (const member of room.members) {
       if (member === reply.from) continue;
+      if (!reply.members.includes(member)) continue;
       const isMentioned = mentioned.includes(member) ? 1 : 0;
       const used = room.forwards[reply.root] ?? 0;
       const decision = forwardDecision(0, isMentioned, used, FORWARD_LIMIT);
@@ -460,6 +489,7 @@ export function createRoomService({ dir, mail, now = () => new Date(), fileOps =
         commands: {},
         seen: {},
       };
+      for (const member of list) openStay(room, member);
       load().rooms[room.id] = room;
       save();
       return { source: 'available', room: detail(room) };
@@ -493,6 +523,7 @@ export function createRoomService({ dir, mail, now = () => new Date(), fileOps =
       // Store replies written so far with the membership they were written under.
       await refresh(room);
       room.members.push(member);
+      openStay(room, member);
       notice(room, `${member} was added to the room.`);
       save();
       return { source: 'available', room: detail(room) };
@@ -505,6 +536,7 @@ export function createRoomService({ dir, mail, now = () => new Date(), fileOps =
       const member = typeof value === 'string' ? value.trim() : '';
       if (!room.members.includes(member)) fail(404, 'Member not found', 'member-not-found');
       await refresh(room);
+      closeStay(room, member);
       room.members = room.members.filter((m) => m !== member);
       notice(room, `${member} was removed from the room.`);
       save();

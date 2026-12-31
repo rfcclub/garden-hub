@@ -76,3 +76,19 @@ export function roomCommand(claimed: number, samePayload: number): number {
   if (samePayload < 1) return 0
   return 2
 }
+
+// inRoomAt: was a member in the room when a message was written?
+//   joined: when the member's stay began, in ms.
+//   left:   when it ended in ms, or -1 while the member is still in.
+//   wrote:  when the message was written, in ms.
+//   result: 1 = in the room at that moment, 0 = away.
+// A reply belongs to the members of the room when it was written, not when the
+// hub ingests it.
+// gdp: law before_joining_is_away: wrote >= joined || result == 0
+// gdp: law after_leaving_is_away: left < 0 || wrote < left || result == 0
+// gdp: law inside_the_stay_is_in: wrote < joined || (left >= 0 && wrote >= left) || result == 1
+export function inRoomAt(joined: number, left: number, wrote: number): number {
+  if (wrote < joined) return 0
+  if (left >= 0 && wrote >= left) return 0
+  return 1
+}
