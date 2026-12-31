@@ -706,6 +706,15 @@
     return { code: rest.slice(0, at).trim(), hub: rest.slice(at + 1).trim() };
   }
 
+  // The reason a reply refused something. A reply that never arrived or has no
+  // body is named as such, never passed off as a bad address.
+  function refusalReason(result) {
+    if (result && result.body && result.body.reason) return result.body.reason;
+    if (result && result.unreachable) return 'shell-unreachable';
+    if (result && !result.body) return 'no-reply-from-app';
+    return 'hub-url-invalid';
+  }
+
   async function checkHub(address) {
     return call('/api/client/hub', { method: 'POST', body: { hub_url: address, preview: true } });
   }
@@ -798,14 +807,14 @@
       // The code is only sent once the user has seen the address it goes to.
       const checked = await checkHub(parsed.hub);
       if (!checked.ok || !checked.body) {
-        const reason = checked.body && checked.body.reason ? checked.body.reason : 'hub-url-invalid';
+        const reason = refusalReason(checked);
         setStatus('#pairing-status', `The scanned hub address was refused: ${reason}`, 'error');
         return;
       }
       if (checked.body.changed === true && scanned === true) {
         const applied = await applyHub(checked.body.hub_url);
         if (!applied.ok) {
-          const reason = applied.body && applied.body.reason ? applied.body.reason : 'hub-url-invalid';
+          const reason = refusalReason(applied);
           setStatus('#pairing-status', `Hub address refused: ${reason}`, 'error');
           return;
         }
@@ -876,7 +885,7 @@
     const field = $('#hub-address');
     const checked = await checkHub(field ? field.value : '');
     if (!checked.ok || !checked.body) {
-      const reason = checked.body && checked.body.reason ? checked.body.reason : 'hub-url-invalid';
+      const reason = refusalReason(checked);
       setStatus('#hub-status', `Hub address refused: ${reason}`, 'error');
       return;
     }
@@ -896,7 +905,7 @@
     if (!pending) return;
     const applied = await applyHub(pending.hub);
     if (!applied.ok) {
-      const reason = applied.body && applied.body.reason ? applied.body.reason : 'hub-url-invalid';
+      const reason = refusalReason(applied);
       setStatus(pending.kind === 'pair' ? '#pairing-status' : '#hub-status', `Hub address refused: ${reason}`, 'error');
       return;
     }
