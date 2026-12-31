@@ -263,6 +263,43 @@
               </form>
             </section>
           </div>
+          <section class="panel mail-rooms-panel" id="rooms-panel" aria-labelledby="rooms-heading">
+            <div class="panel-heading"><div><p class="overline">ROOMS</p><h2 id="rooms-heading">Chat rooms</h2></div><span class="quiet-badge">Fixed members</span></div>
+            <p id="rooms-status" class="meta" role="status" aria-live="polite">No rooms loaded.</p>
+            <form id="rooms-create-form" class="mail-form" novalidate>
+              <div class="mail-field">
+                <label for="rooms-create-name">New room</label>
+                <input id="rooms-create-name" name="name" maxlength="80" autocomplete="off" placeholder="Room name" />
+              </div>
+              <div class="mail-form-actions"><button class="secondary-button mail-send-button" id="rooms-create-submit" type="submit">Create room</button></div>
+            </form>
+            <div class="mail-workspace">
+              <div id="rooms-list" class="mail-threads-list"></div>
+              <section id="room-detail" aria-labelledby="room-title" hidden>
+                <div class="panel-heading"><div><p class="overline">ROOM</p><h2 id="room-title"></h2></div></div>
+                <div class="mail-form-actions">
+                  <button class="secondary-button" id="room-rename" type="button">Rename</button>
+                  <button class="secondary-button" id="room-delete" type="button">Delete</button>
+                </div>
+                <p class="meta" id="room-members-label">Members</p>
+                <ul id="room-members" class="mail-fanout-list"></ul>
+                <div class="mail-field">
+                  <label for="room-member-add">Add a member</label>
+                  <select id="room-member-add"></select>
+                  <button class="secondary-button" id="room-member-add-button" type="button">Add member</button>
+                </div>
+                <p id="room-status" class="meta mail-action-status" role="status" aria-live="polite"></p>
+                <div id="room-messages" class="mail-messages"></div>
+                <form id="room-send-form" class="mail-form" novalidate>
+                  <div class="mail-field">
+                    <label for="room-send-body">Message</label>
+                    <textarea id="room-send-body" name="body" rows="3" maxlength="10000" placeholder="Write to the room. Mention a member as @name to forward a reply."></textarea>
+                  </div>
+                  <div class="mail-form-actions"><button class="secondary-button mail-send-button" id="room-send-submit" type="submit">Send to room</button></div>
+                </form>
+              </section>
+            </div>
+          </section>
           <section class="panel mail-pairing-panel" id="pairing-panel" aria-labelledby="pairing-heading" hidden>
             <div class="panel-heading"><div><p class="overline">PAIR A DEVICE</p><h2 id="pairing-heading">Desktop and mobile apps</h2></div><button class="secondary-button" id="pairing-new" type="button">New code</button></div>
             <p class="meta" id="pairing-status" role="status" aria-live="polite">No pairing code issued. A code is single use and expires after ten minutes.</p>

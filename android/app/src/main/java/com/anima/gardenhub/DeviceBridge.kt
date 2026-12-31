@@ -115,8 +115,8 @@ class DeviceBridge(
         if (!pathStable(path)) return false
         val clean = path.substringBefore('?')
         if (method == "POST" && clean == "/api/pairing/redeem") return true
-        if (method == "GET" && READ_PATTERN.matches(clean)) return hasToken
-        if (method == "POST" && SEND_PATHS.contains(clean)) return hasToken
+        if (method == "GET" && (READ_PATTERN.matches(clean) || isRoomRead(clean))) return hasToken
+        if (method == "POST" && (SEND_PATHS.contains(clean) || isRoomSend(clean))) return hasToken
         // Approval list and approval: the device token and a secure transport are required.
         if (method == "GET" && clean == "/api/device/approvals") return hasToken && secureTransport()
         if (method == "POST" && clean == "/api/device/approve") return hasToken && secureTransport()
@@ -212,6 +212,22 @@ class DeviceBridge(
 
     private fun error(status: Int, reason: String): JSONObject =
         envelope(status, JSONObject().put("error", reason).put("reason", reason))
+
+    // Room paths are matched by segment, without a regex. Mirrors MAIL_ROOM_SEND in tools/ghub-client.mjs (#334).
+    private fun isRoomRead(clean: String): Boolean {
+        if (clean == ROOMS) return true
+        if (!clean.startsWith("$ROOMS/")) return false
+        val id = clean.removePrefix("$ROOMS/")
+        return id.isNotEmpty() && !id.contains('/')
+    }
+
+    private fun isRoomSend(clean: String): Boolean {
+        if (clean == ROOMS) return true
+        if (!clean.startsWith("$ROOMS/")) return false
+        val rest = clean.removePrefix("$ROOMS/")
+        val slash = rest.indexOf('/')
+        return slash > 0 && ROOM_ACTIONS.contains(rest.substring(slash + 1))
+    }
 
     companion object {
         private const val TOKEN_KEY = "device-token"
@@ -337,5 +353,7 @@ class DeviceBridge(
         private val UNSAFE_PATH = Regex("\\\\|#|(^|/)\\.\\.?(/|$)|//|%(2f|5c)", RegexOption.IGNORE_CASE)
         private val READ_PATTERN = Regex("^/api/mail/(peers|recipients|mesh|threads(/[^/]+)?|commands/[^/]+)$")
         private val SEND_PATHS = setOf("/api/mail/messages", "/api/mail/mesh/sync")
+        private const val ROOMS = "/api/mail/rooms"
+        private val ROOM_ACTIONS = setOf("rename", "delete", "messages", "read", "members/add", "members/remove")
     }
 }

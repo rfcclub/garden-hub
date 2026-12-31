@@ -3235,6 +3235,202 @@ const eventsBody = $('#events-body'), eventsStatus = $('#events-status'), events
     }
   }
 
+  // ---- Chat rooms (#334) ----------------------------------------------
+  // Fixed members and one shared timeline. Every name and message is inserted
+  // as text, never as HTML.
+  const roomsState = { rooms: [], selected: null, room: null, commandId: null, sending: false };
+
+  function roomsStatus(text, kind = '') {
+    const node = $('#rooms-status');
+    if (node) setMailActionStatus(node, text, kind);
+  }
+
+  async function roomsCall(path, jsonBody = null) {
+    const res = await mailFetch(path, jsonBody === null ? {} : { method: 'POST', jsonBody }).catch(() => null);
+    return res || { ok: false, status: 0, body: null };
+  }
+
+  function renderRoomList() {
+    const list = $('#rooms-list');
+    if (!list) return;
+    list.replaceChildren();
+    for (const room of roomsState.rooms) {
+      const button = element('button', undefined, 'mail-thread-item');
+      button.type = 'button';
+      if (room.id === roomsState.selected) button.setAttribute('aria-current', 'true');
+      button.append(
+        element('span', room.name, 'mail-thread-peer'),
+        element('span', `${room.members.length} member(s)${room.unread > 0 ? ` · ${room.unread} unread` : ''}`, 'mail-thread-meta'),
+      );
+      if (room.latest_body) button.append(element('p', room.latest_body, 'mail-thread-preview'));
+      button.addEventListener('click', () => { void openRoom(room.id); });
+      list.append(button);
+    }
+  }
+
+  function renderRoom() {
+    const room = roomsState.room;
+    const detail = $('#room-detail');
+    if (!detail) return;
+    detail.hidden = room === null;
+    if (room === null) return;
+    $('#room-title').textContent = room.name;
+    const members = $('#room-members');
+    members.replaceChildren();
+    for (const member of room.members) {
+      const item = element('li', member);
+      const remove = element('button', 'Remove', 'secondary-button');
+      remove.type = 'button';
+      remove.setAttribute('aria-label', `Remove ${member}`);
+      remove.addEventListener('click', () => { void changeMember('remove', member); });
+      item.append(' ', remove);
+      members.append(item);
+    }
+    const select = $('#room-member-add');
+    select.replaceChildren();
+    for (const entry of mailState.recipients) {
+      if (room.members.includes(entry.id)) continue;
+      const option = element('option', entry.name === entry.id ? entry.id : `${entry.name} (${entry.id})`);
+      option.value = entry.id;
+      select.append(option);
+    }
+    const box = $('#room-messages');
+    box.replaceChildren();
+    for (const message of room.messages) {
+      const card = element('article', undefined, 'mail-message');
+      card.dataset.kind = message.kind;
+      card.append(
+        element('div', `${message.from} · ${formatTime(message.at) || 'time unknown'}`, 'mail-message-head'),
+        element('p', message.body, 'mail-message-body'),
+      );
+      if (message.deliveries.length > 0) {
+        const line = message.deliveries
+          .map((entry) => `${entry.member}: ${entry.status === 'failed' ? 'unavailable (failed)' : mailStageLabel(entry.delivery)}`)
+          .join(' · ');
+        card.append(element('small', `To ${message.members.join(', ')} — ${line}. Accepted is not delivered.`, 'meta'));
+      }
+      box.append(card);
+    }
+    box.scrollTop = box.scrollHeight;
+  }
+
+  async function loadRooms() {
+    const res = await roomsCall('/api/mail/rooms');
+    if (!res.ok || !res.body || !Array.isArray(res.body.rooms)) {
+      roomsStatus('Rooms unavailable.', 'error');
+      return;
+    }
+    roomsState.rooms = res.body.rooms;
+    if (roomsState.selected && !roomsState.rooms.some((room) => room.id === roomsState.selected)) {
+      roomsState.selected = null;
+      roomsState.room = null;
+    }
+    roomsStatus(roomsState.rooms.length ? `${roomsState.rooms.length} room(s).` : 'No rooms yet.');
+    renderRoomList();
+    renderRoom();
+    if (roomsState.selected) await openRoom(roomsState.selected, { quiet: true });
+  }
+
+  async function openRoom(roomId, { quiet = false } = {}) {
+    const res = await roomsCall(`/api/mail/rooms/${encodeURIComponent(roomId)}`);
+    if (!res.ok || !res.body || !res.body.room) {
+      if (!quiet) roomsStatus('Could not open the room.', 'error');
+      return;
+    }
+    if (roomsState.selected !== roomId) roomsState.commandId = null;
+    roomsState.selected = roomId;
+    roomsState.room = res.body.room;
+    renderRoom();
+    await roomsCall(`/api/mail/rooms/${encodeURIComponent(roomId)}/read`, {});
+    const summary = roomsState.rooms.find((room) => room.id === roomId);
+    if (summary) summary.unread = 0;
+    renderRoomList();
+  }
+
+  async function changeMember(action, member) {
+    if (!roomsState.room) return;
+    const res = await roomsCall(`/api/mail/rooms/${encodeURIComponent(roomsState.room.id)}/members/${action}`, { member });
+    if (!res.ok) {
+      setMailActionStatus($('#room-status'), `Could not change members: ${(res.body && res.body.reason) || res.status}`, 'error');
+      return;
+    }
+    setMailActionStatus($('#room-status'), action === 'add' ? 'Member added.' : 'Member removed.');
+    await loadRooms();
+  }
+
+  async function sendRoomMessage(event) {
+    event.preventDefault();
+    if (!roomsState.room || roomsState.sending) return;
+    const field = $('#room-send-body');
+    if (field.value.trim() === '') {
+      setMailActionStatus($('#room-status'), 'Write a message first.', 'error');
+      return;
+    }
+    roomsState.sending = true;
+    roomsState.commandId = roomsState.commandId || generateMailCommandId();
+    try {
+      const res = await roomsCall(`/api/mail/rooms/${encodeURIComponent(roomsState.room.id)}/messages`, {
+        commandId: roomsState.commandId, body: field.value,
+      });
+      if (!res.ok) {
+        setMailActionStatus($('#room-status'), `Send failed: ${(res.body && res.body.reason) || res.status}`, 'error');
+        return;
+      }
+      field.value = '';
+      roomsState.commandId = null;
+      setMailActionStatus($('#room-status'), 'Sent to the room.');
+      await loadRooms();
+    } finally {
+      roomsState.sending = false;
+    }
+  }
+
+  const roomsCreateForm = $('#rooms-create-form');
+  if (roomsCreateForm) {
+    roomsCreateForm.addEventListener('submit', async (event) => {
+      event.preventDefault();
+      const field = $('#rooms-create-name');
+      const res = await roomsCall('/api/mail/rooms', { name: field.value, members: [] });
+      if (!res.ok) {
+        roomsStatus(`Could not create the room: ${(res.body && res.body.reason) || res.status}`, 'error');
+        return;
+      }
+      field.value = '';
+      roomsState.selected = res.body.room.id;
+      await loadRooms();
+    });
+  }
+  const roomSendForm = $('#room-send-form');
+  if (roomSendForm) roomSendForm.addEventListener('submit', (event) => { void sendRoomMessage(event); });
+  const roomMemberAdd = $('#room-member-add-button');
+  if (roomMemberAdd) {
+    roomMemberAdd.addEventListener('click', () => {
+      const value = $('#room-member-add').value;
+      if (value) void changeMember('add', value);
+    });
+  }
+  const roomRename = $('#room-rename');
+  if (roomRename) {
+    roomRename.addEventListener('click', async () => {
+      if (!roomsState.room) return;
+      const name = window.prompt('Room name', roomsState.room.name);
+      if (name === null) return;
+      const res = await roomsCall(`/api/mail/rooms/${encodeURIComponent(roomsState.room.id)}/rename`, { name });
+      if (!res.ok) setMailActionStatus($('#room-status'), `Rename failed: ${(res.body && res.body.reason) || res.status}`, 'error');
+      await loadRooms();
+    });
+  }
+  const roomDelete = $('#room-delete');
+  if (roomDelete) {
+    roomDelete.addEventListener('click', async () => {
+      if (!roomsState.room || !window.confirm(`Delete the room "${roomsState.room.name}" and its timeline?`)) return;
+      await roomsCall(`/api/mail/rooms/${encodeURIComponent(roomsState.room.id)}/delete`, {});
+      roomsState.selected = null;
+      roomsState.room = null;
+      await loadRooms();
+    });
+  }
+
   async function loadMailView() {
     if (mailState.pendingUncertainCompose) {
       await reconcileUncertainMailCommand('compose', mailState.pendingUncertainCompose);
@@ -3249,6 +3445,7 @@ const eventsBody = $('#events-body'), eventsStatus = $('#events-status'), events
       loadMailThreads(null),
       mailState.selectedThreadId ? loadMailThreadHistory(mailState.selectedThreadId, null) : Promise.resolve(),
     ]);
+    await loadRooms();
   }
 
   if (mailRefresh) {

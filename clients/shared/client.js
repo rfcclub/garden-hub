@@ -33,6 +33,11 @@
     approvals: [],
     approving: new Set(),
     approvalResults: new Map(),
+    rooms: [],
+    roomId: null,
+    room: null,
+    roomCommandId: null,
+    roomSending: false,
   };
   // Only an issue on github.com is ever a link; anything else stays text.
   const GITHUB_ISSUE_URL = /^https:\/\/github\.com\/[A-Za-z0-9][A-Za-z0-9_.-]{0,98}\/[A-Za-z0-9._-]{1,100}\/issues\/[1-9][0-9]{0,9}$/;
@@ -429,7 +434,168 @@
       renderThreads();
       setStatus('#threads-status', state.threads.length ? `${state.threads.length} thread(s).` : 'No conversations yet.');
     }
+    if (state.paired) await refreshRooms();
     if (state.paired) await refreshApprovals();
+  }
+
+  // ---- rooms (#334) ----------------------------------------------------
+  // Fixed members and one shared timeline. Names and messages are text only.
+
+  function renderRoomList() {
+    const list = $('#rooms-list');
+    if (!list) return;
+    list.replaceChildren();
+    for (const room of state.rooms) {
+      const button = element('button', undefined, 'thread');
+      button.type = 'button';
+      if (room.id === state.roomId) button.setAttribute('aria-current', 'true');
+      button.append(
+        element('strong', room.name),
+        element('span', ` ${room.members.length} member(s)${room.unread > 0 ? `, ${room.unread} unread` : ''}`, 'muted'),
+      );
+      button.addEventListener('click', () => { void openRoom(room.id); });
+      list.append(button);
+    }
+  }
+
+  function renderRoom() {
+    const detail = $('#room-detail');
+    if (!detail) return;
+    const room = state.room;
+    detail.hidden = room === null;
+    if (room === null) return;
+    $('#room-title').textContent = room.name;
+    const members = $('#room-members');
+    members.replaceChildren();
+    for (const member of room.members) {
+      const item = element('li', member);
+      const remove = element('button', 'Remove');
+      remove.type = 'button';
+      remove.setAttribute('aria-label', `Remove ${member}`);
+      remove.addEventListener('click', () => { void changeRoomMember('remove', member); });
+      item.append(' ', remove);
+      members.append(item);
+    }
+    const select = $('#room-member-add');
+    select.replaceChildren();
+    for (const entry of state.recipients) {
+      if (room.members.includes(entry.id)) continue;
+      const option = element('option', entry.name && entry.name !== entry.id ? `${entry.name} (${entry.id})` : entry.id);
+      option.value = entry.id;
+      select.append(option);
+    }
+    const box = $('#room-messages');
+    box.replaceChildren();
+    for (const message of room.messages) {
+      const item = element('li', undefined, 'message');
+      item.append(element('div', `${message.from} · ${message.at}`, 'muted'), element('p', message.body));
+      if (message.deliveries.length > 0) {
+        const line = message.deliveries
+          .map((entry) => `${entry.member}: ${entry.status === 'failed' ? 'unavailable' : stageLabel(entry.delivery)}`)
+          .join(', ');
+        item.append(element('small', `To ${message.members.join(', ')}. ${line}. Accepted is not delivered.`, 'muted'));
+      }
+      box.append(item);
+    }
+  }
+
+  async function refreshRooms() {
+    const result = await hub('/api/mail/rooms');
+    if (!result.ok || !result.body || !Array.isArray(result.body.rooms)) {
+      setStatus('#rooms-status', 'Rooms unavailable.', 'error');
+      return;
+    }
+    state.rooms = result.body.rooms;
+    if (state.roomId && !state.rooms.some((room) => room.id === state.roomId)) {
+      state.roomId = null;
+      state.room = null;
+    }
+    setStatus('#rooms-status', state.rooms.length ? `${state.rooms.length} room(s).` : 'No rooms yet.');
+    renderRoomList();
+    renderRoom();
+    if (state.roomId) await openRoom(state.roomId);
+  }
+
+  async function openRoom(roomId) {
+    const result = await hub(`/api/mail/rooms/${encodeURIComponent(roomId)}`);
+    if (!result.ok || !result.body || !result.body.room) return;
+    if (state.roomId !== roomId) state.roomCommandId = null;
+    state.roomId = roomId;
+    state.room = result.body.room;
+    renderRoom();
+    await hub(`/api/mail/rooms/${encodeURIComponent(roomId)}/read`, { method: 'POST', body: {} });
+    const summary = state.rooms.find((room) => room.id === roomId);
+    if (summary) summary.unread = 0;
+    renderRoomList();
+  }
+
+  async function changeRoomMember(action, member) {
+    if (!state.room) return;
+    const result = await hub(`/api/mail/rooms/${encodeURIComponent(state.room.id)}/members/${action}`, { method: 'POST', body: { member } });
+    if (!result.ok) {
+      setStatus('#room-status', `Could not change members: ${(result.body && result.body.reason) || result.status}`, 'error');
+      return;
+    }
+    setStatus('#room-status', action === 'add' ? 'Member added.' : 'Member removed.');
+    await refreshRooms();
+  }
+
+  async function createRoom(event) {
+    event.preventDefault();
+    const field = $('#rooms-create-name');
+    const result = await hub('/api/mail/rooms', { method: 'POST', body: { name: field ? field.value : '', members: [] } });
+    if (!result.ok) {
+      setStatus('#rooms-status', `Could not create the room: ${(result.body && result.body.reason) || result.status}`, 'error');
+      return;
+    }
+    if (field) field.value = '';
+    state.roomId = result.body.room.id;
+    await refreshRooms();
+  }
+
+  async function sendRoomMessage(event) {
+    event.preventDefault();
+    if (!state.room || state.roomSending) return;
+    const field = $('#room-send-body');
+    const body = field ? field.value : '';
+    if (body.trim() === '') {
+      setStatus('#room-status', 'Write a message first.', 'error');
+      return;
+    }
+    state.roomSending = true;
+    state.roomCommandId = state.roomCommandId || newCommandId('room');
+    try {
+      const result = await hub(`/api/mail/rooms/${encodeURIComponent(state.room.id)}/messages`, {
+        method: 'POST', body: { commandId: state.roomCommandId, body },
+      });
+      if (!result.ok) {
+        setStatus('#room-status', `Send failed: ${(result.body && result.body.reason) || result.status}`, 'error');
+        return;
+      }
+      state.roomCommandId = null;
+      if (field) field.value = '';
+      setStatus('#room-status', 'Sent to the room.');
+      await refreshRooms();
+    } finally {
+      state.roomSending = false;
+    }
+  }
+
+  async function renameRoom() {
+    if (!state.room) return;
+    const name = window.prompt('Room name', state.room.name);
+    if (name === null) return;
+    const result = await hub(`/api/mail/rooms/${encodeURIComponent(state.room.id)}/rename`, { method: 'POST', body: { name } });
+    if (!result.ok) setStatus('#room-status', `Rename failed: ${(result.body && result.body.reason) || result.status}`, 'error');
+    await refreshRooms();
+  }
+
+  async function deleteRoom() {
+    if (!state.room || !window.confirm(`Delete the room "${state.room.name}" and its timeline?`)) return;
+    await hub(`/api/mail/rooms/${encodeURIComponent(state.room.id)}/delete`, { method: 'POST', body: {} });
+    state.roomId = null;
+    state.room = null;
+    await refreshRooms();
   }
 
   async function openThread(threadId, peer) {
@@ -556,9 +722,15 @@
     state.selectedPeer = null;
     state.composeCommandId = null;
     state.replyCommandId = null;
+    state.rooms = [];
+    state.roomId = null;
+    state.room = null;
+    state.roomCommandId = null;
     renderRecipients();
     renderThreads();
     renderMessages();
+    renderRoomList();
+    renderRoom();
   }
 
   async function applyHub(address) {
@@ -674,9 +846,14 @@
       state.threads = [];
       state.messages = [];
       state.selectedThreadId = null;
+      state.rooms = [];
+      state.roomId = null;
+      state.room = null;
       renderPairing();
       renderThreads();
       renderMessages();
+      renderRoomList();
+      renderRoom();
     }
   }
 
@@ -698,6 +875,21 @@
   if (hubYes) hubYes.addEventListener('click', () => { void confirmHub(); });
   const hubNo = $('#hub-confirm-no');
   if (hubNo) hubNo.addEventListener('click', () => { const kind = state.pendingHub && state.pendingHub.kind; hideConfirm(); setStatus(kind === 'pair' ? '#pairing-status' : '#hub-status', 'Cancelled. Nothing was sent.'); });
+  const roomsCreateForm = $('#rooms-create-form');
+  if (roomsCreateForm) roomsCreateForm.addEventListener('submit', (event) => { void createRoom(event); });
+  const roomSendForm = $('#room-send-form');
+  if (roomSendForm) roomSendForm.addEventListener('submit', (event) => { void sendRoomMessage(event); });
+  const roomRenameButton = $('#room-rename');
+  if (roomRenameButton) roomRenameButton.addEventListener('click', () => { void renameRoom(); });
+  const roomDeleteButton = $('#room-delete');
+  if (roomDeleteButton) roomDeleteButton.addEventListener('click', () => { void deleteRoom(); });
+  const roomMemberAddButton = $('#room-member-add-button');
+  if (roomMemberAddButton) {
+    roomMemberAddButton.addEventListener('click', () => {
+      const select = $('#room-member-add');
+      if (select && select.value) void changeRoomMember('add', select.value);
+    });
+  }
   const unpairButton = $('#unpair');
   if (unpairButton) unpairButton.addEventListener('click', () => { void unpair(); });
 
