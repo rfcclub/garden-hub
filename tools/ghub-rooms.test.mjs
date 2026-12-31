@@ -392,3 +392,45 @@ test('room state is private and holds text only as the owner wrote it, never as 
   const raw = readFileSync(join(env.mailDir, 'rooms', 'rooms.json'), 'utf8');
   assert.ok(JSON.parse(raw).rooms[room.id]);
 });
+
+// ---------------------------------------------------------------------------
+// 6. The hub timer forwards a mention with no client connected (#346)
+
+test('a mention in a reply is forwarded on the hub timer without reading the room, once', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'ghub-rooms-timer-'));
+  const ann = 'ann-1a2b@this-mac';
+  const ben = 'ben-3c4d@this-mac';
+  const items = [];
+  const sent = [];
+  const transport = {
+    agent: 'hub', machine: 'this-mac',
+    async send(input) { sent.push(input); return { status: 'accepted', conversationId: `conv-${sent.length}`, meshId: input.to }; },
+    async inbox({ after }) { return items.filter((item) => item.cursor > after); },
+    async stageFor() { return { events: ['accepted'], replies: [] }; },
+  };
+  let tick = null;
+  const mail = createDashboardMail({
+    mailDir: dir, actor: 'hub-test@this-mac', peers: [ann, ben], meshTransport: transport, now: makeClock(),
+    meshSyncIntervalMs: 300000, setTimer: (fn) => { tick = fn; return 1; }, clearTimer: () => {},
+  });
+  const rooms = createRoomService({ dir: join(dir, 'rooms'), mail, now: makeClock() });
+  mail.onMeshSynced(() => rooms.sweep());
+  const room = (await rooms.createRoom({ name: 'Mesh', members: [ann, ben] })).room;
+  await rooms.postMessage(room.id, { commandId: 'm1', body: 'hello both' });
+  const toBen = () => sent.filter((s) => s.to === ben).length;
+  assert.equal(toBen(), 1);
+  const annSend = sent.findIndex((s) => s.to === ann) + 1;
+  items.push({
+    cursor: 1, conversationId: 'conv-in-1', from: ann, sender: 'mesh-service@local', replyTo: `conv-${annSend}`,
+    body: 'over to you @ben-3c4d', createdAt: '2026-12-10T10:00:00.000Z',
+  });
+  tick();
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  assert.equal(toBen(), 2, 'forwarded by the timer');
+  tick();
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  assert.equal(toBen(), 2, 'the same reply forwards nothing again');
+  await rooms.sweep();
+  assert.equal(toBen(), 2);
+  mail.close();
+});

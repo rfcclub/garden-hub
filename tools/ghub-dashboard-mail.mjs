@@ -1899,8 +1899,18 @@ export function createDashboardMail({
   }
 
   let meshTimer = null;
+  // Listeners run after each timer sync, so work that follows new mesh mail
+  // (such as forwarding a room reply) needs no client to be connected.
+  const meshSyncListeners = [];
+  function onMeshSynced(listener) {
+    meshSyncListeners.push(listener);
+  }
   const autoSync = () => {
-    syncMesh({ waitMs: 0 }).catch(() => {});
+    syncMesh({ waitMs: 0 }).then(async () => {
+      for (const listener of meshSyncListeners) {
+        try { await listener(); } catch { /* a listener never stops the timer */ }
+      }
+    }).catch(() => {});
   };
   if (hasMesh && Number.isFinite(meshSyncIntervalMs) && meshSyncIntervalMs > 0) {
     meshTimer = setTimer(autoSync, meshSyncIntervalMs);
@@ -1927,6 +1937,7 @@ export function createDashboardMail({
     getReceipt,
     meshInfo,
     syncMesh,
+    onMeshSynced,
     attachments: attachmentStore,
   };
 }
