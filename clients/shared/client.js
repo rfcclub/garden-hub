@@ -760,7 +760,7 @@
     if (box) box.hidden = true;
   }
 
-  async function redeem(code, label) {
+  async function redeem(code, label, showHub) {
     const result = await call('/api/hub/api/pairing/redeem', { method: 'POST', body: { code, label } });
     if (!result.ok || !result.body || result.body.paired !== true) {
       const reason = result.body && result.body.reason ? result.body.reason : 'pairing-refused';
@@ -771,7 +771,9 @@
     if (codeField) codeField.value = '';
     state.paired = true;
     renderPairing();
-    setStatus('#pairing-status', 'Paired. This device now has its own token in secure storage.');
+    setStatus('#pairing-status', showHub && state.hubUrl
+      ? `Paired with ${state.hubUrl}. This device now has its own token in secure storage.`
+      : 'Paired. This device now has its own token in secure storage.');
     await refreshChat();
   }
 
@@ -780,10 +782,10 @@
     await pairFromField();
   }
 
-  // Pasted text and a scanned QR code both end here, so a scan is held to the
-  // same rules: the address is checked, shown and confirmed before the code
-  // is sent to it.
-  async function pairFromField() {
+  // Pasted text and a scanned QR code both end here. The address is always
+  // checked by the client rules first. Pasted text then waits for the owner to
+  // confirm a changed address; a camera scan (scanned = true) does not.
+  async function pairFromField(scanned) {
     const codeField = $('#pairing-code');
     const labelField = $('#pairing-label');
     const parsed = splitPairingText(codeField ? codeField.value : '');
@@ -800,7 +802,14 @@
         setStatus('#pairing-status', `The scanned hub address was refused: ${reason}`, 'error');
         return;
       }
-      if (checked.body.changed === true) {
+      if (checked.body.changed === true && scanned === true) {
+        const applied = await applyHub(checked.body.hub_url);
+        if (!applied.ok) {
+          const reason = applied.body && applied.body.reason ? applied.body.reason : 'hub-url-invalid';
+          setStatus('#pairing-status', `Hub address refused: ${reason}`, 'error');
+          return;
+        }
+      } else if (checked.body.changed === true) {
         showConfirm(
           `Send this pairing code to ${checked.body.hub_url}? This device will be signed out of ${state.hubUrl || 'its current hub'}.`,
           { kind: 'pair', hub: checked.body.hub_url, code: parsed.code, label },
@@ -809,7 +818,7 @@
         return;
       }
     }
-    await redeem(parsed.code, label);
+    await redeem(parsed.code, label, scanned === true);
   }
 
   const SCAN_MESSAGES = {
@@ -841,10 +850,14 @@
           return;
         }
         if (body.state === 'done' && typeof body.text === 'string') {
+          if (state.paired) {
+            setStatus('#pairing-status', SCAN_MESSAGES['already-paired'], 'error');
+            return;
+          }
           const codeField = $('#pairing-code');
           if (codeField) codeField.value = body.text;
           setStatus('#pairing-status', '');
-          await pairFromField();
+          await pairFromField(true);
           return;
         }
         if (body.state !== 'pending') {

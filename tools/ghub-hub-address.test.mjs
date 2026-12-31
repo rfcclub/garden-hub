@@ -482,7 +482,7 @@ test('SCAN-1: the scan button shows only when the shell can scan', async () => {
   }
 });
 
-test('SCAN-2: a scanned code fills the field and waits for the owner to confirm the address', async () => {
+test('SCAN-2: a camera scan of an allowed address redeems with no confirm step and shows the address', async () => {
   const log = [];
   const hubRef = { hub: 'http://127.0.0.1:47820' };
   const scan = { supported: true, result: { state: 'done', text: `ghub:pair:${CODE}@https://hub.example.com` } };
@@ -490,13 +490,42 @@ test('SCAN-2: a scanned code fills the field and waits for the owner to confirm 
   try {
     await waitFor(() => doc.getElementById('pairing-scan').hidden === false, 'scan button');
     doc.getElementById('pairing-scan').click();
+    await waitFor(() => log.some((line) => line.includes('/redeem')), 'redeem without a tap');
+    assert.equal(doc.getElementById('hub-confirm').hidden, true);
+    await waitFor(() => /Paired with https:\/\/hub\.example\.com\b/.test(doc.getElementById('pairing-status').textContent), 'address shown');
+    assert.equal(errors.length, 0);
+  } finally {
+    dom.window.close();
+  }
+});
+
+test('SCAN-2b: pasted text with a new address still waits for the owner to confirm', async () => {
+  const log = [];
+  const { dom, doc } = openPage(scanHandler({ supported: true }, log, { hub: 'http://127.0.0.1:47820' }));
+  try {
+    await waitFor(() => doc.getElementById('pairing').hidden === false, 'pairing view');
+    doc.getElementById('pairing-code').value = `ghub:pair:${CODE}@https://hub.example.com`;
+    doc.getElementById('pairing-form').dispatchEvent(new dom.window.Event('submit', { cancelable: true, bubbles: true }));
     await waitFor(() => doc.getElementById('hub-confirm').hidden === false, 'confirmation');
-    assert.equal(doc.getElementById('pairing-code').value, `ghub:pair:${CODE}@https://hub.example.com`);
-    assert.match(doc.getElementById('hub-confirm-text').textContent, /https:\/\/hub\.example\.com\?/);
     assert.equal(log.some((line) => line.includes('/redeem')), false, 'the code is not sent before the tap');
     doc.getElementById('hub-confirm-yes').click();
     await waitFor(() => log.some((line) => line.includes('/redeem')), 'redeem after the tap');
-    assert.equal(errors.length, 0);
+  } finally {
+    dom.window.close();
+  }
+});
+
+test('SCAN-2c: a paired device ignores a scanned address', async () => {
+  const log = [];
+  const base = scanHandler({ supported: true, result: { state: 'done', text: `ghub:pair:${CODE}@https://hub.example.com` } }, log, { hub: 'http://127.0.0.1:47820' });
+  const { dom, doc } = openPage((url, options) => (url.pathname === '/api/client/status'
+    ? reply({ paired: true, hub_url: 'http://127.0.0.1:47820', scan: true })
+    : base(url, options)));
+  try {
+    await waitFor(() => doc.getElementById('pairing-scan').hidden === false, 'scan button');
+    doc.getElementById('pairing-scan').click();
+    await waitFor(() => /already paired/.test(doc.getElementById('pairing-status').textContent), 'ignored');
+    assert.equal(log.some((line) => line.includes('/redeem') || line.includes('/api/client/hub')), false);
   } finally {
     dom.window.close();
   }
