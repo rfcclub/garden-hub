@@ -696,15 +696,24 @@ test('ARTBOARD-13b: the Motion button, not the device setting, decides whether t
       if (stripped[end] === '{') depth++;
       else if (stripped[end] === '}' && --depth === 0) break;
     }
-    if (/prefers-reduced-motion\s*:\s*reduce/.test(stripped.slice(at, open))) blocks.push(stripped.slice(open, end + 1));
+    if (/prefers-reduced-motion(?!\s*:\s*no-preference)/.test(stripped.slice(at, open))) blocks.push(stripped.slice(open, end + 1));
   }
   // A selector reaches the floor when it names the floor, a colony part or the motion switch,
   // or its last compound is universal or a root element (so it matches inside the floor).
+  const floorClasses = new Set();
+  for (const rule of stripped.matchAll(/([^{}]+)\{/g)) {
+    for (const part of rule[1].split(',')) {
+      if (/colony-/.test(part)) for (const c of part.matchAll(/\.([\w-]+)/g)) floorClasses.add(c[1]);
+    }
+  }
   const reaches = selector => selector.split(',').some(part => {
     const text = part.trim();
     if (/colony-|data-motion/.test(text)) return true;
-    const last = text.split(/[\s>+~]+/).pop().replace(/::?[\w-]+(\([^)]*\))?/g, '').replace(/^$/, '*');
-    return last === '*' || /^(?:html|body)$/.test(last);
+    const last = text.split(/[\s>+~]+/).pop().replace(/::?[\w-]+(\([^)]*\))?/g, '').replace(/\[[^\]]*\]/g, '');
+    // A bare type or universal compound can match inside the floor.
+    if (!/[.#]/.test(last)) return true;
+    // A class counts unless it never appears in a floor rule.
+    return [...last.matchAll(/\.([\w-]+)/g)].some(c => floorClasses.has(c[1]));
   });
   // A declaration removes motion when it sets none or a zero time (vendor prefix allowed).
   const stopsMotion = decls => decls.split(';').some(decl => {
@@ -713,7 +722,14 @@ test('ARTBOARD-13b: the Motion button, not the device setting, decides whether t
     const [, , longhand, value] = m;
     if (!longhand) return /\bnone\b|(?:^|\s)0(?:\.0+)?m?s\b/.test(value);
     if (longhand === '-name' || longhand === '-property') return /^\s*none\s*$/.test(value);
-    if (longhand === '-duration') return /^\s*0(?:\.0+)?m?s\s*$/.test(value);
+    if (longhand === '-duration') {
+      // Zero, or a reset so short (at most 0.01ms) that nothing visibly moves.
+      return value.split(',').every(v => {
+        const t = /^\s*([\d.]+)(m?s)\s*$/.exec(v);
+        return t ? Number(t[1]) * (t[2] === 's' ? 1000 : 1) <= 0.01 : false;
+      });
+    }
+    if (longhand === '-play-state') return /^\s*paused\s*$/.test(value);
     return false;
   });
   for (const body of blocks) {
