@@ -5,8 +5,8 @@ package com.anima.gardenhub
  *
  * The scanner only filters out text that is clearly not a Garden Hub pairing
  * code. The address inside the text is not judged here: the page sends the
- * text through the same path as pasted text, where the client rules check,
- * show and confirm the address before the code leaves the device.
+ * text through the same path as pasted text, where the client rules check the address (a camera scan then pairs without a confirm step, #357;
+ * pasted text still asks first).
  */
 object ScanRules {
     const val MAX_LENGTH = 512
