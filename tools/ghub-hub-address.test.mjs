@@ -442,3 +442,110 @@ test('ADDR-14: the Android bridge mirrors the address rule', () => {
   assert.match(kt, /forget\(\)\s*\n\s*generation \+= 1/);
   assert.match(kt, /if \(startedAt != generation\) return staleReply\(\)/);
 });
+
+// ---------------------------------------------------------------------------
+// In-app QR scan (#354): the scanned text takes the pasted-text path
+// ---------------------------------------------------------------------------
+function scanHandler(scan, log, hubRef) {
+  return (url, options) => {
+    const body = options.body ? JSON.parse(options.body) : null;
+    log.push(`${options.method || 'GET'} ${url.pathname}`);
+    if (url.pathname === '/api/client/status') return reply({ paired: false, hub_url: hubRef.hub, scan: scan.supported });
+    if (url.pathname === '/api/client/scan') return options.method === 'POST' ? reply({ state: 'pending' }) : reply(scan.result);
+    if (url.pathname === '/api/client/hub') {
+      if (!/^https?:\/\/[^/@?#]+\/?$/.test(body.hub_url) || /^http:\/\/(?!127\.|10\.|192\.168\.|localhost)/.test(body.hub_url)) {
+        return reply({ reason: 'hub-url-refused' }, 400);
+      }
+      const next = body.hub_url.replace(/\/+$/, '');
+      return reply({ source: 'available', hub_url: next, changed: next !== hubRef.hub, paired: false, preview: body.preview === true });
+    }
+    if (url.pathname === '/api/hub/api/pairing/redeem') return reply({ paired: true, device: { id: 'd1' } });
+    return reply({ source: 'available', recipients: [], threads: [] });
+  };
+}
+
+test('SCAN-1: the scan button shows only when the shell can scan', async () => {
+  const log = [];
+  const off = openPage(scanHandler({ supported: false }, log, { hub: 'http://127.0.0.1:47820' }));
+  try {
+    await waitFor(() => off.doc.getElementById('pairing').hidden === false, 'pairing view');
+    assert.equal(off.doc.getElementById('pairing-scan').hidden, true);
+  } finally {
+    off.dom.window.close();
+  }
+  const on = openPage(scanHandler({ supported: true }, log, { hub: 'http://127.0.0.1:47820' }));
+  try {
+    await waitFor(() => on.doc.getElementById('pairing').hidden === false, 'pairing view');
+    assert.equal(on.doc.getElementById('pairing-scan').hidden, false);
+  } finally {
+    on.dom.window.close();
+  }
+});
+
+test('SCAN-2: a scanned code fills the field and waits for the owner to confirm the address', async () => {
+  const log = [];
+  const hubRef = { hub: 'http://127.0.0.1:47820' };
+  const scan = { supported: true, result: { state: 'done', text: `ghub:pair:${CODE}@https://hub.example.com` } };
+  const { dom, doc, errors } = openPage(scanHandler(scan, log, hubRef));
+  try {
+    await waitFor(() => doc.getElementById('pairing-scan').hidden === false, 'scan button');
+    doc.getElementById('pairing-scan').click();
+    await waitFor(() => doc.getElementById('hub-confirm').hidden === false, 'confirmation');
+    assert.equal(doc.getElementById('pairing-code').value, `ghub:pair:${CODE}@https://hub.example.com`);
+    assert.match(doc.getElementById('hub-confirm-text').textContent, /https:\/\/hub\.example\.com\?/);
+    assert.equal(log.some((line) => line.includes('/redeem')), false, 'the code is not sent before the tap');
+    doc.getElementById('hub-confirm-yes').click();
+    await waitFor(() => log.some((line) => line.includes('/redeem')), 'redeem after the tap');
+    assert.equal(errors.length, 0);
+  } finally {
+    dom.window.close();
+  }
+});
+
+test('SCAN-3: a scanned address the client rules refuse is never sent a code', async () => {
+  const log = [];
+  const scan = { supported: true, result: { state: 'done', text: `ghub:pair:${CODE}@http://hub.example.com` } };
+  const { dom, doc } = openPage(scanHandler(scan, log, { hub: 'http://127.0.0.1:47820' }));
+  try {
+    await waitFor(() => doc.getElementById('pairing-scan').hidden === false, 'scan button');
+    doc.getElementById('pairing-scan').click();
+    await waitFor(() => /refused/.test(doc.getElementById('pairing-status').textContent), 'refusal shown');
+    assert.equal(doc.getElementById('hub-confirm').hidden, true);
+    assert.equal(log.some((line) => line.includes('/redeem')), false);
+  } finally {
+    dom.window.close();
+  }
+});
+
+test('SCAN-4: a refused camera or a cancelled scan leaves pasting available and sends nothing', async () => {
+  for (const [result, pattern] of [
+    [{ state: 'failed', reason: 'denied' }, /permission was refused/],
+    [{ state: 'cancelled', reason: 'cancelled' }, /cancelled/],
+  ]) {
+    const log = [];
+    const { dom, doc } = openPage(scanHandler({ supported: true, result }, log, { hub: 'http://127.0.0.1:47820' }));
+    try {
+      await waitFor(() => doc.getElementById('pairing-scan').hidden === false, 'scan button');
+      doc.getElementById('pairing-scan').click();
+      await waitFor(() => pattern.test(doc.getElementById('pairing-status').textContent), 'status shown');
+      assert.equal(doc.getElementById('pairing-code').disabled, false);
+      assert.equal(doc.getElementById('pairing-scan').disabled, false);
+      assert.equal(log.some((line) => line.includes('/redeem')), false);
+    } finally {
+      dom.window.close();
+    }
+  }
+});
+
+test('SCAN-5: the Android shell scans on the device with no network and asks for the camera only in the scanner', () => {
+  const dir = new URL('../android/app/src/main/', import.meta.url);
+  const manifest = readFileSync(new URL('AndroidManifest.xml', dir), 'utf8');
+  const scanner = readFileSync(new URL('java/com/anima/gardenhub/ScanActivity.kt', dir), 'utf8');
+  const main = readFileSync(new URL('java/com/anima/gardenhub/MainActivity.kt', dir), 'utf8');
+  assert.match(manifest, /android\.permission\.CAMERA/);
+  assert.match(scanner, /QRCodeReader\(\)/);
+  assert.match(scanner, /ScanRules\.accept/);
+  assert.doesNotMatch(scanner, /HttpURLConnection|java\.net|mlkit|play-services/);
+  assert.doesNotMatch(main, /Manifest\.permission\.CAMERA/, 'the main screen never asks for the camera');
+  assert.match(main, /if \(bridge\.paired\(\)\)[\s\S]*already-paired/);
+});

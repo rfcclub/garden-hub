@@ -67,6 +67,57 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    // QR pairing scan (#354). "idle", "pending", "done" or "failed", with the
+    // scanned text or the reason. The page polls /api/client/scan for it.
+    @Volatile
+    private var scanState = "idle"
+    @Volatile
+    private var scanText: String? = null
+    @Volatile
+    private var scanReason: String? = null
+
+    private val scanLauncher = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+        val text = result.data?.getStringExtra(ScanActivity.EXTRA_TEXT)
+        val reason = result.data?.getStringExtra(ScanActivity.EXTRA_REASON)
+        if (result.resultCode == RESULT_OK && ScanRules.accept(text) != null) {
+            scanText = ScanRules.accept(text)
+            scanState = "done"
+        } else {
+            scanReason = reason ?: ScanActivity.REASON_CANCELLED
+            scanState = "failed"
+        }
+    }
+
+    private fun scanReply(requestId: Any, method: String): JSONObject {
+        if (method == "POST") {
+            if (bridge.paired()) {
+                return JSONObject().put("id", requestId).put("status", 409)
+                    .put("body", JSONObject().put("error", "already-paired").put("reason", "already-paired"))
+            }
+            scanState = "pending"
+            scanText = null
+            scanReason = null
+            // The camera permission is asked inside the scanner, only now.
+            mainHandler.post { scanLauncher.launch(Intent(this, ScanActivity::class.java)) }
+            return JSONObject().put("id", requestId).put("status", 200)
+                .put("body", JSONObject().put("state", "pending"))
+        }
+        val body = JSONObject().put("state", if (scanState == "failed") scanReason ?: "cancelled" else scanState)
+        when (scanState) {
+            "done" -> {
+                body.put("text", scanText)
+                scanState = "idle"
+                scanText = null
+            }
+            "failed" -> {
+                body.put("state", if (scanReason == ScanActivity.REASON_CANCELLED) "cancelled" else "failed")
+                body.put("reason", scanReason)
+                scanState = "idle"
+            }
+        }
+        return JSONObject().put("id", requestId).put("status", 200).put("body", body)
+    }
+
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -190,6 +241,7 @@ class MainActivity : AppCompatActivity() {
             return JSONObject().put("id", requestId).put("status", if (opened) 200 else 502)
                 .put("body", JSONObject().put("opened", opened))
         }
+        if (path == "/api/client/scan" && (method == "POST" || method == "GET")) return scanReply(requestId, method)
         if (path == "/api/client/notify" && method == "GET") return notifyReply(requestId)
         if (path == "/api/client/notify" && method == "POST") {
             val input = (body as? JSONObject) ?: JSONObject()

@@ -144,7 +144,7 @@ class DeviceBridge(
     fun handle(method: String, path: String, body: String?): JSONObject {
         // The shell's own two routes, the same ones the desktop host serves.
         if (path == "/api/client/status" && method == "GET") {
-            return envelope(200, JSONObject().put("source", "available").put("paired", paired()).put("hub_url", hubUrl))
+            return envelope(200, JSONObject().put("source", "available").put("paired", paired()).put("hub_url", hubUrl).put("scan", true))
         }
         if (path == "/api/client/hub" && method == "POST") {
             val input = runCatching { JSONObject(body ?: "{}") }.getOrElse { JSONObject() }

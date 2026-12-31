@@ -408,6 +408,8 @@
     if (result.ok && result.body) {
       state.paired = result.body.paired === true;
       state.hubUrl = typeof result.body.hub_url === 'string' ? result.body.hub_url : '';
+      const scanButton = $('#pairing-scan');
+      if (scanButton) scanButton.hidden = result.body.scan !== true;
       const field = $('#hub-address');
       if (field && document.activeElement !== field) field.value = state.hubUrl;
     }
@@ -775,6 +777,13 @@
 
   async function pair(event) {
     event.preventDefault();
+    await pairFromField();
+  }
+
+  // Pasted text and a scanned QR code both end here, so a scan is held to the
+  // same rules: the address is checked, shown and confirmed before the code
+  // is sent to it.
+  async function pairFromField() {
     const codeField = $('#pairing-code');
     const labelField = $('#pairing-label');
     const parsed = splitPairingText(codeField ? codeField.value : '');
@@ -801,6 +810,52 @@
       }
     }
     await redeem(parsed.code, label);
+  }
+
+  const SCAN_MESSAGES = {
+    denied: 'Camera permission was refused. Paste the pairing text instead.',
+    unavailable: 'No camera is available. Paste the pairing text instead.',
+    cancelled: 'Scan cancelled. Nothing was sent.',
+    invalid: 'That QR code is not a Garden Hub pairing code.',
+    'already-paired': 'This device is already paired. Unpair it first.',
+  };
+
+  // Android only: the shell opens the camera and decodes on the device. The
+  // page asks for a scan, then polls for the answer.
+  async function scanPairing() {
+    const button = $('#pairing-scan');
+    if (button) button.disabled = true;
+    try {
+      const started = await call('/api/client/scan', { method: 'POST', body: {} });
+      if (!started.ok) {
+        const reason = started.body && started.body.reason;
+        setStatus('#pairing-status', SCAN_MESSAGES[reason] || 'Scanning is not available here. Paste the pairing text instead.', 'error');
+        return;
+      }
+      setStatus('#pairing-status', 'Point the camera at the QR code on the hub.');
+      for (let i = 0; i < 600; i += 1) {
+        const polled = await call('/api/client/scan', { method: 'GET' });
+        const body = polled.body || {};
+        if (!polled.ok || body.state === 'idle') {
+          setStatus('#pairing-status', 'Scanning stopped. Paste the pairing text instead.', 'error');
+          return;
+        }
+        if (body.state === 'done' && typeof body.text === 'string') {
+          const codeField = $('#pairing-code');
+          if (codeField) codeField.value = body.text;
+          setStatus('#pairing-status', '');
+          await pairFromField();
+          return;
+        }
+        if (body.state !== 'pending') {
+          setStatus('#pairing-status', SCAN_MESSAGES[body.reason] || SCAN_MESSAGES.unavailable, body.state === 'cancelled' ? undefined : 'error');
+          return;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 500));
+      }
+    } finally {
+      if (button) button.disabled = false;
+    }
   }
 
   async function saveHub(event) {
@@ -865,6 +920,8 @@
 
   const pairingForm = $('#pairing-form');
   if (pairingForm) pairingForm.addEventListener('submit', (event) => { void pair(event); });
+  const pairingScan = $('#pairing-scan');
+  if (pairingScan) pairingScan.addEventListener('click', () => { void scanPairing(); });
   const composeForm = $('#compose-form');
   if (composeForm) composeForm.addEventListener('submit', (event) => { void sendMessage(event); });
   const replyForm = $('#reply-form');
