@@ -264,3 +264,14 @@ set -e
 if [ "$recipient_rc" -ne 1 ] || ! grep -q "broken" <<<"$recipient_broken"; then
   echo "$recipient_broken"; exit 1
 fi
+
+echo "==> Android notification rules (11 laws + negative control)"
+notify_out="$(gdp-wired check --no-propose tools/ghub-notify-rules.ts 2>&1)" || { echo "$notify_out"; exit 1; }
+grep -q "11 of 11 stated laws proven" <<<"$notify_out" || { echo "$notify_out"; echo "ERROR: notify rules not proven" >&2; exit 1; }
+set +e
+notify_broken="$(gdp-wired check --no-propose tests/fixtures/gdp/broken-notify-rules.ts 2>&1)"
+notify_rc=$?
+set -e
+if [ "$notify_rc" -ne 1 ] || ! grep -q "broken" <<<"$notify_broken"; then
+  echo "$notify_broken"; echo "ERROR: broken notify rules were not refused" >&2; exit 1
+fi

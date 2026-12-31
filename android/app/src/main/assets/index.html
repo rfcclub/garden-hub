@@ -52,6 +52,13 @@
         <button type="button" id="unpair">Unpair</button>
       </div>
 
+      <section id="notify" aria-labelledby="notify-heading" hidden>
+        <h2 id="notify-heading">Notifications</h2>
+        <label><input type="checkbox" id="notify-enabled"> Notify me of new messages</label>
+        <label><input type="checkbox" id="notify-text"> Show message text on the lock screen</label>
+        <p id="notify-status" class="status muted" role="status" aria-live="polite"></p>
+      </section>
+
       <form id="compose-form" class="compose" novalidate>
         <label for="recipient">Recipient</label>
         <select id="recipient" name="to"></select>
@@ -89,6 +96,7 @@
       <section aria-labelledby="history-heading">
         <h2 id="history-heading">Conversation</h2>
         <p id="history-status" class="muted" role="status" aria-live="polite">Choose a thread.</p>
+        <button type="button" id="mute-thread" hidden>Mute this conversation</button>
         <ol id="messages" class="messages"></ol>
         <form id="reply-form" class="compose" hidden novalidate>
           <label for="reply-body">Reply</label>
