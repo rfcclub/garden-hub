@@ -13,6 +13,7 @@
   const $ = (selector) => document.querySelector(selector);
   const MAX_BODY_CHARS = 20_000;
   const state = {
+    notify: null,
     paired: false,
     hubUrl: '',
     recipients: [],
@@ -339,6 +340,64 @@
 
   // ---- data ------------------------------------------------------------
 
+  // ---- notifications (Android shell only) ------------------------------
+  // The shell answers /api/client/notify. A host without it (the desktop
+  // shell) answers an error, and the panel stays hidden.
+  const NOTIFY_REASONS = {
+    'permission-denied': 'Notifications are off: the notification permission was refused.',
+    disconnected: 'Disconnected from the hub. New messages show only while the app is open.',
+    blocked: 'Notifications are blocked in system settings. Allow the Messages channel to see new messages.',
+    revoked: 'Notifications are off: this device was removed from the hub. Pair again.',
+    'not-paired': 'Notifications are off: this device is not paired.',
+    stopped: 'Notifications are off: the system stopped the background service.',
+    off: 'Notifications are off.',
+  };
+
+  function renderNotify() {
+    const panel = $('#notify');
+    const info = state.notify;
+    if (panel) panel.hidden = !(info && state.paired);
+    if (!info) return;
+    const enabled = $('#notify-enabled');
+    if (enabled) enabled.checked = info.enabled === true;
+    const text = $('#notify-text');
+    if (text) text.checked = info.show_text === true;
+    if (info.enabled && info.state === 'connected') setStatus('#notify-status', 'Connected. New messages notify you.');
+    else setStatus('#notify-status', NOTIFY_REASONS[info.state] || NOTIFY_REASONS.off, info.enabled ? 'error' : undefined);
+    renderMute();
+  }
+
+  function renderMute() {
+    const button = $('#mute-thread');
+    if (!button) return;
+    const info = state.notify;
+    button.hidden = !(info && state.selectedThreadId);
+    if (button.hidden) return;
+    const muted = Array.isArray(info.muted) && info.muted.includes(state.selectedThreadId);
+    button.textContent = muted ? 'Unmute this conversation' : 'Mute this conversation';
+  }
+
+  async function refreshNotify() {
+    const result = await call('/api/client/notify');
+    state.notify = result.ok && result.body && result.body.source === 'available' ? result.body : null;
+    renderNotify();
+  }
+
+  async function changeNotify(body) {
+    const result = await call('/api/client/notify', { method: 'POST', body });
+    if (result.ok && result.body) state.notify = result.body;
+    renderNotify();
+  }
+
+  async function openPendingThread() {
+    if (!state.notify) return;
+    const result = await call('/api/client/pending-thread');
+    const threadId = result.ok && result.body ? result.body.thread_id : null;
+    if (typeof threadId !== 'string' || threadId === '') return;
+    const known = state.threads.find((thread) => thread.thread_id === threadId);
+    await openThread(threadId, known ? known.peer : null);
+  }
+
   async function refreshStatus() {
     const result = await call('/api/client/status');
     if (result.ok && result.body) {
@@ -348,7 +407,13 @@
       if (field && document.activeElement !== field) field.value = state.hubUrl;
     }
     renderPairing();
-    if (state.paired) await refreshChat();
+    if (state.paired) {
+      await refreshNotify();
+      await refreshChat();
+      await openPendingThread();
+    } else {
+      renderNotify();
+    }
   }
 
   async function refreshChat() {
@@ -379,6 +444,7 @@
       const replyForm = $('#reply-form');
       if (replyForm) replyForm.hidden = false;
       renderThreads();
+      renderMute();
     }
   }
 
@@ -653,6 +719,26 @@
   if (replyBody) {
     replyBody.addEventListener('input', () => updateCounter(replyBody, $('#reply-count')));
   }
+
+  const notifyEnabled = $('#notify-enabled');
+  if (notifyEnabled) notifyEnabled.addEventListener('change', () => { void changeNotify({ enabled: notifyEnabled.checked }); });
+  const notifyText = $('#notify-text');
+  if (notifyText) notifyText.addEventListener('change', () => { void changeNotify({ show_text: notifyText.checked }); });
+  const muteButton = $('#mute-thread');
+  if (muteButton) {
+    muteButton.addEventListener('click', () => {
+      const info = state.notify;
+      if (!info || !state.selectedThreadId) return;
+      const muted = Array.isArray(info.muted) && info.muted.includes(state.selectedThreadId);
+      void changeNotify({ mute: { thread_id: state.selectedThreadId, muted: !muted } });
+    });
+  }
+  // Coming back from a tapped notification opens its conversation.
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible' && state.paired) {
+      void refreshNotify().then(openPendingThread);
+    }
+  });
 
   void refreshStatus();
 })();
