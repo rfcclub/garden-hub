@@ -55,6 +55,7 @@ import { approvalAdmitted, deviceMayApprove } from './ghub-device-approve-rules.
 import { qrSvg } from './ghub-qr.mjs';
 import { normalizeHubAddress, pairingPayload } from './ghub-hub-address.mjs';
 import { chatAccess } from './ghub-chat-rules.ts';
+import { AttachmentError } from './ghub-attachments.mjs';
 import { createMeshTransport } from './ghub-mesh-transport.mjs';
 import { createHarnessTransport } from './ghub-transport-harness.mjs';
 import { LAYOUT_SOURCES, createLayoutStore } from './ghub-workspace-layouts.mjs';
@@ -447,6 +448,22 @@ function chatNoTokenWeb(value) {
   return value;
 }
 
+// Chat attachment limits (#336). Each is optional and falls back to its default.
+const ATTACHMENT_LIMIT_KEYS = ['maxFileBytes', 'maxFiles', 'quotaBytes', 'unattachedSeconds'];
+function attachmentLimits(value) {
+  if (value === undefined || value === null) return {};
+  if (!value || typeof value !== 'object' || Array.isArray(value) ||
+      Object.keys(value).some(key => !ATTACHMENT_LIMIT_KEYS.includes(key))) {
+    fail(`attachments must be an object with only: ${ATTACHMENT_LIMIT_KEYS.join(', ')}`);
+  }
+  const limits = {};
+  for (const [key, number] of Object.entries(value)) {
+    if (!Number.isSafeInteger(number) || number < 1) fail(`attachments.${key} must be a positive integer`);
+    limits[key] = number;
+  }
+  return limits;
+}
+
 function approveFromDashboard(value) {
   if (value === undefined) return false;
   if (typeof value !== 'boolean') fail('approveFromDashboard must be a boolean');
@@ -519,6 +536,7 @@ export function normalizeConfig(raw) {
       pairingDir: undefined,
       deviceAddress: null,
       chatNoTokenWeb: true,
+      attachments: {},
       meshUrl: undefined,
       meshIdentityUrl: undefined,
       meshAgent: undefined,
@@ -558,6 +576,7 @@ export function normalizeConfig(raw) {
     pairingDir: validateOptionalNonEmptyString(raw.pairingDir, 'pairingDir'),
     deviceAddress: validateDeviceAddress(raw.deviceAddress),
     chatNoTokenWeb: chatNoTokenWeb(raw.chatNoTokenWeb),
+    attachments: attachmentLimits(raw.attachments),
     meshUrl: validateOptionalNonEmptyString(raw.meshUrl, 'meshUrl'),
     meshIdentityUrl: validateOptionalNonEmptyString(raw.meshIdentityUrl, 'meshIdentityUrl'),
     meshAgent: validateOptionalNonEmptyString(raw.meshAgent, 'meshAgent'),
@@ -636,6 +655,7 @@ function compileConfig(raw) {
     pairingDir: config.pairingDir,
     deviceAddress: config.deviceAddress,
     chatNoTokenWeb: config.chatNoTokenWeb,
+    attachments: config.attachments,
     meshUrl: config.meshUrl,
     meshIdentityUrl: config.meshIdentityUrl,
     meshAgent: config.meshAgent,
@@ -1006,6 +1026,59 @@ function pageParameter(searchParams, defaultLimit = '60') {
   if (!PAGE_LIMIT_PATTERN.test(limitText)) return { error: true };
   if (cursor !== null && (cursor.length > 512 || !CURSOR_PATTERN.test(cursor))) return { error: true };
   return { limit: Number(limitText), cursor };
+}
+
+// An attachment upload is the raw file: its own limit, apart from the 32 KiB
+// message body. The check on Content-Length refuses early; the running count
+// refuses a body that lies about it.
+function readAttachmentBytes(req, maxBytes) {
+  return new Promise((resolve, reject) => {
+    const declared = Number(req.headers['content-length']);
+    if (Number.isFinite(declared) && declared > maxBytes) {
+      reject(new DashboardMailError(413, 'Attachment is too large', 'attachment-too-large'));
+      return;
+    }
+    let size = 0;
+    let settled = false;
+    const chunks = [];
+    req.on('data', (chunk) => {
+      if (settled) return;
+      size += chunk.length;
+      if (size > maxBytes) {
+        settled = true;
+        chunks.length = 0;
+        req.pause();
+        reject(new DashboardMailError(413, 'Attachment is too large', 'attachment-too-large'));
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => {
+      if (settled) return;
+      settled = true;
+      resolve(Buffer.concat(chunks));
+    });
+    req.on('error', () => {
+      if (settled) return;
+      settled = true;
+      reject(new DashboardMailError(400, 'Invalid request', 'invalid-request'));
+    });
+  });
+}
+
+// Headers for a served attachment. Images show inline; PDF and text download.
+// Nothing a file holds can run: nosniff, no script, and a sandboxed policy.
+function attachmentHeaders(meta) {
+  const inline = meta.type.startsWith('image/');
+  const fallback = meta.name.replace(/[^A-Za-z0-9._ -]/g, '_');
+  return {
+    'Content-Type': meta.type === 'text/plain' ? 'text/plain; charset=utf-8' : meta.type,
+    'Content-Length': String(meta.size),
+    'Content-Disposition': `${inline ? 'inline' : 'attachment'}; filename="${fallback}"; filename*=UTF-8''${encodeURIComponent(meta.name)}`,
+    'Content-Security-Policy': "default-src 'none'; sandbox",
+    'Cross-Origin-Resource-Policy': 'same-origin',
+    'Cache-Control': 'private, no-store',
+  };
 }
 
 function readMailBody(req) {
@@ -1440,8 +1513,13 @@ export function createDashboardServer(options = {}) {
     return seen;
   };
 
+  const resolvedAttachmentLimits = options.attachments !== undefined
+    ? attachmentLimits(options.attachments)
+    : config.attachments;
+
   const dashboardMail = createDashboardMail({
     mailDir: resolvedMailDir,
+    attachmentLimits: resolvedAttachmentLimits,
     actor: resolvedMailActor,
     peers: resolvedMailPeers,
     transportHost,
@@ -2077,7 +2155,7 @@ export function createDashboardServer(options = {}) {
   }
 
   function mailJsonError(res, error) {
-    if (error instanceof DashboardMailError) {
+    if (error instanceof DashboardMailError || error instanceof AttachmentError) {
       const extra = error.status === 413 ? { Connection: 'close' } : undefined;
       return json(res, error.status, {
         error: error.message,
@@ -2111,7 +2189,7 @@ export function createDashboardServer(options = {}) {
     if (originHeader !== undefined && !isAllowedOrigin(originHeader, host, { requireHostMatch: true })) {
       return json(res, 403, { error: 'Forbidden', reason: 'invalid-origin' });
     }
-    if (req.method === 'POST' && (url.pathname === '/api/mail/messages' || url.pathname === '/api/mail/mesh/sync')
+    if (req.method === 'POST' && (url.pathname === '/api/mail/messages' || url.pathname === '/api/mail/attachments' || url.pathname === '/api/mail/mesh/sync')
       && originHeader === undefined && device === null) {
       return json(res, 403, { error: 'Forbidden', reason: 'invalid-origin' });
     }
@@ -2231,6 +2309,32 @@ export function createDashboardServer(options = {}) {
       }
     }
 
+    // Attachments (#336) have their own upload and fetch routes, apart from the
+    // message route and its body limit. Both sit behind the chat access rule above.
+    if (url.pathname === '/api/mail/attachments') {
+      if (req.method !== 'POST') return json(res, 405, { error: 'Method not allowed' }, { Allow: 'POST' });
+      if (!dashboardMail.configured) return json(res, 503, { error: 'Mail store unavailable', reason: 'mail-unavailable' });
+      try {
+        const bytes = await readAttachmentBytes(req, dashboardMail.attachments.limits.maxFileBytes);
+        const stored = dashboardMail.attachments.add({ bytes, name: url.searchParams.get('name') ?? '' });
+        return json(res, 201, { source: 'available', attachment: stored });
+      } catch (error) {
+        return mailJsonError(res, error);
+      }
+    }
+
+    const attachmentMatch = /^\/api\/mail\/attachments\/([^/]+)$/.exec(url.pathname);
+    if (attachmentMatch) {
+      if (req.method !== 'GET') return json(res, 405, { error: 'Method not allowed' }, { Allow: 'GET' });
+      if (!dashboardMail.configured) return json(res, 503, { error: 'Mail store unavailable', reason: 'mail-unavailable' });
+      try {
+        const { meta, bytes } = dashboardMail.attachments.read(attachmentMatch[1]);
+        return respond(res, 200, attachmentHeaders(meta)['Content-Type'], bytes, attachmentHeaders(meta));
+      } catch (error) {
+        return mailJsonError(res, error);
+      }
+    }
+
     if (url.pathname === '/api/mail/messages') {
       if (req.method !== 'POST') return json(res, 405, { error: 'Method not allowed' }, { Allow: 'POST' });
       if (!dashboardMail.configured) return json(res, 503, { error: 'Mail store unavailable', reason: 'mail-unavailable' });
@@ -2256,6 +2360,7 @@ export function createDashboardServer(options = {}) {
           body: input.body,
           threadId: input.threadId,
           replyTo: input.replyTo,
+          attachments: input.attachments,
         });
         if (receipt && receipt.fanout === true && Array.isArray(receipt.results)) {
           // A fan-out answers with a per-recipient result list as well as the

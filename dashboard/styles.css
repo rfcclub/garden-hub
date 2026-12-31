@@ -680,6 +680,10 @@ td:first-child { color: var(--muted); }
 .agent-chat-message { padding: 6px 10px; border-radius: 7px; background: #0f1519; font-size: 12px; }
 .agent-chat-message[data-mine="true"] { margin-left: 40px; background: #1b2836; }
 .agent-chat-message p { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.agent-chat-attachment { margin: 4px 0; }
+.agent-chat-attachment img { max-width: 100%; max-height: 240px; border-radius: 5px; }
+.agent-chat-attach { cursor: pointer; }
+.agent-chat-files { display: inline-flex; gap: 6px; flex-wrap: wrap; }
 .agent-chat-message small, .agent-chat-messages .meta { color: var(--muted); font-size: 10px; }
 .agent-chat form { display: flex; gap: 8px; align-items: flex-end; }
 .agent-chat textarea { flex: 1; box-sizing: border-box; resize: vertical; padding: 8px; border: 1px solid #313a46; border-radius: 7px; background: #0f1519; color: var(--text); font: inherit; font-size: 13px; }
