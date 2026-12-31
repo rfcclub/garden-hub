@@ -546,6 +546,42 @@ test('SCAN-3: a scanned address the client rules refuse is never sent a code', a
   }
 });
 
+test('SCAN-2d: a scanned https address on a non-default port is previewed, applied, then redeemed', async () => {
+  const log = [];
+  const address = 'https://hub.example.com:47821';
+  const scan = { supported: true, result: { state: 'done', text: `ghub:pair:${CODE}@${address}` } };
+  const { dom, doc, errors } = openPage(scanHandler(scan, log, { hub: 'http://127.0.0.1:47820' }));
+  try {
+    await waitFor(() => doc.getElementById('pairing-scan').hidden === false, 'scan button');
+    doc.getElementById('pairing-scan').click();
+    await waitFor(() => log.some((line) => line.includes('/redeem')), 'redeem');
+    assert.equal(log.filter((line) => line === 'POST /api/client/hub').length, 2, 'preview then apply');
+    assert.equal(log.indexOf('POST /api/client/hub') < log.findIndex((line) => line.includes('/redeem')), true);
+    assert.equal(errors.length, 0);
+  } finally {
+    dom.window.close();
+  }
+});
+
+test('SCAN-3b: a missing shell reply is not reported as an invalid address', async () => {
+  const log = [];
+  const base = scanHandler({ supported: true }, log, { hub: 'http://127.0.0.1:47820' });
+  const { dom, doc } = openPage((url, options) => (url.pathname === '/api/client/hub'
+    ? { ok: false, status: 500, json: async () => { throw new Error('no body'); } }
+    : base(url, options)));
+  try {
+    await waitFor(() => doc.getElementById('pairing').hidden === false, 'pairing view');
+    doc.getElementById('pairing-code').value = `ghub:pair:${CODE}@https://hub.example.com:47821`;
+    doc.getElementById('pairing-form').dispatchEvent(new dom.window.Event('submit', { cancelable: true, bubbles: true }));
+    await waitFor(() => /refused/.test(doc.getElementById('pairing-status').textContent), 'refusal shown');
+    assert.equal(/hub-url-invalid/.test(doc.getElementById('pairing-status').textContent), false);
+    assert.match(doc.getElementById('pairing-status').textContent, /no-reply-from-app/);
+    assert.equal(log.some((line) => line.includes('/redeem')), false);
+  } finally {
+    dom.window.close();
+  }
+});
+
 test('SCAN-4: a refused camera or a cancelled scan leaves pasting available and sends nothing', async () => {
   for (const [result, pattern] of [
     [{ state: 'failed', reason: 'denied' }, /permission was refused/],

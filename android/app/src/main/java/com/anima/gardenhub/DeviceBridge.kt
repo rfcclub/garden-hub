@@ -306,22 +306,24 @@ class DeviceBridge(
             val text = raw.trim()
             if (text.isEmpty() || text.length > MAX_ADDRESS_LENGTH) return null
             if (Regex("[?#\\\\\\s]").containsMatchIn(text)) return null
-            val uri = runCatching { URI(text) }.getOrNull() ?: return null
-            val scheme = uri.scheme?.lowercase() ?: return null
-            if (scheme != "http" && scheme != "https") return null
-            val authority = text.substringAfter("://").substringBefore('/')
-            if (authority.contains('@')) return null
-            val host = uri.host?.lowercase() ?: return null
-            if (host.isEmpty()) return null
+            // Parsed by hand: java.net.URI returns a null host for a name the
+            // URL standard accepts (an underscore, for example), which refused a
+            // valid address as hub-url-invalid (#361).
+            val match = ADDRESS_PATTERN.matchEntire(text) ?: return null
+            val scheme = match.groupValues[1].lowercase()
+            val authority = match.groupValues[2]
+            if (authority.isEmpty() || authority.contains('@')) return null
+            val hostPort = HOST_PORT_PATTERN.matchEntire(authority) ?: return null
+            val host = hostPort.groupValues[1].lowercase()
+            val portText = hostPort.groupValues[2]
             if (scheme != "https" && !isPrivateHost(host)) return null
-            val port = uri.port
+            val port = if (portText.isEmpty()) -1 else portText.toIntOrNull() ?: return null
+            if (port != -1 && port !in 0..65535) return null
             val defaultPort = if (scheme == "https") 443 else 80
             val portPart = if (port == -1 || port == defaultPort) "" else ":$port"
-            val path = (uri.normalize().rawPath ?: "").trimEnd('/')
-            // java.net.URI keeps the brackets on an IPv6 host's literal form
-            // only in rawAuthority; add them back so the URL stays valid.
-            val urlHost = if (host.contains(':') && !host.startsWith("[")) "[$host]" else host
-            return "$scheme://$urlHost$portPart$path"
+            val path = runCatching { URI("http://hub.invalid" + match.groupValues[3]).normalize().rawPath }
+                .getOrNull()?.trimEnd('/') ?: return null
+            return "$scheme://$host$portPart$path"
         }
 
         /**
@@ -348,6 +350,8 @@ class DeviceBridge(
             return lower.startsWith("::ffff:127.")
         }
 
+        private val ADDRESS_PATTERN = Regex("^(https?)://([^/]*)(/.*)?$", RegexOption.IGNORE_CASE)
+        private val HOST_PORT_PATTERN = Regex("^(\\[[0-9a-fA-F:.]+\\]|[A-Za-z0-9._-]+)(?::([0-9]*))?$")
         private const val PATH_BASE = "http://hub.invalid"
         // Mirrors UNSAFE_PATH in tools/ghub-client.mjs.
         private val UNSAFE_PATH = Regex("\\\\|#|(^|/)\\.\\.?(/|$)|//|%(2f|5c)", RegexOption.IGNORE_CASE)

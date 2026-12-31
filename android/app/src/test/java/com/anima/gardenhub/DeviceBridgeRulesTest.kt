@@ -29,6 +29,12 @@ class DeviceBridgeRulesTest {
         assertEquals("http://hub", DeviceBridge.normalizeHubAddress("http://hub/"))
         assertEquals("https://hub.example.com", DeviceBridge.normalizeHubAddress("https://hub.example.com:443/"))
         assertEquals("https://hub.example.com/sub", DeviceBridge.normalizeHubAddress("https://hub.example.com/sub/"))
+        // The hub's pairing QR carries https on a non-default port (#361).
+        assertEquals("https://hub.example.com:47821", DeviceBridge.normalizeHubAddress("https://hub.example.com:47821"))
+        assertEquals("https://hub.example.com:47821", DeviceBridge.normalizeHubAddress("https://hub.example.com:47821/"))
+        assertEquals("https://my_hub.tail1234.ts.net:47821", DeviceBridge.normalizeHubAddress("https://my_hub.tail1234.ts.net:47821"))
+        assertEquals("https://[fd7a:115c:a1e0::1]:47821", DeviceBridge.normalizeHubAddress("https://[fd7a:115c:a1e0::1]:47821"))
+        assertEquals("https://hub.example.com", DeviceBridge.normalizeHubAddress("HTTPS://Hub.Example.com:443"))
     }
 
     @Test
@@ -49,6 +55,9 @@ class DeviceBridgeRulesTest {
         assertNull(DeviceBridge.normalizeHubAddress("http://127.0.0.1:47820/#frag"))
         assertNull(DeviceBridge.normalizeHubAddress("http://127.0.0.1:47820\\evil"))
         assertNull(DeviceBridge.normalizeHubAddress("http://127.0.0.1:47820/a b"))
+        assertNull(DeviceBridge.normalizeHubAddress("https://hub.example.com:99999"))
+        assertNull(DeviceBridge.normalizeHubAddress("https://hub.example.com:abc"))
+        assertNull(DeviceBridge.normalizeHubAddress("https://"))
         assertNull(DeviceBridge.normalizeHubAddress("https://" + "a".repeat(200) + ".example.com"))
     }
 
