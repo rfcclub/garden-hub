@@ -296,6 +296,22 @@ test('a gap reply is stored before a re-add, so bob never gets it without the ro
   for (const sent of env.sentTo('bob')) assert.doesNotMatch(sent.body, /secret in the gap/);
 });
 
+test('a gap reply still waiting in the Mesh is pulled in before a re-add', async () => {
+  const env = setup();
+  let waiting = null;
+  const mail = Object.create(env.mail);
+  mail.syncMesh = async () => { if (waiting) { const run = waiting; waiting = null; run(); } };
+  const rooms = createRoomService({ dir: join(env.mailDir, 'rooms-mesh'), mail, now: env.now });
+  const room = (await rooms.createRoom({ name: 'Planning', members: ['alice', 'bob'] })).room;
+  await rooms.postMessage(room.id, { commandId: 'm1', body: 'before' });
+  await rooms.removeMember(room.id, 'bob');
+  waiting = () => env.reply('alice', 'secret in the gap, @bob are you there');
+  await rooms.addMember(room.id, 'bob');
+  await rooms.postMessage(room.id, { commandId: 'm2', body: 'bob is back' });
+  await rooms.getRoom(room.id);
+  for (const sent of env.sentTo('bob')) assert.doesNotMatch(sent.body, /secret in the gap/);
+});
+
 // ---------------------------------------------------------------------------
 // 5. Command id replay and restart
 
