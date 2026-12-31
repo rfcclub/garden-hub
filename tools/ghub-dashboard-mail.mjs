@@ -1905,7 +1905,8 @@ export function createDashboardMail({
   if (hasMesh && Number.isFinite(meshSyncIntervalMs) && meshSyncIntervalMs > 0) {
     meshTimer = setTimer(autoSync, meshSyncIntervalMs);
     if (meshTimer && typeof meshTimer.unref === 'function') meshTimer.unref();
-    autoSync();
+    // No sync at construction: the first tick runs one interval later, so the
+    // first explicit sync keeps its "returns the staged items" meaning.
   }
   function close() {
     if (meshTimer !== null) clearTimer(meshTimer);
