@@ -301,6 +301,7 @@ test('MCP tools complete initialize and discovery without non-protocol state', (
     tools.result.tools.map((tool) => tool.name),
     [
       'message_send',
+      'attachment_add',
       'message_inbox',
       'message_ack',
       'message_reply',
