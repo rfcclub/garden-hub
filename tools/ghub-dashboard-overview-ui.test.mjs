@@ -706,15 +706,26 @@ test('ARTBOARD-13b: the Motion button, not the device setting, decides whether t
       if (/colony-/.test(part)) for (const c of part.matchAll(/\.([\w-]+)/g)) floorClasses.add(c[1]);
     }
   }
-  // The floor's own element also carries other classes (such as .surface); a rule on them reaches the floor.
-  const html = readFileSync(new URL('../dashboard/index.html', import.meta.url), 'utf8');
-  for (const tag of html.matchAll(/<[^>]*\bclass="([^"]*\bcolony-[^"]*)"/g)) {
-    for (const c of tag[1].split(/\s+/)) if (c) floorClasses.add(c);
+  // Classes and ids of the floor section and everything around it in the page.
+  const pageNames = new Set();
+  const page = new JSDOM(readFileSync(new URL('../dashboard/index.html', import.meta.url), 'utf8')).window.document;
+  for (let el = page.querySelector('.colony-floor'); el; el = el.parentElement) {
+    if (el.id) pageNames.add(el.id);
+    el.classList.forEach(c => pageNames.add(c));
   }
+  // The floor's own element also carries other classes (such as .surface); a rule on them reaches the floor.
+  page.querySelector('.colony-floor')?.classList.forEach(c => floorClasses.add(c));
   const reaches = selector => selector.split(',').some(part => {
     const text = part.trim();
     if (/colony-|data-motion/.test(text)) return true;
-    const last = text.split(/[\s>+~]+/).pop().replace(/::?[\w-]+(\([^)]*\))?/g, '').replace(/\[[^\]]*\]/g, '');
+    const strip = c => c.replace(/::?[\w-]+(\([^)]*\))?/g, '').replace(/\[[^\]]*\]/g, '');
+    const compounds = text.split(/[\s>+~]+/).filter(Boolean).map(strip);
+    const last = compounds.pop() ?? '';
+    // Every earlier compound must be able to hold, or sit beside, a floor element.
+    for (const c of compounds) {
+      const named = [...c.matchAll(/[.#]([\w-]+)/g)].map(m => m[1]);
+      if (named.length && !named.some(n => floorClasses.has(n) || pageNames.has(n))) return false;
+    }
     // A bare type or universal compound can match inside the floor.
     if (!/[.#]/.test(last)) return true;
     // A class counts unless it never appears in a floor rule.
