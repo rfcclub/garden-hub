@@ -11,3 +11,9 @@ export function evictFirst(createdA: number, createdB: number): number {
   if (createdA >= createdB) return 0
   return 1
 }
+
+// Negative control: an inbound message may take a file another message holds.
+// gdp: law inbound_binds_once: result == 0 || heldByOther < 1
+export function inboundBind(heldByOther: number, heldBySame: number): number {
+  return 1
+}

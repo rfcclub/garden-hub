@@ -77,3 +77,16 @@ export function attachmentBindable(boundCount: number): number {
   if (boundCount >= 1) return 0
   return 1
 }
+
+// inboundBind: may an inbound mesh message take a file id it references?
+//   heldByOther: messages other than this one that already hold the id.
+//   heldBySame:  1 = this very message already holds the id (taken in again).
+//   result:      1 = bind now, 0 = leave the file as it is.
+// gdp: law inbound_binds_once: result == 0 || heldByOther < 1
+// gdp: law inbound_replay_changes_nothing: result == 0 || heldBySame < 1
+// gdp: law free_file_binds_inbound: heldByOther >= 1 || heldBySame >= 1 || result == 1
+export function inboundBind(heldByOther: number, heldBySame: number): number {
+  if (heldByOther >= 1) return 0
+  if (heldBySame >= 1) return 0
+  return 1
+}

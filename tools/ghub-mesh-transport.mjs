@@ -465,5 +465,5 @@ export function createMeshTransport({
     return result.events;
   }
 
-  return { agent: normalizedAgent, harness: normalizedHarness, list, send, inbox, events, stageFor, historyPage, historyEvents, startKeepAlive, stopKeepAlive };
+  return { agent: normalizedAgent, harness: normalizedHarness, machine: machineLabel, list, send, inbox, events, stageFor, historyPage, historyEvents, startKeepAlive, stopKeepAlive };
 }
