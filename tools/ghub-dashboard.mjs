@@ -49,6 +49,7 @@ import {
   COMMAND_TYPES, TransportHostError, createTransportHost, matchTransportRead, matchTransportWrite,
 } from './ghub-transport-host.mjs';
 import { readBody as readTransportBody } from './ghub-assignment-api.mjs';
+import { parseTranscriptLimit, readTranscript, transcriptHttpStatus, validTranscriptSessionId } from './ghub-transcript.mjs';
 import { createDashboardMail, DashboardMailError } from './ghub-dashboard-mail.mjs';
 import { createRoomService, RoomError } from './ghub-rooms.mjs';
 import { createPairingStore } from './ghub-pairing.mjs';
@@ -1266,6 +1267,8 @@ export function createDashboardServer(options = {}) {
     transportCommands: injectedTransportCommands,
     changesWorkspace,
     changesRunGit,
+    transcriptSource,
+    transcriptMapping,
     meshTransport = null,
     meshUrl,
     meshIdentityUrl,
@@ -2722,6 +2725,40 @@ export function createDashboardServer(options = {}) {
           resolved: null,
           ownerPending: null,
           unclassified: null,
+        }),
+      );
+    }
+
+    if (url.pathname === '/api/sessions/transcript') {
+      // Read-only transcript of one session with an authorized mapping. Same
+      // authentication and Origin checks as the session list; GET only.
+      if (typeof sessionToken !== 'string' || sessionToken === '') {
+        return json(res, 503, { error: 'Sessions require an authenticated host' });
+      }
+      const cookieResult = verifySessionCookie(req);
+      if (!cookieResult.ok && !tokenMatches(req.headers.authorization, sessionToken)) {
+        if (cookieResult.reason !== 'missing-session') {
+          return json(res, cookieResult.status, { error: cookieResult.error, reason: cookieResult.reason });
+        }
+        return json(res, 401, { error: 'Unauthorized' }, { 'WWW-Authenticate': 'Bearer' });
+      }
+      if (origin !== undefined && !isAllowedOrigin(origin, host, { requireHostMatch: true })) {
+        return json(res, 400, { error: 'Origin does not match this host' });
+      }
+      if (req.method !== 'GET') return json(res, 405, { error: 'Method not allowed' }, { Allow: 'GET' });
+      const ids = url.searchParams.getAll('session');
+      const limit = parseTranscriptLimit(url.searchParams.get('limit'));
+      if (ids.length !== 1 || !validTranscriptSessionId(ids[0]) || limit === null) {
+        return json(res, 400, { error: 'Invalid request' });
+      }
+      return void readTranscript({
+        transcriptSource, mapping: transcriptMapping, sessionId: ids[0], limit,
+        now: clock, staleAfterSeconds: sessionStale,
+      }).then(
+        result => json(res, transcriptHttpStatus(result), result),
+        () => json(res, 503, {
+          source: 'unavailable', state: 'unavailable', session_id: ids[0], observed_at: null, entries: [],
+          truncated: false, truncated_reason: null, incomplete_reasons: ['source-unavailable'],
         }),
       );
     }

@@ -1,7 +1,10 @@
 package com.anima.gardenhub
 
 import android.annotation.SuppressLint
+import android.Manifest
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Build
 import android.graphics.Color
 import android.net.Uri
 import android.os.Bundle
@@ -12,7 +15,9 @@ import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
@@ -47,9 +52,27 @@ class MainActivity : AppCompatActivity() {
     private val worker: ExecutorService = Executors.newSingleThreadExecutor()
     private val mainHandler = Handler(Looper.getMainLooper())
 
+    // Message notifications (#335). The conversation a tapped notification
+    // named, handed to the page once through /api/client/pending-thread.
+    private lateinit var notifyStore: NotifyStore
+    @Volatile
+    private var pendingThread: String? = null
+
+    private val notifyPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (granted && notifyStore.enabledSetting) {
+            notifyStore.state = "disconnected"
+            NotifyService.start(this)
+        } else if (notifyStore.enabledSetting) {
+            notifyStore.state = "permission-denied"
+        }
+    }
+
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        notifyStore = NotifyStore(applicationContext)
+        NotifyService.ensureChannels(applicationContext)
+        rememberThread(intent)
         val prefs = getSharedPreferences("garden-hub", MODE_PRIVATE)
         val savedHub = prefs.getString("hubUrl", null) ?: DEFAULT_HUB_URL
         // DeviceBridge refuses a malformed or public-plain-HTTP URL at
@@ -167,9 +190,93 @@ class MainActivity : AppCompatActivity() {
             return JSONObject().put("id", requestId).put("status", if (opened) 200 else 502)
                 .put("body", JSONObject().put("opened", opened))
         }
+        if (path == "/api/client/notify" && method == "GET") return notifyReply(requestId)
+        if (path == "/api/client/notify" && method == "POST") {
+            val input = (body as? JSONObject) ?: JSONObject()
+            if (input.has("show_text")) notifyStore.showText = input.optBoolean("show_text", false)
+            val mute = input.optJSONObject("mute")
+            if (mute != null) {
+                val threadId = mute.optString("thread_id", "")
+                if (!THREAD_ID.matches(threadId)) {
+                    return JSONObject().put("id", requestId).put("status", 400)
+                        .put("body", JSONObject().put("error", "invalid-thread").put("reason", "invalid-thread"))
+                }
+                notifyStore.setMuted(threadId, mute.optBoolean("muted", true))
+            }
+            if (input.has("enabled")) setNotifyEnabled(input.optBoolean("enabled", false))
+            return notifyReply(requestId)
+        }
+        if (path == "/api/client/pending-thread" && method == "GET") {
+            val threadId = pendingThread
+            pendingThread = null
+            return JSONObject().put("id", requestId).put("status", 200)
+                .put("body", JSONObject().put("thread_id", threadId ?: JSONObject.NULL))
+        }
         val envelope = bridge.handle(method, path, bodyText)
         envelope.put("id", requestId)
         return envelope
+    }
+
+    private fun notifyPermitted(): Boolean =
+        Build.VERSION.SDK_INT < 33 ||
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
+
+    /** The setting changed. Off returns the client to showing messages only while it is open. */
+    private fun setNotifyEnabled(on: Boolean) {
+        notifyStore.enabledSetting = on
+        if (!on) {
+            notifyStore.state = "off"
+            notifyStore.clearCursor()
+            NotifyService.stop(applicationContext)
+            return
+        }
+        if (notifyPermitted()) {
+            notifyStore.state = "disconnected"
+            NotifyService.start(applicationContext)
+        } else {
+            notifyStore.state = "permission-denied"
+            mainHandler.post { notifyPermission.launch(Manifest.permission.POST_NOTIFICATIONS) }
+        }
+    }
+
+    private fun notifyReply(requestId: Any): JSONObject {
+        val enabled = notifyStore.enabledSetting
+        val permitted = notifyPermitted()
+        val state = when {
+            !enabled -> "off"
+            !permitted -> "permission-denied"
+            else -> notifyStore.state
+        }
+        val muted = org.json.JSONArray()
+        notifyStore.muted().sorted().forEach { muted.put(it) }
+        return JSONObject().put("id", requestId).put("status", 200).put(
+            "body",
+            JSONObject()
+                .put("source", "available")
+                .put("enabled", enabled)
+                .put("show_text", notifyStore.showText)
+                .put("permission", permitted)
+                .put("state", state)
+                .put("muted", muted),
+        )
+    }
+
+    private fun rememberThread(from: Intent?) {
+        val threadId = from?.getStringExtra(EXTRA_THREAD_ID)
+        if (threadId != null && THREAD_ID.matches(threadId)) pendingThread = threadId
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        rememberThread(intent)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        // Start the service again after the system stopped it, if the setting is on.
+        if (notifyStore.enabledSetting && notifyPermitted() && bridge.paired()) {
+            runCatching { NotifyService.start(applicationContext) }
+        }
     }
 
     override fun onDestroy() {
@@ -178,8 +285,10 @@ class MainActivity : AppCompatActivity() {
         super.onDestroy()
     }
 
-    private companion object {
-        const val DEFAULT_HUB_URL = "http://127.0.0.1:47820"
+    companion object {
+        const val EXTRA_THREAD_ID = "threadId"
+        private val THREAD_ID = Regex("^[A-Za-z0-9._:-]{1,128}$")
+        private const val DEFAULT_HUB_URL = "http://127.0.0.1:47820"
         // Mirrors isGithubIssueUrl in tools/ghub-client.mjs.
         val GITHUB_ISSUE_URL = Regex("^https://github\\.com/[A-Za-z0-9][A-Za-z0-9_.-]{0,98}/[A-Za-z0-9._-]{1,100}/issues/[1-9][0-9]{0,9}$")
     }

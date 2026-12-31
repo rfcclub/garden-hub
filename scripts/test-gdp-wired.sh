@@ -278,6 +278,17 @@ for fixture in broken-rooms-forward broken-rooms-membership broken-rooms-command
   fi
 done
 
+echo "==> Android notification rules (11 laws + negative control)"
+notify_out="$(gdp-wired check --no-propose tools/ghub-notify-rules.ts 2>&1)" || { echo "$notify_out"; exit 1; }
+grep -q "11 of 11 stated laws proven" <<<"$notify_out" || { echo "$notify_out"; echo "ERROR: notify rules not proven" >&2; exit 1; }
+set +e
+notify_broken="$(gdp-wired check --no-propose tests/fixtures/gdp/broken-notify-rules.ts 2>&1)"
+notify_rc=$?
+set -e
+if [ "$notify_rc" -ne 1 ] || ! grep -q "broken" <<<"$notify_broken"; then
+  echo "$notify_broken"; echo "ERROR: broken notify rules were not refused" >&2; exit 1
+fi
+
 echo "==> Chat attachment rules (expect 16 proven)"
 attach_out="$(gdp-wired check --no-propose tools/ghub-attachment-rules.ts 2>&1)" || { echo "$attach_out"; exit 1; }
 grep -q "16 of 16 stated laws proven" <<<"$attach_out" || { echo "$attach_out"; echo "ERROR: attachment rules not proven" >&2; exit 1; }

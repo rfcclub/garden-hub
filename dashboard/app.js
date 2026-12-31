@@ -1648,6 +1648,70 @@ const eventsBody = $('#events-body'), eventsStatus = $('#events-status'), events
       if (escalationsRequest === request) escalationsRequest = null;
     }
   }
+  // Focus view: a read-only transcript of one selected session. Entries are
+  // only ever shown under the session id they were fetched for.
+  const transcriptBody = $('#transcript-body'), transcriptStatus = $('#transcript-status'), transcriptRefresh = $('#transcript-refresh');
+  let transcriptSession = null, transcriptRequest = null;
+  const TRANSCRIPT_NOTES = {
+    'older-entries-omitted': 'older entries are not shown', 'source-window': 'the source keeps only a recent window',
+    'entry-text-capped': 'long entries were cut', 'source-incomplete': 'the source reported an incomplete read',
+    'entries-withheld': 'some entries were withheld',
+  };
+  function clearTranscript(message) {
+    transcriptBody.replaceChildren();
+    transcriptStatus.textContent = message;
+  }
+  function selectTranscript(id) {
+    if (transcriptRequest) { transcriptRequest.controller.abort(); transcriptRequest = null; }
+    transcriptSession = id;
+    transcriptRefresh.hidden = id === null;
+    if (id === null) { clearTranscript('Select a session to read its transcript.'); return; }
+    clearTranscript('Loading transcript.');
+    void loadTranscript();
+  }
+  async function loadTranscript() {
+    const id = transcriptSession;
+    if (id === null) return;
+    if (transcriptRequest) transcriptRequest.controller.abort();
+    const request = { controller: new AbortController() };
+    transcriptRequest = request;
+    const current = () => transcriptRequest === request && transcriptSession === id;
+    try {
+      const response = await fetch(new URL('/api/sessions/transcript?session=' + encodeURIComponent(id), window.location.origin), {
+        headers: { accept: 'application/json' }, signal: request.controller.signal,
+      });
+      let page = null;
+      try { page = await response.json(); } catch { /* not JSON */ }
+      if (!current()) return;
+      const known = page && typeof page === 'object' && page.session_id === id &&
+        ['ok', 'empty', 'stale', 'truncated', 'unavailable', 'not-available'].includes(page.state);
+      if (!known) throw new Error('invalid transcript response');
+      transcriptBody.replaceChildren();
+      if (page.state === 'not-available') { transcriptStatus.textContent = 'No transcript is available for this session.'; return; }
+      if (page.state === 'unavailable') { transcriptStatus.textContent = 'The transcript source is unavailable. This is not an empty transcript.'; return; }
+      if (!Array.isArray(page.entries)) throw new Error('invalid transcript response');
+      for (const entry of page.entries) {
+        if (!entry || typeof entry.text !== 'string') continue;
+        const item = element('li', undefined, 'transcript-entry');
+        item.append(element('strong', typeof entry.role === 'string' ? entry.role : 'other'),
+          element('span', ' ' + (formatTime(entry.ts) || ''), 'meta'), element('pre', entry.text));
+        transcriptBody.append(item);
+      }
+      const reason = typeof page.truncated_reason === 'string' ? (TRANSCRIPT_NOTES[page.truncated_reason] || page.truncated_reason) : 'unknown reason';
+      transcriptStatus.textContent = page.state === 'ok' ? 'Transcript read.'
+        : page.state === 'empty' ? 'This session has no transcript entries yet. The source is fresh and complete.'
+        : page.state === 'stale' ? 'This transcript is stale and may be out of date. Not a current transcript.'
+        : 'This transcript is truncated: ' + reason + '. Not the full transcript.';
+    } catch {
+      if (!current()) return;
+      transcriptBody.replaceChildren();
+      transcriptStatus.textContent = 'The transcript is unavailable. This is not an empty transcript.';
+    } finally {
+      if (transcriptRequest === request) transcriptRequest = null;
+    }
+  }
+  transcriptRefresh.addEventListener('click', () => { void loadTranscript(); });
+
   async function loadSessions() {
     if (sessionsRequest) return;
     const request = { controller: new AbortController(), timeout: null };
@@ -1696,7 +1760,19 @@ const eventsBody = $('#events-body'), eventsStatus = $('#events-status'), events
             typeof provenance.reason === 'string' ? provenance.reason : '',
           ].filter(Boolean).join(' · ')),
         );
+        const readCell = element('td'), readButton = element('button', 'Read', 'secondary-button');
+        readButton.type = 'button';
+        const sessionId = typeof session.id === 'string' && session.id ? session.id : null;
+        readButton.disabled = sessionId === null;
+        readButton.setAttribute('aria-pressed', sessionId !== null && sessionId === transcriptSession ? 'true' : 'false');
+        readButton.addEventListener('click', () => { if (sessionId !== null) selectTranscript(sessionId); });
+        readCell.append(readButton); row.append(readCell);
         sessionsBody.append(row);
+      }
+      // A selected session that left the list must not keep showing its text.
+      if (transcriptSession !== null && !page.sessions.some((session) => session && session.id === transcriptSession)) {
+        selectTranscript(null);
+        transcriptStatus.textContent = 'The selected session is no longer listed; its transcript was cleared.';
       }
       const reasons = Array.isArray(page.incomplete_reasons) ? page.incomplete_reasons.filter((r) => typeof r === 'string') : [];
       // A capped page must say what it withheld: "truncated" alone tells an
