@@ -1329,6 +1329,11 @@ test('CHAT-UI-2: delivery stages say accepted, not delivered; pairing panel show
     await waitFor(() => doc.getElementById('pairing-code').textContent === 'ABCD-EFGH-JKLM', 'code shown');
     assert.equal(issued, 1);
     assert.match(doc.getElementById('pairing-expiry').textContent, /single use/i);
+    // The QR image must use a source the dashboard CSP (img-src 'self' data:) allows.
+    const qrImg = doc.getElementById('pairing-qr');
+    assert.equal(qrImg.hidden, false);
+    assert.ok(!qrImg.getAttribute('src').startsWith('blob:'));
+    assert.match(qrImg.getAttribute('src'), /^data:image\/svg\+xml/);
 
     const revokeBtn = doc.querySelector('.pairing-revoke');
     assert.ok(revokeBtn);

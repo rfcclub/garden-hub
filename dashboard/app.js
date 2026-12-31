@@ -3015,11 +3015,7 @@ const eventsBody = $('#events-body'), eventsStatus = $('#events-status'), events
       if (pairingQr && typeof body.qr_svg === 'string' && body.qr_svg.startsWith('<svg')) {
         // The SVG is generated on the server from the code and carries no
         // script or external reference; the CSP allows it as an image source.
-        const blob = new Blob([body.qr_svg], { type: 'image/svg+xml' });
-        if (pairingQr.dataset.objectUrl) URL.revokeObjectURL(pairingQr.dataset.objectUrl);
-        const url = URL.createObjectURL(blob);
-        pairingQr.dataset.objectUrl = url;
-        pairingQr.src = url;
+        pairingQr.src = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(body.qr_svg)}`;
         pairingQr.hidden = false;
       }
       if (pairingStatus) {
