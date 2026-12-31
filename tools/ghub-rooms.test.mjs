@@ -17,7 +17,7 @@ import {
   FORWARD_LIMIT, MAX_CONTEXT_BYTES, MAX_CONTEXT_MESSAGES, RoomError, createRoomService, mentionedMembers,
 } from './ghub-rooms.mjs';
 import {
-  carryMessage, forwardDecision, forwardsAfter, mayDeliver, roomCommand,
+  carryMessage, forwardDecision, forwardsAfter, inRoomAt, mayDeliver, roomCommand,
 } from './ghub-rooms-rules.ts';
 
 const PEERS = ['alice', 'bob', 'carol'];
@@ -294,6 +294,31 @@ test('a gap reply is stored before a re-add, so bob never gets it without the ro
   await env.rooms.postMessage(room.id, { commandId: 'g2', body: 'bob is back' });
   await env.open(room.id);
   for (const sent of env.sentTo('bob')) assert.doesNotMatch(sent.body, /secret in the gap/);
+});
+
+test('a reply written in the gap but delivered after the re-add never reaches bob', async () => {
+  const env = setup();
+  const room = await makeRoom(env);
+  await env.rooms.postMessage(room.id, { commandId: 'l1', body: 'before' });
+  await env.rooms.removeMember(room.id, 'bob');
+  const written = env.now().toISOString();
+  await env.rooms.addMember(room.id, 'bob');
+  const last = env.sentTo('alice').at(-1);
+  env.store.recordInbound({
+    id: 'late-1', from: 'alice', body: 'secret in the gap, @bob are you there', threadId: last.threadId, replyTo: last.id, createdAt: written,
+  });
+  const before = env.sentTo('bob').length;
+  await env.open(room.id);
+  await env.rooms.postMessage(room.id, { commandId: 'l2', body: 'bob is back' });
+  assert.equal(env.sentTo('bob').length, before + 1, 'the late reply was not forwarded');
+  for (const sent of env.sentTo('bob')) assert.doesNotMatch(sent.body, /secret in the gap/);
+});
+
+test('inRoomAt matches its model', () => {
+  for (const joined of [0, 5]) for (const left of [-1, 8]) for (const wrote of [0, 4, 5, 7, 8, 9]) {
+    const expected = wrote >= joined && (left < 0 || wrote < left) ? 1 : 0;
+    assert.equal(inRoomAt(joined, left, wrote), expected);
+  }
 });
 
 test('a gap reply still waiting in the Mesh is pulled in before a re-add', async () => {
