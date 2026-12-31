@@ -699,9 +699,9 @@ test('ARTBOARD-13b: the Motion button, not the device setting, decides whether t
     if (stripped.slice(at, open).includes('prefers-reduced-motion')) blocks.push(stripped.slice(open, end + 1));
   }
   for (const body of blocks) {
-    assert.ok(!/colony-/.test(body), 'a device setting must not stop the floor; the Motion button does');
+    assert.ok(!/(?:^|[\s{;])(?:animation|transition)[\w-]*\s*:/.test(body), 'a device setting must not stop the floor; the Motion button does');
   }
-  assert.ok(css.includes('.colony-floor[data-motion="off"] *'), 'the Motion button switch must reach the floor');
+  assert.ok(/\.colony-floor\[\s*data-motion\s*=\s*["']?off["']?\s*\]\s*\*[^{]*\{[^}]*animation\s*:\s*none/.test(css), 'the Motion button switch must reach the floor');
 });
 
 test('ARTBOARD-14: a held work lane names its provider and an unknown one says nothing', async () => {
