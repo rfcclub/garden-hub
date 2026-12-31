@@ -265,6 +265,9 @@ function readMeshState(path) {
   }
 }
 
+// Well under the one-hour unattached lifetime, so agent files bind without a client read.
+const DEFAULT_MESH_SYNC_INTERVAL_MS = 5 * 60 * 1000;
+
 export function createDashboardMail({
   mailDir,
   actor = 'owner',
@@ -278,6 +281,9 @@ export function createDashboardMail({
   maxStoredMessages = DEFAULT_MAX_STORED_MESSAGES,
   now = () => new Date(),
   fileOps = null,
+  meshSyncIntervalMs = DEFAULT_MESH_SYNC_INTERVAL_MS,
+  setTimer = setInterval,
+  clearTimer = clearInterval,
 } = {}) {
   const writeJsonAtomically = (path, value) => writeDurableJsonAtomically(path, value, fileOps ?? undefined);
   const normalizedActor = typeof actor === 'string' ? actor.trim() : '';
@@ -1892,8 +1898,23 @@ export function createDashboardMail({
     };
   }
 
+  let meshTimer = null;
+  const autoSync = () => {
+    syncMesh({ waitMs: 0 }).catch(() => {});
+  };
+  if (hasMesh && Number.isFinite(meshSyncIntervalMs) && meshSyncIntervalMs > 0) {
+    meshTimer = setTimer(autoSync, meshSyncIntervalMs);
+    if (meshTimer && typeof meshTimer.unref === 'function') meshTimer.unref();
+    autoSync();
+  }
+  function close() {
+    if (meshTimer !== null) clearTimer(meshTimer);
+    meshTimer = null;
+  }
+
   return {
     configured: true,
+    close,
     actor: normalizedActor,
     peers: [...recipientPeers],
     listPeers,

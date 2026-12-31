@@ -70,7 +70,7 @@ async function withMail(transport, fn, options = {}) {
   const dir = tempDir();
   const now = clock();
   try {
-    const mail = createDashboardMail({ mailDir: dir, actor: HUB, peers: [LOCAL, REMOTE], meshTransport: transport, now, ...options });
+    const mail = createDashboardMail({ mailDir: dir, actor: HUB, peers: [LOCAL, REMOTE], meshTransport: transport, now, meshSyncIntervalMs: 0, ...options });
     await fn({ mail, dir, now, store: mail.attachments });
   } finally {
     rmSync(dir, { recursive: true, force: true });
@@ -206,4 +206,18 @@ test('in history mode a second reply cannot take a file the first one holds', as
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('the hub binds an agent file on its own timer when no client reads', async () => {
+  const transport = inboxTransport();
+  let tick = null;
+  await withMail(transport, async ({ mail, store, now }) => {
+    const file = upload(store);
+    transport.items.push(inboundItem(1, `[attachment:${file.id}]`));
+    tick();
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    now.advance(2 * 3600);
+    assert.equal(store.read(file.id).bytes.length, PNG.length);
+    mail.close();
+  }, { meshSyncIntervalMs: 300000, setTimer: (fn) => { tick = fn; return 1; }, clearTimer: () => {} });
 });
