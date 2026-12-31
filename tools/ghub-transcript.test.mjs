@@ -125,6 +125,9 @@ test('TRANSCRIPT-6: credentials and host paths are removed before entries leave'
   const text = 'token=ghp_abcdefghijklmnop1234 Authorization: Bearer abcdefghijkl12345 at /Users/someone/project/a.txt and ~/notes/file and C:\\Users\\me\\x.txt https://u:pw@host/x sk-abcdefghijklmnop';
   const out = redactTranscriptText(text);
   for (const leak of ['ghp_', 'abcdefghijkl12345', '/Users/someone', '~/notes', 'C:\\Users', 'u:pw@', 'sk-abc']) assert.ok(!out.includes(leak), leak);
+  const quoted = redactTranscriptText('{"password":"hunter2"} "api_key": "abc123" "token": "xyz12345" Cookie: ghub_session=zzz999');
+  for (const leak of ['hunter2', 'abc123', 'xyz12345', 'zzz999']) assert.ok(!quoted.includes(leak), leak);
+  assert.ok(quoted.includes('{"password":"[redacted]"}'));
   await withServer({ transcriptSource: source({ entries: [entry(text)] }), transcriptMapping: mapping }, async (running) => {
     const r = await read(running);
     assert.ok(!JSON.stringify(r.body).includes('/Users/someone'));

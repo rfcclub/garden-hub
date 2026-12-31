@@ -30,7 +30,8 @@ const SECRET_PATTERNS = [
   /\b(?:Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}/gi,
   /\b(?:gh[pousr]_|github_pat_|sk-|xox[abprs]-|AKIA|ASIA|AIza)[A-Za-z0-9_-]{8,}/g,
   /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*/g,
-  /\b([A-Za-z0-9_.-]*(?:token|secret|password|passwd|api[_-]?key|credential|authorization)[A-Za-z0-9_.-]*)\s*[:=]\s*\S+/gi,
+  /\b(?:Set-)?Cookie\s*:[^\r\n]+/gi,
+  /(["']?)\b([A-Za-z0-9_.-]*(?:token|secret|password|passwd|api[_-]?key|credential|authorization)[A-Za-z0-9_.-]*)\1\s*[:=]\s*(?:"(?:[^"\\]|\\.)*"|'[^']*'|[^\s,}\]]+)/gi,
   /\b[a-z][a-z0-9+.-]*:\/\/[^\s/:@]+:[^\s/@]+@/gi,
 ];
 const PATH_PATTERNS = [
@@ -42,8 +43,10 @@ const PATH_PATTERNS = [
 export function redactTranscriptText(text) {
   let out = String(text);
   for (const pattern of SECRET_PATTERNS) {
-    out = out.replace(pattern, (match, name) => (typeof name === 'string' && /^[A-Za-z0-9_.-]+$/.test(name) && match.startsWith(name)
-      ? `${name}=${REDACTED}` : REDACTED));
+    out = out.replace(pattern, (match, quote, name) => {
+      if (typeof quote !== 'string' || typeof name !== 'string') return REDACTED;
+      return quote ? `${quote}${name}${quote}:${quote}${REDACTED}${quote}` : `${name}=${REDACTED}`;
+    });
   }
   for (const pattern of PATH_PATTERNS) out = out.replace(pattern, REDACTED);
   return out;
