@@ -275,3 +275,16 @@ set -e
 if [ "$notify_rc" -ne 1 ] || ! grep -q "broken" <<<"$notify_broken"; then
   echo "$notify_broken"; echo "ERROR: broken notify rules were not refused" >&2; exit 1
 fi
+
+echo "==> Chat attachment rules (expect 16 proven)"
+attach_out="$(gdp-wired check --no-propose tools/ghub-attachment-rules.ts 2>&1)" || { echo "$attach_out"; exit 1; }
+grep -q "16 of 16 stated laws proven" <<<"$attach_out" || { echo "$attach_out"; echo "ERROR: attachment rules not proven" >&2; exit 1; }
+
+echo "==> Negative control: attachment rules that bind twice and evict the newest first (expect broken)"
+set +e
+attach_broken_out="$(gdp-wired check --no-propose tests/fixtures/gdp/broken-attachment-rules.ts 2>&1)"
+attach_broken_rc=$?
+set -e
+if [ "$attach_broken_rc" -ne 1 ] || ! grep -q "2 broken" <<<"$attach_broken_out"; then
+  echo "$attach_broken_out"; echo "ERROR: broken attachment rule was not refused" >&2; exit 1
+fi

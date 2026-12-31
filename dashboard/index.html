@@ -308,6 +308,8 @@
     <div id="agent-chat-messages" class="agent-chat-messages" aria-live="polite"></div>
     <form id="agent-chat-form">
       <textarea id="agent-chat-body" rows="3" placeholder="Send an instruction…" aria-label="Instruction"></textarea>
+      <label class="secondary-button agent-chat-attach">Attach<input type="file" id="agent-chat-file" multiple hidden accept="image/png,image/jpeg,image/webp,image/gif,application/pdf,text/plain"></label>
+      <span id="agent-chat-files" class="agent-chat-files"></span>
       <button type="submit" class="secondary-button" id="agent-chat-submit">Send</button>
     </form>
     <p id="agent-chat-status" class="meta" role="status"></p>
