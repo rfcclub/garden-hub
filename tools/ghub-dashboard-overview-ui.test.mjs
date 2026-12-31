@@ -713,6 +713,8 @@ test('ARTBOARD-13b: the Motion button, not the device setting, decides whether t
     if (el.id) pageNames.add(el.id);
     el.classList.forEach(c => pageNames.add(c));
   }
+  // The floor's own element also carries other classes (such as .surface); a rule on them reaches the floor.
+  page.querySelector('.colony-floor')?.classList.forEach(c => floorClasses.add(c));
   const reaches = selector => selector.split(',').some(part => {
     const text = part.trim();
     if (/colony-|data-motion/.test(text)) return true;
@@ -734,10 +736,16 @@ test('ARTBOARD-13b: the Motion button, not the device setting, decides whether t
     const m = /^\s*(?:-\w+-)?(animation|transition)(-[\w-]+)?\s*:\s*([^!]*)/.exec(decl);
     if (!m) return false;
     const [, , longhand, value] = m;
-    if (!longhand) return /\bnone\b|(?:^|\s)0(?:\.0+)?m?s\b/.test(value);
+    if (!longhand) {
+      if (/\bnone\b/.test(value)) return true;
+      // Any time token in the shorthand at most 1ms is a reset (the first is the duration).
+      const times = [...value.matchAll(/(?:^|\s)(\d*\.?\d+)(m?s)(?=\s|,|$)/g)];
+      return times.length > 0 && Number(times[0][1]) * (times[0][2] === 's' ? 1000 : 1) <= 1;
+    }
+    if (longhand === '-iteration-count') return value.split(',').every(v => /^\s*0(?:\.0+)?\s*$/.test(v));
     if (longhand === '-name' || longhand === '-property') return /^\s*none\s*$/.test(value);
     if (longhand === '-duration') {
-      // Zero, or a reset so short (at most 0.01ms) that nothing visibly moves.
+      // Zero, or a reset so short (at most 1ms) that nothing visibly moves.
       return value.split(',').every(v => {
         const t = /^\s*([\d.]+)(m?s)\s*$/.exec(v);
         return t ? Number(t[1]) * (t[2] === 's' ? 1000 : 1) <= 0.01 : false;
