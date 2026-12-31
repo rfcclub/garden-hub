@@ -16,7 +16,7 @@ import {
 import { join } from 'node:path';
 import { writeDurableJsonAtomically } from './ghub-mcp-store.mjs';
 import {
-  attachmentAdmit, attachmentBindable, attachmentExpired, evictFirst, quotaToFree,
+  attachmentAdmit, attachmentBindable, attachmentExpired, evictFirst, inboundBind, quotaToFree,
 } from './ghub-attachment-rules.ts';
 
 const MIB = 1024 * 1024;
@@ -314,6 +314,34 @@ export function createAttachmentStore({ dir, limits = {}, now = () => new Date()
     });
   }
 
+  // An inbound mesh message references ids: a free file binds to it. A file
+  // another message holds, an unknown id and an expired file are left alone, and
+  // taking the same message in again changes nothing.
+  function bindInbound(ids, messageId) {
+    if (!Array.isArray(ids) || ids.length === 0 || typeof messageId !== 'string' || messageId === '') return;
+    const owner = `inbound:${messageId}`;
+    const valid = [...new Set(ids)].filter((id) => typeof id === 'string' && ATTACHMENT_ID_PATTERN.test(id));
+    if (valid.length === 0) return;
+    withLock(() => {
+      const state = load();
+      let changed = sweep(state);
+      let bound = 0;
+      for (const id of valid) {
+        const entry = state.entries[id];
+        if (!entry || entry.expired) continue;
+        const heldBySame = entry.owner === owner ? 1 : 0;
+        const heldByOther = entry.owner && !heldBySame ? 1 : 0;
+        if (inboundBind(heldByOther, heldBySame) !== 1) continue;
+        if (attachmentAdmit(entry.size, config.maxFileBytes, bound, config.maxFiles, 1) !== 1) continue;
+        entry.owner = owner;
+        entry.messageId = messageId;
+        bound += 1;
+        changed = true;
+      }
+      if (changed) save(state);
+    });
+  }
+
   // The send failed before a message existed: free the claim.
   function release(ids, owner) {
     if (!ids || ids.length === 0) return;
@@ -366,7 +394,7 @@ export function createAttachmentStore({ dir, limits = {}, now = () => new Date()
   }
 
   return {
-    limits: { ...config }, add, addFromPath, read, claim, finalize, release, forMessage, localPath, sweep: () => withLock(() => {
+    limits: { ...config }, add, addFromPath, read, claim, finalize, bindInbound, release, forMessage, localPath, sweep: () => withLock(() => {
       const state = load();
       if (sweep(state)) save(state);
     }),

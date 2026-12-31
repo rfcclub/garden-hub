@@ -39,6 +39,7 @@ import {
   unlinkSync,
   writeFileSync,
 } from 'node:fs';
+import { hostname } from 'node:os';
 import { join } from 'node:path';
 import { createStore, writeDurableJsonAtomically } from './ghub-mcp-store.mjs';
 import { assertCommandId, receiptFor, TransportHostError } from './ghub-transport-host.mjs';
@@ -52,7 +53,7 @@ import { acceptHistorySend } from './ghub-mesh-history-rules.ts';
 import { admitRecipient } from './ghub-mesh-recipient-rules.ts';
 import { readMeshHistory } from './ghub-mesh-history.mjs';
 import {
-  AttachmentError, createAttachmentStore, deliveryTrailer, stripDeliveryTrailer,
+  AttachmentError, createAttachmentStore, deliveryTrailer, referencedAttachmentIds, stripDeliveryTrailer,
 } from './ghub-attachments.mjs';
 
 const LEDGER_FILE = 'owner-mail-receipts.json';
@@ -448,6 +449,7 @@ export function createDashboardMail({
       const messages = await readMeshHistory(meshTransport, normalizedActor, metadata);
       for (const message of messages) {
         if (typeof message.meshPeer === 'string' && message.meshPeer !== '') historyPeers.add(message.meshPeer);
+        if (message.to === normalizedActor) bindInboundAttachments(message.id, message.body);
       }
       rememberHistoryPeers();
       return messages;
@@ -919,6 +921,7 @@ export function createDashboardMail({
             ...(typeof item.createdAt === 'string' && item.createdAt !== '' ? { createdAt: item.createdAt } : {}),
           });
           if (!result.duplicate) recordedCount += 1;
+          bindInboundAttachments(id, clipped);
           freshState.addresses[from] = from;
           freshState.inbound[id] = {
             from,
@@ -1034,6 +1037,7 @@ export function createDashboardMail({
               ...(typeof reply.at === 'string' && reply.at !== '' ? { createdAt: reply.at } : {}),
             });
             replyIds.push(replyId);
+            bindInboundAttachments(replyId, reply.content.slice(0, MAX_BODY_CHARS));
             freshState.inbound[replyId] = {
               from: replyFrom,
               conversation_id: entry.conversation_id,
@@ -1335,6 +1339,33 @@ export function createDashboardMail({
     });
   }
 
+  // The hub's machine label, as the mesh transport reports it.
+  const hubMachine = (() => {
+    const raw = typeof meshTransport?.machine === 'string' && meshTransport.machine !== '' ? meshTransport.machine : hostname();
+    return String(raw).split('.')[0].toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '');
+  })();
+
+  // A mesh id names its machine after the '@'. A recipient on the hub's own
+  // machine, or one with no machine suffix, can read a local path.
+  function isLocalRecipient(target) {
+    if (typeof target !== 'string') return true;
+    const at = target.lastIndexOf('@');
+    if (at === -1) return true;
+    const machine = target.slice(at + 1).split('.')[0].toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '');
+    return machine === hubMachine;
+  }
+
+  // Inbound mesh text may reference files by [attachment:<id>]: bind them to the
+  // message that carries them. Best effort; a store failure never loses a message.
+  function bindInboundAttachments(messageId, body) {
+    try {
+      const ids = referencedAttachmentIds(body);
+      if (ids.length > 0) attachmentStore.bindInbound(ids, messageId);
+    } catch {
+      // The message is already recorded.
+    }
+  }
+
   // One recipient: the existing single-message path, unchanged in behaviour.
   async function sendOne({ id, to, body, threadId, replyTo, payloadHash, original, peerSet, fanout = false, attachmentMetas = [] }) {
     const store = hasHistory ? null : storeFor(peerSet);
@@ -1351,9 +1382,10 @@ export function createDashboardMail({
     // hub's machine gets the local path, any other recipient is told it cannot
     // fetch the file yet.
     const attachmentIds = attachmentMetas.map((meta) => meta.id);
-    const localRecipient = !hasHistory && !MESH_ID_PATTERN.test(to);
-    const storeBody = body + deliveryTrailer(attachmentMetas, { local: localRecipient, pathFor: (fileId) => attachmentStore.localPath(fileId) });
-    const meshBody = body + deliveryTrailer(attachmentMetas, { local: false });
+    const localRecipient = isLocalRecipient(original?.meshPeer ?? to);
+    const pathFor = (fileId) => attachmentStore.localPath(fileId);
+    const storeBody = body + deliveryTrailer(attachmentMetas, { local: localRecipient, pathFor });
+    const meshBody = storeBody;
 
     const task = (async () => {
       if (hasHistory) {

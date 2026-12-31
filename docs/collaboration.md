@@ -125,6 +125,6 @@ The owner can attach files to a chat message, and an agent can attach a file to 
 - Images show inline. PDF and text download, and text is always `text/plain`. Every response has `X-Content-Type-Options: nosniff` and a policy that runs nothing.
 - Limits (the dashboard config key `attachments`, each a positive integer): `maxFileBytes` 10 MiB, `maxFiles` 4 per message, `quotaBytes` 500 MiB, `unattachedSeconds` 3600. Retention equals the mail retention (30 days). A full quota removes the oldest file first.
 - A recipient on the hub's machine reads the stored copy at the path named in the delivered message. Any other recipient gets the name, type and size and cannot fetch the file yet.
-- Agent tool `attachment_add` takes a local file path and returns an id. Write `[attachment:<id>]` in a reply to show the file. An id binds to the first message that references it.
+- Agent tool `attachment_add` takes a local file path and returns an id. Write `[attachment:<id>]` in a reply to show the file. An id binds to the first message that references it. Over the mesh, a recipient whose mesh id names the hub's machine (or has no `@machine` suffix) gets the local path in the delivered text; any other recipient does not. An inbound mesh message that references `[attachment:<id>]` binds a free file to itself; a held, unknown or expired id is left alone.
 - A removed file answers `410` with the reason `attachment-expired`. Its message stays and shows it as expired.
 - The rules are proven in `tools/ghub-attachment-rules.ts`.
