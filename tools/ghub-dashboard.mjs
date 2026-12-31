@@ -1538,6 +1538,9 @@ export function createDashboardServer(options = {}) {
   const roomService = dashboardMail.configured
     ? createRoomService({ dir: join(resolvedMailDir, 'rooms'), mail: dashboardMail, ...(now === undefined ? {} : { now }) })
     : null;
+  if (roomService !== null && typeof dashboardMail.onMeshSynced === 'function') {
+    dashboardMail.onMeshSynced(() => roomService.sweep());
+  }
 
   // Per-server HMAC-SHA256 key and bounded session tables.
   const sessionSigningKey = randomBytes(32);

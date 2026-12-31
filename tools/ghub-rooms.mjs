@@ -395,6 +395,17 @@ export function createRoomService({ dir, mail, now = () => new Date(), fileOps =
     await ingestReplies(room);
   }
 
+  // The timer path: ingest and forward replies in every room, without a reader.
+  // The mesh was just synced by the caller. Seen ids make a repeat a no-op.
+  function sweep() {
+    return serial(async () => {
+      for (const room of Object.values(load().rooms)) {
+        await resumePending(room);
+        await ingestReplies(room);
+      }
+    });
+  }
+
   // ---- views -----------------------------------------------------------
 
   function unreadOf(room) {
@@ -586,6 +597,6 @@ export function createRoomService({ dir, mail, now = () => new Date(), fileOps =
   }
 
   return {
-    listRooms, getRoom, createRoom, renameRoom, deleteRoom, addMember, removeMember, postMessage, markRead,
+    listRooms, getRoom, createRoom, renameRoom, deleteRoom, addMember, removeMember, postMessage, markRead, sweep,
   };
 }
