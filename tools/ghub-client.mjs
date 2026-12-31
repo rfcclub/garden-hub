@@ -32,7 +32,9 @@ export class ClientBridgeError extends Error {
   }
 }
 
-const MAIL_READ = /^\/api\/mail\/(?:peers|recipients|threads(?:\/[^/]+)?|commands\/[^/]+|mesh)$/;
+const MAIL_READ = /^\/api\/mail\/(?:peers|recipients|threads(?:\/[^/]+)?|commands\/[^/]+|mesh|rooms(?:\/[^/]+)?)$/;
+// Room changes (#334) are POSTs: create, rename, delete, members, send, mark read.
+const MAIL_ROOM_SEND = /^\/api\/mail\/rooms(?:\/[^/]+\/(?:rename|delete|members\/add|members\/remove|messages|read))?$/;
 const MAIL_SEND = new Set(['/api/mail/messages', '/api/mail/mesh/sync']);
 
 // A path segment that means something different to a URL parser than to the
@@ -69,7 +71,7 @@ export function resolveHubPath(rawPath) {
 export function classifyPath(method, path) {
   const clean = String(path).split('?')[0];
   if (method === 'GET' && MAIL_READ.test(clean)) return 0;
-  if (method === 'POST' && MAIL_SEND.has(clean)) return 1;
+  if (method === 'POST' && (MAIL_SEND.has(clean) || MAIL_ROOM_SEND.test(clean))) return 1;
   if (method === 'POST' && clean === '/api/pairing/redeem') return 2;
   if (method === 'GET' && clean === '/api/device/approvals') return 4;
   if (method === 'POST' && clean === '/api/device/approve') return 5;

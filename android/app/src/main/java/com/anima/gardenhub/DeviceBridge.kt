@@ -116,7 +116,7 @@ class DeviceBridge(
         val clean = path.substringBefore('?')
         if (method == "POST" && clean == "/api/pairing/redeem") return true
         if (method == "GET" && READ_PATTERN.matches(clean)) return hasToken
-        if (method == "POST" && SEND_PATHS.contains(clean)) return hasToken
+        if (method == "POST" && (SEND_PATHS.contains(clean) || ROOM_SEND_PATTERN.matches(clean))) return hasToken
         // Approval list and approval: the device token and a secure transport are required.
         if (method == "GET" && clean == "/api/device/approvals") return hasToken && secureTransport()
         if (method == "POST" && clean == "/api/device/approve") return hasToken && secureTransport()
@@ -335,7 +335,9 @@ class DeviceBridge(
         private const val PATH_BASE = "http://hub.invalid"
         // Mirrors UNSAFE_PATH in tools/ghub-client.mjs.
         private val UNSAFE_PATH = Regex("\\\\|#|(^|/)\\.\\.?(/|$)|//|%(2f|5c)", RegexOption.IGNORE_CASE)
-        private val READ_PATTERN = Regex("^/api/mail/(peers|recipients|mesh|threads(/[^/]+)?|commands/[^/]+)$")
+        private val READ_PATTERN = Regex("^/api/mail/(peers|recipients|mesh|threads(/[^/]+)?|commands/[^/]+|rooms(/[^/]+)?)$")
         private val SEND_PATHS = setOf("/api/mail/messages", "/api/mail/mesh/sync")
+        // Mirrors MAIL_ROOM_SEND in tools/ghub-client.mjs (#334): room changes are POSTs.
+        private val ROOM_SEND_PATTERN = Regex("^/api/mail/rooms(/[^/]+/(rename|delete|members/add|members/remove|messages|read))?$")
     }
 }

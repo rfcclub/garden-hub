@@ -50,6 +50,7 @@ import {
 } from './ghub-transport-host.mjs';
 import { readBody as readTransportBody } from './ghub-assignment-api.mjs';
 import { createDashboardMail, DashboardMailError } from './ghub-dashboard-mail.mjs';
+import { createRoomService, RoomError } from './ghub-rooms.mjs';
 import { createPairingStore } from './ghub-pairing.mjs';
 import { approvalAdmitted, deviceMayApprove } from './ghub-device-approve-rules.ts';
 import { qrSvg } from './ghub-qr.mjs';
@@ -1451,6 +1452,12 @@ export function createDashboardServer(options = {}) {
     ...(now === undefined ? {} : { now }),
   });
 
+  // Chat rooms (#334): fixed members and one shared timeline over the same mail
+  // service, so every delivery uses the existing send path.
+  const roomService = dashboardMail.configured
+    ? createRoomService({ dir: join(resolvedMailDir, 'rooms'), mail: dashboardMail, ...(now === undefined ? {} : { now }) })
+    : null;
+
   // Per-server HMAC-SHA256 key and bounded session tables.
   const sessionSigningKey = randomBytes(32);
   const activeSessions = new Map();
@@ -2084,7 +2091,57 @@ export function createDashboardServer(options = {}) {
         ...(error.reason ? { reason: error.reason } : {}),
       }, extra);
     }
+    if (error instanceof RoomError) {
+      return json(res, error.status, { error: error.message, reason: error.reason });
+    }
     return json(res, 500, { error: 'Mail request failed' });
+  }
+
+  // Room routes (#334). Every change is a POST so the paired clients, which
+  // forward only GET and POST, can use them under the same access rule as send.
+  async function handleRoomRoute(req, res, url) {
+    const match = /^\/api\/mail\/rooms(?:\/([^/]+)(?:\/(rename|delete|members\/add|members\/remove|messages|read))?)?$/.exec(url.pathname);
+    if (!match) return null;
+    if (roomService === null) return json(res, 503, { error: 'Mail store unavailable', reason: 'mail-unavailable' });
+    let roomId;
+    try {
+      roomId = match[1] === undefined ? undefined : decodeURIComponent(match[1]);
+    } catch {
+      return json(res, 400, { error: 'Invalid room id', reason: 'room-not-found' });
+    }
+    const action = match[2];
+    const wantsGet = action === undefined;
+    if (wantsGet ? req.method !== 'GET' && !(roomId === undefined && req.method === 'POST')
+      : req.method !== 'POST') {
+      return json(res, 405, { error: 'Method not allowed' }, { Allow: wantsGet ? (roomId === undefined ? 'GET, POST' : 'GET') : 'POST' });
+    }
+    try {
+      if (req.method === 'GET') {
+        return json(res, 200, roomId === undefined ? await roomService.listRooms() : await roomService.getRoom(roomId));
+      }
+      let input = {};
+      const bodyText = await readMailBody(req);
+      if (bodyText.trim() !== '') {
+        try {
+          input = JSON.parse(bodyText);
+        } catch {
+          return json(res, 400, { error: 'Invalid request body', reason: 'invalid-body' });
+        }
+      }
+      if (!input || typeof input !== 'object' || Array.isArray(input)) {
+        return json(res, 400, { error: 'Invalid request body', reason: 'invalid-body' });
+      }
+      if (roomId === undefined) return json(res, 200, await roomService.createRoom({ name: input.name, members: input.members }));
+      if (action === 'rename') return json(res, 200, await roomService.renameRoom(roomId, input.name));
+      if (action === 'delete') return json(res, 200, await roomService.deleteRoom(roomId));
+      if (action === 'members/add') return json(res, 200, await roomService.addMember(roomId, input.member));
+      if (action === 'members/remove') return json(res, 200, await roomService.removeMember(roomId, input.member));
+      if (action === 'messages') return json(res, 200, await roomService.postMessage(roomId, { commandId: input.commandId, body: input.body }));
+      if (action === 'read') return json(res, 200, await roomService.markRead(roomId));
+      return json(res, 404, { error: 'Not found' });
+    } catch (error) {
+      return mailJsonError(res, error);
+    }
   }
 
   async function handleMailRequest(req, res, url, host, originHeader) {
@@ -2111,7 +2168,8 @@ export function createDashboardServer(options = {}) {
     if (originHeader !== undefined && !isAllowedOrigin(originHeader, host, { requireHostMatch: true })) {
       return json(res, 403, { error: 'Forbidden', reason: 'invalid-origin' });
     }
-    if (req.method === 'POST' && (url.pathname === '/api/mail/messages' || url.pathname === '/api/mail/mesh/sync')
+    if (req.method === 'POST' && (url.pathname === '/api/mail/messages' || url.pathname === '/api/mail/mesh/sync'
+      || url.pathname.startsWith('/api/mail/rooms'))
       && originHeader === undefined && device === null) {
       return json(res, 403, { error: 'Forbidden', reason: 'invalid-origin' });
     }
@@ -2131,6 +2189,11 @@ export function createDashboardServer(options = {}) {
         error: 'Unauthorized',
         reason: invalidCredential ? 'invalid-credentials' : 'missing-session',
       }, { 'WWW-Authenticate': 'Bearer' });
+    }
+
+    if (url.pathname.startsWith('/api/mail/rooms')) {
+      const handled = await handleRoomRoute(req, res, url);
+      if (handled !== null) return handled;
     }
 
     const threadMatch = /^\/api\/mail\/threads\/([^/]+)$/.exec(url.pathname);

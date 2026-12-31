@@ -264,3 +264,16 @@ set -e
 if [ "$recipient_rc" -ne 1 ] || ! grep -q "broken" <<<"$recipient_broken"; then
   echo "$recipient_broken"; exit 1
 fi
+
+echo "==> Chat room rules (19 laws + negative controls)"
+rooms_out="$(gdp-wired check --no-propose tools/ghub-rooms-rules.ts 2>&1)" || { echo "$rooms_out"; exit 1; }
+grep -q "19 of 19 stated laws proven" <<<"$rooms_out" || { echo "$rooms_out"; echo "ERROR: room rules not proven" >&2; exit 1; }
+for fixture in broken-rooms-forward broken-rooms-membership broken-rooms-command broken-rooms-once; do
+  set +e
+  rooms_broken="$(gdp-wired check --no-propose "tests/fixtures/gdp/$fixture.ts" 2>&1)"
+  rooms_rc=$?
+  set -e
+  if [ "$rooms_rc" -ne 1 ] || ! grep -q "1 broken" <<<"$rooms_broken"; then
+    echo "$rooms_broken"; echo "ERROR: $fixture was not refused" >&2; exit 1
+  fi
+done

@@ -611,6 +611,39 @@ node tools/ghub-desktop.mjs --hub http://127.0.0.1:47820 [--port 47830] [--windo
 window on Windows and Linux. Pair with the code the hub shows; the client then
 keeps its own token in secure storage.
 
+### Chat rooms (#334)
+
+A room is a persistent place with fixed members and one shared timeline. The
+owner creates, renames and deletes rooms and adds or removes members; members
+are recipients the hub can already address. Rooms, timelines and unread state
+live in `<mailDir>/rooms/rooms.json` and survive a restart.
+
+- An owner message is delivered to every current member. Each delivery is one
+  ordinary mail send, so the Mesh send path, the command id idempotency and the
+  per-member delivery state are the ones chat already has.
+- A member's reply is copied into the room timeline with its sender. It triggers
+  a delivery only to a member it mentions as `@name`, and one owner message
+  allows two such forwards in total. When the limit stops a forward the
+  timeline says so.
+- A delivery carries the room name, the member list and the room messages that
+  member has not received, at most 20 messages and 8,000 bytes, and says how many
+  were omitted. Only messages whose member list at send time included the member
+  are carried, so a removed and re-added member gets nothing from the gap.
+- A reply is read when the room is opened (the hub first syncs the Mesh). Only
+  the last 100 room messages are checked for replies.
+
+Routes (same access rule as send; every change is a POST so the paired clients
+can use them): `GET /api/mail/rooms`, `POST /api/mail/rooms`,
+`GET /api/mail/rooms/:id`, and `POST /api/mail/rooms/:id/` with `rename`,
+`delete`, `members/add`, `members/remove`, `messages` or `read`. Room names and
+message text are rendered as text in the web view and in the paired clients.
+
+The forwarding limit, one delivery per message and member, membership at send
+time and command id replay are decided in `tools/ghub-rooms-rules.ts` (19 laws,
+proven with gdp-wired) with a negative control for each in
+`tests/fixtures/gdp/broken-rooms-*.ts`. `tools/ghub-rooms.test.mjs` checks the
+model against the real functions.
+
 **Still remaining from #236.** Offline/busy agent queueing waits on the Mesh
 supporting it (identity-runtime's continuity send does not yet forward an expiry
 or priority, so the hub cannot enqueue for an offline target).

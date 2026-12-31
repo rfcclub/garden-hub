@@ -80,6 +80,35 @@
         <button type="button" id="approve-all" class="primary" hidden>Approve all shown</button>
       </section>
 
+      <section id="rooms" aria-labelledby="rooms-heading">
+        <h2 id="rooms-heading">Rooms</h2>
+        <p id="rooms-status" class="muted" role="status" aria-live="polite">Loading rooms…</p>
+        <form id="rooms-create-form" class="compose" novalidate>
+          <label for="rooms-create-name">New room</label>
+          <input id="rooms-create-name" name="name" maxlength="80" autocomplete="off" placeholder="Room name">
+          <button type="submit" id="rooms-create-submit" class="primary">Create room</button>
+        </form>
+        <div id="rooms-list" class="threads"></div>
+        <div id="room-detail" hidden>
+          <h3 id="room-title"></h3>
+          <div class="row">
+            <button type="button" id="room-rename">Rename</button>
+            <button type="button" id="room-delete">Delete</button>
+          </div>
+          <ul id="room-members" class="results"></ul>
+          <label for="room-member-add">Add a member</label>
+          <select id="room-member-add"></select>
+          <button type="button" id="room-member-add-button">Add member</button>
+          <p id="room-status" class="status muted" role="status" aria-live="polite"></p>
+          <ol id="room-messages" class="messages"></ol>
+          <form id="room-send-form" class="compose" novalidate>
+            <label for="room-send-body">Message</label>
+            <textarea id="room-send-body" name="body" rows="3" maxlength="10000" placeholder="Write to the room. Mention a member as @name."></textarea>
+            <button type="submit" id="room-send-submit" class="primary">Send to room</button>
+          </form>
+        </div>
+      </section>
+
       <section aria-labelledby="threads-heading">
         <h2 id="threads-heading">Threads</h2>
         <p id="threads-status" class="muted" role="status" aria-live="polite">Loading threads…</p>
