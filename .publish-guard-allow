@@ -37,3 +37,4 @@ colony-info tools/service/ghub-service.sh # the service label and project name t
 colony-info tools/release-kit.mjs # the release kit builder and versioned artifact names
 colony-info tools/release-kit.test.mjs # asserts versioned artifact paths and manifest contents
 colony-info RELEASES.md # versioned release notes for the first installable kit
+home-path tools/ghub-transcript.test.mjs # synthetic user paths in fixtures; the test proves the redactor removes host paths
