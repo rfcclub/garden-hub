@@ -38,7 +38,7 @@
 // gdp: law post_never_reads: pathKind != 0 || method == 0 || result == 0
 // gdp: law token_needed_for_mail: pathKind > 1 || hasToken >= 1 || result == 0
 // gdp: law approval_needs_token: pathKind < 4 || hasToken >= 1 || result == 0
-// gdp: law approval_needs_secure_transport: pathKind < 4 || secureTransport >= 1 || result == 0
+// gdp: law approval_needs_secure_transport: pathKind < 4 || pathKind > 5 || secureTransport >= 1 || result == 0
 // gdp: law approval_list_is_get: pathKind != 4 || method == 0 || result == 0
 // gdp: law approval_write_is_post: pathKind != 5 || method == 1 || result == 0
 // gdp: law attachment_needs_token: pathKind < 6 || hasToken >= 1 || result == 0
