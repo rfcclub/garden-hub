@@ -293,23 +293,37 @@
     else showView(PARENT_VIEW[view]);
   }
 
+  // Switching conversations empties the screen and the draft at once, so nothing
+  // from the last one can be read or sent under the new name while it loads.
   function showThread(threadId, peer) {
     showView('thread', peer || threadId);
-    const list = $('#messages');
-    if (list && threadId !== state.selectedThreadId) {
-      // Never show one conversation under another one's name while it loads.
-      list.replaceChildren();
+    if (threadId !== state.selectedThreadId) {
+      state.messages = [];
+      renderMessages();
+      setStatus('#reply-status', '');
+      const field = $('#reply-body');
+      if (field) field.value = '';
       const form = $('#reply-form');
       if (form) form.hidden = true;
     }
     return openThread(threadId, peer);
   }
 
+  function selectRoom(roomId) {
+    if (state.roomId === roomId) return;
+    state.roomId = roomId;
+    state.room = null;
+    state.roomCommandId = null;
+    setStatus('#room-status', '');
+    const field = $('#room-send-body');
+    if (field) field.value = '';
+    renderRoom();
+  }
+
   function showRoom(roomId) {
     const room = state.rooms.find((entry) => entry.id === roomId);
     showView('room', room ? room.name : '');
-    const detail = $('#room-detail');
-    if (detail && roomId !== state.roomId) detail.hidden = true;
+    selectRoom(roomId);
     return openRoom(roomId);
   }
 
@@ -845,14 +859,14 @@
     setStatus('#rooms-status', state.rooms.length ? `${state.rooms.length} room(s).` : 'No rooms yet.');
     renderRoomList();
     renderRoom();
-    if (state.roomId) await openRoom(state.roomId);
+    // Only a room on screen is reloaded: loading one also marks it read.
+    if (state.roomId && document.body.dataset.view === 'room') await openRoom(state.roomId);
   }
 
   async function openRoom(roomId) {
     const result = await hub(`/api/mail/rooms/${encodeURIComponent(roomId)}`);
-    if (!result.ok || !result.body || !result.body.room) return;
-    if (state.roomId !== roomId) state.roomCommandId = null;
-    state.roomId = roomId;
+    // A reply for a room that is no longer selected is dropped.
+    if (state.roomId !== roomId || !result.ok || !result.body || !result.body.room) return;
     state.room = result.body.room;
     renderRoom();
     await hub(`/api/mail/rooms/${encodeURIComponent(roomId)}/read`, { method: 'POST', body: {} });
@@ -881,9 +895,8 @@
       return;
     }
     if (field) field.value = '';
-    state.roomId = result.body.room.id;
     await refreshRooms();
-    showView('room', result.body.room.name);
+    await showRoom(result.body.room.id);
   }
 
   async function sendRoomMessage(event) {
@@ -897,10 +910,13 @@
     }
     state.roomSending = true;
     state.roomCommandId = state.roomCommandId || newCommandId('room');
+    const roomId = state.room.id;
     try {
-      const result = await hub(`/api/mail/rooms/${encodeURIComponent(state.room.id)}/messages`, {
+      const result = await hub(`/api/mail/rooms/${encodeURIComponent(roomId)}/messages`, {
         method: 'POST', body: { commandId: state.roomCommandId, body },
       });
+      // The user may have moved on; leave the other room's draft alone.
+      if (state.roomId !== roomId) return;
       if (!result.ok) {
         setStatus('#room-status', `Send failed: ${(result.body && result.body.reason) || result.status}`, 'error');
         return;
@@ -938,6 +954,8 @@
     state.replyCommandId = null;
     clearAttachments('reply');
     const history = await hub(`/api/mail/threads/${encodeURIComponent(threadId)}`);
+    // A reply for a conversation that is no longer selected is dropped.
+    if (state.selectedThreadId !== threadId) return;
     if (history.ok && history.body && Array.isArray(history.body.messages)) {
       state.messages = history.body.messages;
       renderMessages();
@@ -1020,6 +1038,7 @@
     // A reply answers the last message in the thread, so the hub records the
     // reply-to link and keeps the conversation in one durable thread.
     const last = state.messages.length > 0 ? state.messages[state.messages.length - 1] : null;
+    const threadId = state.selectedThreadId;
     const result = await hub('/api/mail/messages', {
       method: 'POST',
       body: {
@@ -1031,6 +1050,7 @@
         ...(last && typeof last.id === 'string' ? { replyTo: last.id } : {}),
       },
     });
+    if (state.selectedThreadId !== threadId) return;
     if (!result.ok) {
       setStatus('#reply-status', `Reply failed: ${(result.body && result.body.reason) || result.status}`, 'error');
       return;

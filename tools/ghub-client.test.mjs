@@ -992,6 +992,59 @@ test('CLIENT-UI-SCREENS: one screen at a time; the pairing screen is gone once p
   }
 });
 
+test('CLIENT-UI-LATE: a late reply for the last conversation never replaces the one on screen', async () => {
+  const held = [];
+  const sent = [];
+  const room = (id) => ({ id, name: `Room ${id}`, members: ['codex'], unread: 0, messages: [] });
+  const { dom, doc, errors } = openClientDom((url, options) => {
+    if (url.pathname === '/api/client/status') return replyJson({ source: 'available', paired: true, hub_url: 'http://127.0.0.1:47820' });
+    if (url.pathname === '/api/hub/api/mail/recipients') return replyJson({ recipients: [{ id: 'codex', name: 'codex' }] });
+    if (url.pathname === '/api/hub/api/mail/threads') return replyJson({ threads: [{ thread_id: 'thr-a', peer: 'anna' }, { thread_id: 'thr-b', peer: 'bob' }] });
+    if (url.pathname === '/api/hub/api/mail/threads/thr-a') {
+      return new Promise((resolve) => held.push(() => resolve(replyJson({ messages: [{ id: 'm1', from: 'anna', to: 'owner', body: 'from anna' }] }))));
+    }
+    if (url.pathname === '/api/hub/api/mail/threads/thr-b') return replyJson({ messages: [{ id: 'm2', from: 'bob', to: 'owner', body: 'from bob' }] });
+    if (url.pathname === '/api/hub/api/mail/rooms') return replyJson({ rooms: [room('a'), room('b')] });
+    if (url.pathname === '/api/hub/api/mail/rooms/a') return new Promise((resolve) => held.push(() => resolve(replyJson({ room: room('a') }))));
+    if (url.pathname === '/api/hub/api/mail/rooms/b') return replyJson({ room: room('b') });
+    if (options.method === 'POST') {
+      sent.push(url.pathname);
+      return replyJson({});
+    }
+    return replyJson({}, 404);
+  });
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 20));
+  const submit = (id) => doc.getElementById(id).dispatchEvent(new dom.window.Event('submit', { bubbles: true, cancelable: true }));
+
+  try {
+    await waitFor(() => doc.querySelectorAll('#threads .thread').length === 2 && doc.querySelectorAll('#rooms-list .thread').length === 2, 'lists shown');
+
+    doc.querySelectorAll('#threads .thread')[0].click();
+    doc.querySelectorAll('#threads .thread')[1].click();
+    await waitFor(() => /from bob/.test(doc.getElementById('messages').textContent), 'second thread shown');
+    held.shift()();
+    await settle();
+    assert.doesNotMatch(doc.getElementById('messages').textContent, /from anna/);
+
+    doc.querySelectorAll('#rooms-list .thread')[0].click();
+    doc.getElementById('room-send-body').value = 'draft for a';
+    doc.querySelectorAll('#rooms-list .thread')[1].click();
+    await waitFor(() => doc.getElementById('room-title').textContent === 'Room b', 'second room shown');
+    held.shift()();
+    await settle();
+    assert.equal(doc.getElementById('room-title').textContent, 'Room b');
+    assert.equal(doc.getElementById('room-send-body').value, '');
+    sent.length = 0;
+    doc.getElementById('room-send-body').value = 'hello';
+    submit('room-send-form');
+    await waitFor(() => sent.some((path) => path.endsWith('/messages')), 'message posted');
+    assert.deepEqual(sent.filter((path) => path.endsWith('/messages')), ['/api/hub/api/mail/rooms/b/messages']);
+    assert.equal(errors.length, 0);
+  } finally {
+    dom.window.close();
+  }
+});
+
 test('CLIENT-UI-4: the Android shell transport carries requests over the injected port', async () => {
   const posted = [];
   let listener = null;
