@@ -25,7 +25,7 @@ import { fileURLToPath } from 'node:url';
 import { spawn } from 'node:child_process';
 import { homedir, platform as osPlatform } from 'node:os';
 
-import { createClientBridge, ClientBridgeError, isGithubIssueUrl } from './ghub-client.mjs';
+import { classifyPath, createClientBridge, ClientBridgeError, isGithubIssueUrl, MAX_ATTACHMENT_BYTES } from './ghub-client.mjs';
 import { shellRequestAllowed } from './ghub-client-rules.ts';
 import { createSecureStore } from './ghub-secure-store.mjs';
 import { createNotifier, createNotifyStore } from './ghub-notify-poll.mjs';
@@ -63,22 +63,43 @@ function json(res, status, value, extra = {}) {
   send(res, status, 'application/json; charset=utf-8', JSON.stringify(value), extra);
 }
 
-function readBody(req) {
+// A file is the one body that may exceed the 64 KiB JSON cap, and only on the
+// attachment upload route (#364).
+const INLINE_IMAGE_TYPES = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp']);
+
+function readBytes(req, limit) {
   return new Promise((resolve, reject) => {
     const chunks = [];
     let size = 0;
     req.on('data', (chunk) => {
       size += chunk.length;
-      if (size > MAX_BODY_BYTES) {
+      if (size > limit) {
         reject(new ClientBridgeError('Request body too large', 'body-too-large', 413));
         req.destroy();
         return;
       }
       chunks.push(chunk);
     });
-    req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+    req.on('end', () => resolve(Buffer.concat(chunks)));
     req.on('error', () => reject(new ClientBridgeError('Request failed', 'invalid-body', 400)));
   });
+}
+
+async function readBody(req) {
+  return (await readBytes(req, MAX_BODY_BYTES)).toString('utf8');
+}
+
+function sendBytes(res, status, contentType, bytes) {
+  // Only an image type the page can show inline keeps its type; everything else
+  // is an opaque download, never something the window could render or run.
+  const inline = INLINE_IMAGE_TYPES.has(String(contentType).split(';')[0].trim().toLowerCase());
+  res.writeHead(status, {
+    ...SECURITY_HEADERS,
+    'Content-Type': inline ? String(contentType).split(';')[0].trim().toLowerCase() : 'application/octet-stream',
+    'Content-Disposition': inline ? 'inline' : 'attachment',
+    'Content-Length': String(bytes.length),
+  });
+  res.end(bytes);
 }
 
 function isShellOrigin(origin, expectedOrigin) {
@@ -266,7 +287,22 @@ export function createDesktopHost({
       const hubPath = rawTarget.slice('/api/hub'.length);
       const method = String(req.method ?? 'GET').toUpperCase();
       let body;
-      if (method === 'POST') {
+      const kind = classifyPath(method, hubPath);
+      if (kind === 6) {
+        // The file's bytes, unchanged, up to the attachment limit.
+        const declared = Number(req.headers['content-length']);
+        if (Number.isFinite(declared) && declared > MAX_ATTACHMENT_BYTES) {
+          return json(res, 413, { error: 'Attachment is too large', reason: 'attachment-too-large' });
+        }
+        try {
+          body = await readBytes(req, MAX_ATTACHMENT_BYTES);
+        } catch (error) {
+          const tooLarge = error instanceof ClientBridgeError && error.status === 413;
+          return json(res, tooLarge ? 413 : 400, tooLarge
+            ? { error: 'Attachment is too large', reason: 'attachment-too-large' }
+            : { error: 'Invalid request', reason: 'invalid-body' });
+        }
+      } else if (method === 'POST') {
         let text;
         try {
           text = await readBody(req);
@@ -286,6 +322,7 @@ export function createDesktopHost({
       }
       try {
         const result = await bridge.request({ method, path: hubPath, body });
+        if (result.bytes) return sendBytes(res, result.status, result.contentType ?? '', result.bytes);
         return json(res, result.status, result.body ?? { error: 'No response' });
       } catch (error) {
         if (error instanceof ClientBridgeError) {

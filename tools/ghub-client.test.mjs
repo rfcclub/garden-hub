@@ -63,20 +63,24 @@ function jsonResponse(body, status = 200) {
 test('CLIENT-1: the proven client rules are the code that runs (proxy, token visibility, store, hub URL)', () => {
   // proxyAllows: exhaustively over every method, route bucket and token state.
   for (const method of [0, 1, 2]) {
-    for (const pathKind of [0, 1, 2, 3, 4]) {
+    for (const pathKind of [0, 1, 2, 3, 4, 6, 7]) {
       for (const hasToken of [0, 1]) {
         const result = proxyAllows(method, pathKind, hasToken);
         assert.ok(result === 0 || result === 1);
         if (result === 1) {
-          assert.ok(pathKind <= 2, 'owner-only management is never forwarded');
+          assert.ok([0, 1, 2, 6, 7].includes(pathKind), 'owner-only management is never forwarded');
           if (pathKind === 2) assert.equal(method, 1, 'only POST redeem');
           if (pathKind === 0) assert.equal(method, 0, 'only GET mail reads');
           if (pathKind === 1) assert.equal(method, 1, 'only POST mail sends');
-          if (pathKind === 0 || pathKind === 1) assert.equal(hasToken, 1, 'mail needs a stored token');
+          if (pathKind === 6) assert.equal(method, 1, 'only POST uploads');
+          if (pathKind === 7) assert.equal(method, 0, 'only GET reads');
+          if (pathKind === 0 || pathKind === 1 || pathKind === 6 || pathKind === 7) assert.equal(hasToken, 1, 'mail and attachments need a stored token');
         }
         if (pathKind === 3) assert.equal(result, 0, 'anything else is refused');
         if (pathKind === 2 && method === 1) assert.equal(result, 1, 'redeem needs no token');
-        if ((pathKind === 0 || pathKind === 1) && hasToken === 0) assert.equal(result, 0);
+        if ((pathKind === 0 || pathKind === 1 || pathKind === 6 || pathKind === 7) && hasToken === 0) assert.equal(result, 0);
+        if (pathKind === 6 && method === 1 && hasToken === 1) assert.equal(result, 1);
+        if (pathKind === 7 && method === 0 && hasToken === 1) assert.equal(result, 1);
       }
     }
   }

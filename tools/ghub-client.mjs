@@ -35,6 +35,12 @@ export class ClientBridgeError extends Error {
 const MAIL_READ = /^\/api\/mail\/(?:peers|recipients|threads(?:\/[^/]+)?|commands\/[^/]+|mesh|rooms(?:\/[^/]+)?)$/;
 // Room changes (#334) are POSTs: create, rename, delete, members, send, mark read.
 const MAIL_ROOM_SEND = /^\/api\/mail\/rooms(?:\/[^/]+\/(?:rename|delete|members\/add|members\/remove|messages|read))?$/;
+// Chat attachments (#364): exactly one upload and one read by a 32-hex id, the
+// same id shape the hub hands out. The list and every other path stay owner-only.
+const ATTACHMENT_READ = /^\/api\/mail\/attachments\/[a-f0-9]{32}$/;
+const ATTACHMENT_UPLOAD = '/api/mail/attachments';
+/** Most bytes one attachment carries through the bridge; the hub's default (DEFAULT_ATTACHMENT_LIMITS.maxFileBytes). */
+export const MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024;
 const MAIL_SEND = new Set(['/api/mail/messages', '/api/mail/mesh/sync']);
 
 // A path segment that means something different to a URL parser than to the
@@ -75,6 +81,8 @@ export function classifyPath(method, path) {
   if (method === 'POST' && clean === '/api/pairing/redeem') return 2;
   if (method === 'GET' && clean === '/api/device/approvals') return 4;
   if (method === 'POST' && clean === '/api/device/approve') return 5;
+  if (method === 'POST' && clean === ATTACHMENT_UPLOAD) return 6;
+  if (method === 'GET' && ATTACHMENT_READ.test(clean)) return 7;
   return 3;
 }
 
@@ -204,10 +212,11 @@ export function createClientBridge({
     return { hubUrl: apply ? base : next, changed: changed === 1, paired: paired() };
   }
 
-  async function callHub(method, path, { token = null, body = undefined, origin = null } = {}) {
-    const headers = { accept: 'application/json' };
+  async function callHub(method, path, { token = null, body = undefined, origin = null, bytes = undefined, wantBytes = false } = {}) {
+    const headers = { accept: wantBytes ? '*/*' : 'application/json' };
     if (token !== null) headers.authorization = `Bearer ${token}`;
-    if (body !== undefined) headers['content-type'] = 'application/json';
+    if (bytes !== undefined) headers['content-type'] = 'application/octet-stream';
+    else if (body !== undefined) headers['content-type'] = 'application/json';
     if (origin !== null) headers.origin = origin;
     const target = base;
     let response;
@@ -215,7 +224,7 @@ export function createClientBridge({
       response = await fetchImpl(`${target}${path}`, {
         method,
         headers,
-        ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+        ...(bytes !== undefined ? { body: bytes } : body === undefined ? {} : { body: JSON.stringify(body) }),
         // A redirect could carry the token or the code to another host.
         redirect: 'manual',
         signal: AbortSignal.timeout(timeoutMs),
@@ -225,6 +234,16 @@ export function createClientBridge({
     }
     if (response.type === 'opaqueredirect' || (response.status >= 300 && response.status < 400)) {
       throw new ClientBridgeError('The hub answered with a redirect, which is not followed', 'redirect-refused', 502);
+    }
+    if (wantBytes && response.status >= 200 && response.status < 300) {
+      let received;
+      try {
+        received = Buffer.from(await response.arrayBuffer());
+      } catch {
+        throw new ClientBridgeError('The hub is unreachable', 'hub-unreachable', 503);
+      }
+      const contentType = typeof response.headers?.get === 'function' ? response.headers.get('content-type') : null;
+      return { status: response.status, body: null, bytes: received, contentType };
     }
     let payload = null;
     try {
@@ -238,6 +257,9 @@ export function createClientBridge({
   /**
    * Handle one UI request. `path` is a hub path (`/api/...`); `body` is the
    * parsed JSON body for a POST. Returns `{ status, body }` for the page.
+   * An attachment upload (`POST /api/mail/attachments`) takes the file's bytes
+   * as `body` (a Buffer or Uint8Array), and a successful attachment read returns
+   * `{ status, body: null, bytes, contentType }`; the bytes pass unchanged.
    */
   async function request({ method = 'GET', path, body = undefined } = {}) {
     const verb = String(method).toUpperCase();
@@ -312,7 +334,24 @@ export function createClientBridge({
       return { status: result.status, body: safeBody };
     }
 
-    const result = await callHub(verb, clean, { token, body, origin: hubOrigin });
+    const isUpload = pathKind === 6;
+    if (isUpload) {
+      if (!(body instanceof Uint8Array)) {
+        throw new ClientBridgeError('An attachment upload carries the file bytes', 'invalid-body', 400);
+      }
+      if (body.length > MAX_ATTACHMENT_BYTES) {
+        throw new ClientBridgeError('Attachment is too large', 'attachment-too-large', 413);
+      }
+    }
+    const result = await callHub(verb, clean, {
+      token,
+      origin: hubOrigin,
+      ...(isUpload ? { bytes: body } : { body }),
+      wantBytes: pathKind === 7,
+    });
+    if (result.bytes && result.bytes.length > MAX_ATTACHMENT_BYTES) {
+      return { status: 502, body: { error: 'Attachment is too large', reason: 'attachment-too-large' } };
+    }
     if (replyDelivered(startedAt === generation ? 1 : 0) !== 1) return staleReply();
     if (result.status === 401) {
       // The hub refused the stored token: revoked, expired or unknown. Drop it
@@ -322,6 +361,9 @@ export function createClientBridge({
         status: 401,
         body: { error: 'Pairing required', reason: 'pairing-required' },
       };
+    }
+    if (result.bytes) {
+      return { status: result.status, body: null, bytes: result.bytes, contentType: result.contentType ?? null };
     }
     return { status: result.status, body: result.body };
   }

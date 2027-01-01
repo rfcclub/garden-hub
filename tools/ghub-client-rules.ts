@@ -15,27 +15,37 @@
 //              2 = pairing redeem (POST /api/pairing/redeem), 3 = anything else
 //              (pairing code issue, device list/revoke, other routes),
 //              4 = waiting-issue list (GET /api/device/approvals),
-//              5 = issue approval (POST /api/device/approve) (#265).
+//              5 = issue approval (POST /api/device/approve) (#265),
+//              6 = attachment upload (POST /api/mail/attachments) (#364),
+//              7 = attachment read (GET /api/mail/attachments/<id>) (#364).
 //   hasToken:  1 = the shell holds a stored, unrevoked device token.
 //   secureTransport: 1 = the hub URL is https or loopback (approvalTransportAllowed).
 //   result:    1 = forward, 0 = refuse.
 // The shell never holds the owner credential, so owner-only pairing management
 // is never forwarded; redeem is the one route that needs no token, because the
 // pairing code is the credential and the shell stores the token it returns.
+// The two attachment routes carry a chat file; they need the device token and
+// are exactly one upload and one read. The list, any other method and any other
+// path under /api/mail/attachments stay owner-only (pathKind 3).
 // The two approval routes need the device token and a transport that does not
 // expose it on a shared network; the hub decides whether the device may approve.
 // gdp: law redeem_needs_no_token: pathKind != 2 || method != 1 || result == 1
 // gdp: law mail_read_needs_token: pathKind != 0 || result == 0 || hasToken >= 1
 // gdp: law mail_send_needs_token: pathKind != 1 || result == 0 || hasToken >= 1
 // gdp: law management_never_forwarded: pathKind != 3 || result == 0
-// gdp: law only_known_routes_forwarded: result != 1 || pathKind <= 5
-// gdp: law get_never_sends: method != 0 || result == 0 || pathKind == 0 || pathKind == 4
+// gdp: law only_known_routes_forwarded: result != 1 || pathKind <= 7
+// gdp: law get_never_sends: method != 0 || result == 0 || pathKind == 0 || pathKind == 4 || pathKind == 7
 // gdp: law post_never_reads: pathKind != 0 || method == 0 || result == 0
 // gdp: law token_needed_for_mail: pathKind > 1 || hasToken >= 1 || result == 0
 // gdp: law approval_needs_token: pathKind < 4 || hasToken >= 1 || result == 0
-// gdp: law approval_needs_secure_transport: pathKind < 4 || secureTransport >= 1 || result == 0
+// gdp: law approval_needs_secure_transport: pathKind < 4 || pathKind > 5 || secureTransport >= 1 || result == 0
 // gdp: law approval_list_is_get: pathKind != 4 || method == 0 || result == 0
 // gdp: law approval_write_is_post: pathKind != 5 || method == 1 || result == 0
+// gdp: law attachment_needs_token: pathKind < 6 || hasToken >= 1 || result == 0
+// gdp: law attachment_upload_is_post: pathKind != 6 || method == 1 || result == 0
+// gdp: law attachment_read_is_get: pathKind != 7 || method == 0 || result == 0
+// gdp: law token_upload_is_forwarded: pathKind != 6 || method != 1 || hasToken < 1 || result == 1
+// gdp: law token_read_is_forwarded: pathKind != 7 || method != 0 || hasToken < 1 || result == 1
 // gdp: law secure_approval_is_forwarded: pathKind != 4 || method != 0 || hasToken < 1 || secureTransport < 1 || result == 1
 export function proxyAllows(method: number, pathKind: number, hasToken: number, secureTransport: number): number {
   if (pathKind === 2) return method === 1 ? 1 : 0
@@ -43,6 +53,8 @@ export function proxyAllows(method: number, pathKind: number, hasToken: number, 
   if (pathKind === 1) return method === 1 && hasToken >= 1 ? 1 : 0
   if (pathKind === 4) return method === 0 && hasToken >= 1 && secureTransport >= 1 ? 1 : 0
   if (pathKind === 5) return method === 1 && hasToken >= 1 && secureTransport >= 1 ? 1 : 0
+  if (pathKind === 6) return method === 1 && hasToken >= 1 ? 1 : 0
+  if (pathKind === 7) return method === 0 && hasToken >= 1 ? 1 : 0
   return 0
 }
 
