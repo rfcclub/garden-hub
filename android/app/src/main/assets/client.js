@@ -86,12 +86,14 @@
   // JSON message; the shell answers with `{ id, status, body }`.
   const port = (() => {
     const injected = window.ghubPort;
-    if (!injected || typeof injected.postMessage !== 'function' || typeof injected.addMessageListener !== 'function') {
+    if (!injected || typeof injected.postMessage !== 'function' || typeof injected.addEventListener !== 'function') {
       return null;
     }
     const pending = new Map();
     let nextId = 1;
-    injected.addMessageListener((event) => {
+    // The object addWebMessageListener injects has postMessage, onmessage,
+    // addEventListener and removeEventListener, and nothing else.
+    injected.addEventListener('message', (event) => {
       let message;
       try {
         message = JSON.parse(event.data);
@@ -614,6 +616,9 @@
     if (result.ok && result.body) {
       state.paired = result.body.paired === true;
       state.hubUrl = typeof result.body.hub_url === 'string' ? result.body.hub_url : '';
+      // Only a shell that knows its own build sends one.
+      const build = $('#build');
+      if (build) build.textContent = typeof result.body.version === 'string' ? result.body.version : '';
       const scanButton = $('#pairing-scan');
       if (scanButton) scanButton.hidden = result.body.scan !== true;
       const field = $('#hub-address');

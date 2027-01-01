@@ -963,13 +963,14 @@ test('CLIENT-UI-4: the Android shell transport carries requests over the injecte
         if (message.path === '/api/hub/api/mail/messages') {
           listener({ data: JSON.stringify({ id: message.id, status: 200, body: { source: 'available', receipt: { outcome: { stage: 'accepted' } } } }) });
         } else if (message.path === '/api/client/status') {
-          listener({ data: JSON.stringify({ id: message.id, status: 200, body: { paired: true, hub_url: 'http://127.0.0.1:47820' } }) });
+          listener({ data: JSON.stringify({ id: message.id, status: 200, body: { paired: true, hub_url: 'http://127.0.0.1:47820', version: '0.1.0 (2027-01-01 19:00Z, abc1234)' } }) });
         } else {
           listener({ data: JSON.stringify({ id: message.id, status: 200, body: { source: 'available', threads: [], recipients: [] } }) });
         }
       }, 0);
     },
-    addMessageListener(fn) { listener = fn; },
+// The members the object injected by addWebMessageListener really has.
+    addEventListener(type, fn) { if (type === 'message') listener = fn; },
   };
   const errors = [];
   const virtualConsole = new VirtualConsole();
@@ -984,6 +985,7 @@ test('CLIENT-UI-4: the Android shell transport carries requests over the injecte
     const status = posted.find((m) => m.path === '/api/client/status');
     assert.ok(status, 'status asked over the port');
     assert.equal(status.method, 'GET');
+    assert.equal(doc.getElementById('build').textContent, '0.1.0 (2027-01-01 19:00Z, abc1234)', 'the installed build is shown');
     assert.equal(errors.length, 0);
   } finally {
     dom.window.close();

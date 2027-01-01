@@ -19,6 +19,11 @@ val configuredVersionCode = System.getenv("ANDROID_VERSION_CODE")?.takeIf { it.i
 } ?: 1
 val configuredVersionName = System.getenv("ANDROID_VERSION_NAME")?.takeIf { it.isNotBlank() } ?: "0.1.0"
 
+// Every debug build names itself, so the build on a phone can be told apart.
+val debugBuildTime: String = java.time.ZonedDateTime.now(java.time.ZoneOffset.UTC)
+    .format(java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm'Z'"))
+val debugBuildCommit = System.getenv("GITHUB_SHA")?.take(7) ?: "local"
+
 android {
     namespace = "com.anima.gardenhub"
     compileSdk = 36
@@ -43,6 +48,9 @@ android {
     }
 
     buildTypes {
+        debug {
+            versionNameSuffix = " ($debugBuildTime, $debugBuildCommit)"
+        }
         release {
             isMinifyEnabled = false
             if (hasReleaseSigning) {
