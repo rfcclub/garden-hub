@@ -70,6 +70,12 @@
         </fieldset>
         <label for="compose-body">Message</label>
         <textarea id="compose-body" name="body" rows="3" placeholder="Write a message…"></textarea>
+        <div class="row attach">
+          <label for="compose-file">Attach a file</label>
+          <input type="file" id="compose-file">
+          <span id="compose-files" class="muted"></span>
+          <button type="button" id="compose-files-clear" hidden>Clear files</button>
+        </div>
         <div class="row compose-actions">
           <span id="compose-count" class="muted">0 / 20,000</span>
           <button type="submit" id="send" class="primary">Send</button>
@@ -131,6 +137,12 @@
         <form id="reply-form" class="compose" hidden novalidate>
           <label for="reply-body">Reply</label>
           <textarea id="reply-body" name="body" rows="2" placeholder="Write a reply…"></textarea>
+          <div class="row attach">
+            <label for="reply-file">Attach a file</label>
+            <input type="file" id="reply-file">
+            <span id="reply-files" class="muted"></span>
+            <button type="button" id="reply-files-clear" hidden>Clear files</button>
+          </div>
           <div class="row compose-actions">
             <span id="reply-count" class="muted">0 / 20,000</span>
             <button type="submit" id="reply-send" class="primary">Reply</button>

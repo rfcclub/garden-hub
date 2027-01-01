@@ -38,7 +38,19 @@
     room: null,
     roomCommandId: null,
     roomSending: false,
+    // Files uploaded for the next message, per form (#364).
+    attach: { compose: [], reply: [] },
+    attachmentCache: new Map(),
   };
+  // The dashboard's own limits for a chat file (#336): one file up to 10 MiB,
+  // four to a message. The hub checks the type from the file's bytes.
+  const MAX_ATTACH_BYTES = 10 * 1024 * 1024;
+  const MAX_ATTACH_FILES = 4;
+  const ATTACHMENT_ID = /^[a-f0-9]{32}$/;
+  const ATTACHMENT_MARKER = /\[attachment:[a-f0-9]{32}\]/g;
+  // Only these types are ever drawn as an image, and only from a data: URL,
+  // which the page's content security policy (img-src 'self' data:) allows.
+  const INLINE_IMAGE_TYPES = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp']);
   // Only an issue on github.com is ever a link; anything else stays text.
   const GITHUB_ISSUE_URL = /^https:\/\/github\.com\/[A-Za-z0-9][A-Za-z0-9_.-]{0,98}\/[A-Za-z0-9._-]{1,100}\/issues\/[1-9][0-9]{0,9}$/;
   const APPROVAL_WORDS = {
@@ -131,9 +143,74 @@
     return { ok: response.ok, status: response.status, body: payload };
   }
 
-  async function hub(path, options) {
+  // Bytes travel as base64 between this page and the Android shell, and as raw
+  // bytes to the desktop shell; the page always holds them as base64.
+  function toBase64(bytes) {
+    let text = '';
+    for (let i = 0; i < bytes.length; i += 0x8000) text += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+    return window.btoa(text);
+  }
+
+  async function callBytes(path) {
+    if (port) {
+      const reply = await port.request('GET', path, null);
+      const status = typeof reply.status === 'number' ? reply.status : 0;
+      const payload = reply.body && typeof reply.body === 'object' ? reply.body : null;
+      if (status >= 200 && status < 300 && payload && typeof payload.data === 'string') {
+        return { ok: true, status, body: null, type: typeof payload.type === 'string' ? payload.type : '', data: payload.data };
+      }
+      return { ok: false, status, body: payload };
+    }
+    let response;
+    try {
+      response = await fetch(path, { method: 'GET', credentials: 'same-origin', headers: { 'x-ghub-client': '1' } });
+    } catch {
+      return { ok: false, status: 0, body: null, unreachable: true };
+    }
+    if (!response.ok) {
+      let payload = null;
+      try {
+        payload = await response.json();
+      } catch {
+        payload = null;
+      }
+      return { ok: false, status: response.status, body: payload };
+    }
+    const bytes = new Uint8Array(await response.arrayBuffer());
+    const type = response.headers && typeof response.headers.get === 'function' ? response.headers.get('content-type') || '' : '';
+    return { ok: true, status: response.status, body: null, type, data: toBase64(bytes) };
+  }
+
+  async function uploadBytes(path, { file }) {
+    if (port) {
+      const data = toBase64(new Uint8Array(await file.arrayBuffer()));
+      const reply = await port.request('POST', path, { data });
+      const status = typeof reply.status === 'number' ? reply.status : 0;
+      return { ok: status >= 200 && status < 300, status, body: reply.body && typeof reply.body === 'object' ? reply.body : null };
+    }
+    let response;
+    try {
+      response = await fetch(path, {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { accept: 'application/json', 'content-type': 'application/octet-stream', 'x-ghub-client': '1' },
+        body: file,
+      });
+    } catch {
+      return { ok: false, status: 0, body: null, unreachable: true };
+    }
+    let payload = null;
+    try {
+      payload = await response.json();
+    } catch {
+      payload = null;
+    }
+    return { ok: response.ok, status: response.status, body: payload };
+  }
+
+  async function hub(path, options, transport = call) {
     const epoch = state.epoch;
-    const result = await call(`/api/hub${path}`, options);
+    const result = await transport(`/api/hub${path}`, options);
     if (epoch !== state.epoch) {
       return { ok: false, status: 409, body: { reason: 'hub-changed' }, dropped: true };
     }
@@ -230,6 +307,126 @@
     }
   }
 
+  // ---- attachments (#364) -------------------------------------------------
+  // A name is display text set with textContent; the path is built from the id
+  // alone. An image is drawn from a data: URL, any other file is a download, and
+  // a file the hub no longer holds reads as expired.
+  async function fetchAttachment(id) {
+    const cached = state.attachmentCache.get(id);
+    if (cached) return { ok: true, ...cached };
+    const result = await hub(`/api/mail/attachments/${id}`, undefined, callBytes);
+    if (result.ok && typeof result.data === 'string') {
+      const type = String(result.type || '').split(';')[0].trim().toLowerCase();
+      if (INLINE_IMAGE_TYPES.has(type)) {
+        state.attachmentCache.set(id, { type, data: result.data });
+        if (state.attachmentCache.size > 24) state.attachmentCache.delete(state.attachmentCache.keys().next().value);
+      }
+      return { ok: true, type, data: result.data };
+    }
+    return { ok: false, status: result.status, dropped: result.dropped === true };
+  }
+
+  function attachmentFailure(result) {
+    return result.status === 410 ? 'expired' : 'could not be loaded';
+  }
+
+  async function showAttachmentImage(image, note, name, id) {
+    const result = await fetchAttachment(id);
+    if (result.dropped) return;
+    if (result.ok && INLINE_IMAGE_TYPES.has(result.type)) {
+      image.src = `data:${result.type};base64,${result.data}`;
+      return;
+    }
+    image.remove();
+    note.textContent = `${name} (${result.ok ? 'not an image' : attachmentFailure(result)})`;
+  }
+
+  async function downloadAttachment(note, name, id) {
+    note.textContent = '';
+    const result = await fetchAttachment(id);
+    if (result.dropped) return;
+    if (!result.ok) {
+      note.textContent = `${name} (${attachmentFailure(result)})`;
+      return;
+    }
+    const link = document.createElement('a');
+    link.href = `data:${INLINE_IMAGE_TYPES.has(result.type) ? result.type : 'application/octet-stream'};base64,${result.data}`;
+    link.download = name;
+    link.hidden = true;
+    document.body.append(link);
+    link.click();
+    link.remove();
+  }
+
+  function attachmentNodes(attachments) {
+    const nodes = [];
+    for (const file of Array.isArray(attachments) ? attachments : []) {
+      if (!file || typeof file.id !== 'string' || !ATTACHMENT_ID.test(file.id)) continue;
+      const name = typeof file.name === 'string' && file.name !== '' ? file.name : 'file';
+      const box = element('div', undefined, 'attachment');
+      const note = element('span', undefined, 'muted');
+      if (file.expired === true) {
+        note.textContent = `${name} (expired)`;
+        box.append(note);
+      } else if (INLINE_IMAGE_TYPES.has(file.type)) {
+        const image = document.createElement('img');
+        image.alt = name;
+        image.className = 'attachment-image';
+        box.append(image, note);
+        void showAttachmentImage(image, note, name, file.id);
+      } else {
+        const button = element('button', `Download ${name}`, 'attachment-download');
+        button.type = 'button';
+        button.addEventListener('click', () => { void downloadAttachment(note, name, file.id); });
+        box.append(button, note);
+      }
+      nodes.push(box);
+    }
+    return nodes;
+  }
+
+  function drawAttachPicker(kind) {
+    const list = $(`#${kind}-files`);
+    const clear = $(`#${kind}-files-clear`);
+    const files = state.attach[kind];
+    if (list) list.textContent = files.map((file) => file.name).join(', ');
+    if (clear) clear.hidden = files.length === 0;
+  }
+
+  async function addAttachment(kind, input) {
+    const statusId = `#${kind}-status`;
+    const file = input.files && input.files[0];
+    input.value = '';
+    if (!file) return;
+    if (state.attach[kind].length >= MAX_ATTACH_FILES) {
+      setStatus(statusId, `At most ${MAX_ATTACH_FILES} files go with one message.`, 'error');
+      return;
+    }
+    if (file.size < 1 || file.size > MAX_ATTACH_BYTES) {
+      setStatus(statusId, file.size < 1 ? 'The file is empty.' : 'The file is too large (10 MiB at most).', 'error');
+      return;
+    }
+    setStatus(statusId, 'Uploading…');
+    // A URL parser encodes an apostrophe in a query; the path rule needs the
+    // path it judges to be byte-identical to the path it sends.
+    const name = encodeURIComponent(file.name).replace(/'/g, '%27');
+    const result = await hub(`/api/mail/attachments?name=${name}`, { file }, uploadBytes);
+    if (result.dropped) return;
+    const stored = result.body && result.body.attachment;
+    if (result.ok && stored && typeof stored.id === 'string' && ATTACHMENT_ID.test(stored.id)) {
+      state.attach[kind].push({ id: stored.id, name: typeof stored.name === 'string' ? stored.name : file.name });
+      drawAttachPicker(kind);
+      setStatus(statusId, '');
+    } else {
+      setStatus(statusId, `Upload failed: ${(result.body && result.body.reason) || result.status}`, 'error');
+    }
+  }
+
+  function clearAttachments(kind) {
+    state.attach[kind] = [];
+    drawAttachPicker(kind);
+  }
+
   function renderMessages() {
     const list = $('#messages');
     if (!list) return;
@@ -241,11 +438,14 @@
         element('span', `${message.from || 'unknown'} → ${message.to || 'unknown'}`),
         element('span', deliveryNote(message.delivery)),
       );
-      const body = element('p', message.body == null ? '' : String(message.body));
+      const shown = message.body == null ? '' : String(message.body);
+      const body = element('p', Array.isArray(message.attachments) && message.attachments.length > 0
+        ? shown.replace(ATTACHMENT_MARKER, '').trim()
+        : shown);
       const delivery = message.delivery || {};
       const stage = element('span', stageLabel(delivery), 'stage');
       stage.dataset.stage = stageLabel(delivery);
-      card.append(meta, body, stage);
+      card.append(meta, body, ...attachmentNodes(message.attachments), stage);
       list.append(card);
     }
   }
@@ -610,6 +810,7 @@
     state.selectedThreadId = threadId;
     state.selectedPeer = peer || null;
     state.replyCommandId = null;
+    clearAttachments('reply');
     const history = await hub(`/api/mail/threads/${encodeURIComponent(threadId)}`);
     if (history.ok && history.body && Array.isArray(history.body.messages)) {
       state.messages = history.body.messages;
@@ -648,14 +849,24 @@
     const bodyField = $('#compose-body');
     const body = bodyField ? bodyField.value : '';
     const to = recipientsForSend();
-    if (to === null || body.trim() === '') {
+    const files = state.attach.compose;
+    if (to === null || (body.trim() === '' && files.length === 0)) {
       setStatus('#compose-status', 'Choose a recipient and write a message.', 'error');
+      return;
+    }
+    if (files.length > 0 && typeof to !== 'string') {
+      setStatus('#compose-status', 'Files go to one recipient. Clear the files or choose one recipient.', 'error');
       return;
     }
     state.composeCommandId = state.composeCommandId || newCommandId('client');
     const result = await hub('/api/mail/messages', {
       method: 'POST',
-      body: { commandId: state.composeCommandId, to, body },
+      body: {
+        commandId: state.composeCommandId,
+        to,
+        body: body.trim() === '' ? 'Attachment' : body,
+        ...(files.length > 0 ? { attachments: files.map((file) => file.id) } : {}),
+      },
     });
     if (!result.ok) {
       setStatus('#compose-status', `Send failed: ${(result.body && result.body.reason) || result.status}`, 'error');
@@ -663,6 +874,7 @@
     }
     state.composeCommandId = null;
     if (bodyField) bodyField.value = '';
+    clearAttachments('compose');
     if (result.body && Array.isArray(result.body.results)) renderFanout(result.body.results);
     setStatus('#compose-status', 'Sent. Accepted is not delivered: the stage rises only from recorded evidence.');
     await refreshChat();
@@ -673,7 +885,8 @@
     if (!state.selectedThreadId) return;
     const bodyField = $('#reply-body');
     const body = bodyField ? bodyField.value : '';
-    if (body.trim() === '') {
+    const files = state.attach.reply;
+    if (body.trim() === '' && files.length === 0) {
       setStatus('#reply-status', 'Write a reply first.', 'error');
       return;
     }
@@ -686,7 +899,8 @@
       body: {
         commandId: state.replyCommandId,
         to: state.selectedPeer || undefined,
-        body,
+        body: body.trim() === '' ? 'Attachment' : body,
+        ...(files.length > 0 ? { attachments: files.map((file) => file.id) } : {}),
         threadId: state.selectedThreadId,
         ...(last && typeof last.id === 'string' ? { replyTo: last.id } : {}),
       },
@@ -697,6 +911,7 @@
     }
     state.replyCommandId = null;
     if (bodyField) bodyField.value = '';
+    clearAttachments('reply');
     setStatus('#reply-status', 'Reply sent.');
     await openThread(state.selectedThreadId, state.selectedPeer);
     await refreshChat();
@@ -952,6 +1167,12 @@
   if (pairingScan) pairingScan.addEventListener('click', () => { void scanPairing(); });
   const composeForm = $('#compose-form');
   if (composeForm) composeForm.addEventListener('submit', (event) => { void sendMessage(event); });
+  for (const kind of ['compose', 'reply']) {
+    const input = $(`#${kind}-file`);
+    if (input) input.addEventListener('change', () => { void addAttachment(kind, input); });
+    const clear = $(`#${kind}-files-clear`);
+    if (clear) clear.addEventListener('click', () => clearAttachments(kind));
+  }
   const replyForm = $('#reply-form');
   if (replyForm) replyForm.addEventListener('submit', (event) => { void sendReply(event); });
   const hubForm = $('#hub-form');

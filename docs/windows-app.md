@@ -34,7 +34,7 @@ Run it from an extracted copy of this repository's files. It needs Node 22.18 or
 ## Rooms and attachments
 
 - **Rooms work.** A paired device may read rooms and send room messages (`/api/mail/rooms`). The room list now also carries `latest_id` and `latest_kind` so a reply can be told from the owner's own message.
-- **Attachments do not work from a paired device yet.** `GET /api/mail/attachments/<id>` and `POST /api/mail/attachments` fall in the owner-only route class of the proven client rule, so the bridge refuses them, and the shared page has no attachment control. Allowing them needs a change to the proven rule and its laws; it is left for its own issue.
+- **Attachments work (#364).** A paired device may upload one file (`POST /api/mail/attachments`) and read one by id (`GET /api/mail/attachments/<id>`); both are allowed by the proven client rule, and the list and every other path under it stay owner-only. The shell carries the file bytes unchanged, up to 10 MiB, on those two routes only; every other route keeps the 64 KiB cap. The page attaches a file to a message or a reply (one recipient, four files at most), draws an image inline from a `data:` URL, shows other types as a download and an expired file as expired.
 
 ## Limits and checks not done
 

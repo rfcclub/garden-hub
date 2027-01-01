@@ -48,3 +48,6 @@ form { display: flex; flex-direction: column; gap: 8px; }
 .results { list-style: none; padding: 0; margin: 8px 0 0; }
 .results li { padding: 4px 0; font-size: 13px; }
 .hub-settings, .hub-confirm { margin: 8px 16px; }
+.attach { flex-wrap: wrap; font-size: 13px; }
+.attachment { margin: 6px 0; }
+.attachment-image { display: block; max-width: 100%; max-height: 260px; border-radius: 8px; border: 1px solid var(--line); }

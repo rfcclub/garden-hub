@@ -8,6 +8,7 @@ import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URI
 import java.net.URL
+import java.util.Base64
 
 /**
  * The Android device bridge: keeps this device's paired token in the operating
@@ -118,6 +119,9 @@ class DeviceBridge(
         if (method == "GET" && (READ_PATTERN.matches(clean) || isRoomRead(clean))) return hasToken
         if (method == "POST" && (SEND_PATHS.contains(clean) || isRoomSend(clean))) return hasToken
         // Approval list and approval: the device token and a secure transport are required.
+        // Chat attachments (#364): exactly one upload and one read by id. Mirrors
+        // pathKind 6 and 7 of the proven `proxyAllows` rule.
+        if (isAttachmentRoute(method, clean) != 0) return hasToken
         if (method == "GET" && clean == "/api/device/approvals") return hasToken && secureTransport()
         if (method == "POST" && clean == "/api/device/approve") return hasToken && secureTransport()
         return false
@@ -184,6 +188,10 @@ class DeviceBridge(
                 if (status == REDIRECTED) return error(502, "redirect-refused")
                 return redeemResponse(status, text)
             }
+            when (isAttachmentRoute(method, hubPath.substringBefore('?'))) {
+                ATTACHMENT_UPLOAD -> return uploadAttachment(hubPath, body)
+                ATTACHMENT_READ -> return readAttachment(hubPath)
+            }
             val startedAt = generation
             val (status, text) = open(method, hubPath, body, token())
             if (startedAt != generation) return staleReply()
@@ -200,6 +208,50 @@ class DeviceBridge(
             return envelope(status, parsed ?: JSONObject.NULL)
         }
         return error(404, "not-found")
+    }
+
+    /**
+     * Upload one file. The page sends `{ "data": "<base64>" }`; the bytes reach
+     * the hub unchanged as an octet stream, up to the attachment limit.
+     */
+    private fun uploadAttachment(hubPath: String, body: String?): JSONObject {
+        val encoded = runCatching { JSONObject(body ?: "").optString("data", "") }.getOrDefault("")
+        val bytes = runCatching { Base64.getDecoder().decode(encoded) }.getOrNull()
+            ?: return error(400, "invalid-body")
+        if (bytes.size > MAX_ATTACHMENT_BYTES) return error(413, "attachment-too-large")
+        val startedAt = generation
+        val reply = fetchHubBytes(hubUrl, hubOrigin, "POST", hubPath, bytes, token(), MAX_ATTACHMENT_BYTES)
+        if (startedAt != generation) return staleReply()
+        if (reply.status == REDIRECTED) return error(502, "redirect-refused")
+        if (reply.status == 401) return pairingRequired()
+        val parsed = runCatching { JSONObject(String(reply.bytes, Charsets.UTF_8)) }.getOrNull()
+        return envelope(reply.status, parsed ?: JSONObject.NULL)
+    }
+
+    /** Read one file: `{ "data": "<base64>", "type": "<image type or octet-stream>" }`. */
+    private fun readAttachment(hubPath: String): JSONObject {
+        val startedAt = generation
+        val reply = fetchHubBytes(hubUrl, hubOrigin, "GET", hubPath, null, token(), MAX_ATTACHMENT_BYTES, accept = "*/*")
+        if (startedAt != generation) return staleReply()
+        if (reply.status == REDIRECTED) return error(502, "redirect-refused")
+        if (reply.status == 401) return pairingRequired()
+        if (reply.tooLarge) return error(502, "attachment-too-large")
+        if (reply.status in 200..299) {
+            return envelope(
+                reply.status,
+                JSONObject()
+                    .put("data", Base64.getEncoder().encodeToString(reply.bytes))
+                    .put("type", pageType(reply.contentType)),
+            )
+        }
+        val parsed = runCatching { JSONObject(String(reply.bytes, Charsets.UTF_8)) }.getOrNull()
+        return envelope(reply.status, parsed ?: JSONObject.NULL)
+    }
+
+    /** Revoked or expired: drop the token so the page asks for a new code. */
+    private fun pairingRequired(): JSONObject {
+        forget()
+        return envelope(401, JSONObject().put("error", "Pairing required").put("reason", "pairing-required"))
     }
 
     private fun staleReply(): JSONObject = error(409, "hub-changed")
@@ -254,6 +306,33 @@ class DeviceBridge(
             return rebuilt == rawPath
         }
 
+        /** Attachment route kinds; mirrors classifyPath in tools/ghub-client.mjs. */
+        internal const val ATTACHMENT_UPLOAD = 6
+        internal const val ATTACHMENT_READ = 7
+
+        /** Most bytes one attachment carries; the hub's own default limit. */
+        internal const val MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024
+
+        /**
+         * 6 for the attachment upload (`POST /api/mail/attachments`), 7 for an
+         * attachment read (`GET /api/mail/attachments/<32 hex>`), 0 for anything
+         * else: the list and every neighbouring path stay owner-only.
+         */
+        internal fun isAttachmentRoute(method: String, cleanPath: String): Int = when {
+            method == "POST" && cleanPath == "/api/mail/attachments" -> ATTACHMENT_UPLOAD
+            method == "GET" && ATTACHMENT_READ_PATTERN.matches(cleanPath) -> ATTACHMENT_READ
+            else -> 0
+        }
+
+        /** Only an image the page can draw keeps its type; anything else is opaque. */
+        internal fun pageType(contentType: String?): String {
+            val type = contentType?.substringBefore(';')?.trim()?.lowercase() ?: ""
+            return if (type in INLINE_IMAGE_TYPES) type else "application/octet-stream"
+        }
+
+        /** A hub reply whose body is kept as bytes. `tooLarge` means the body passed the limit and was cut. */
+        internal class HubReply(val status: Int, val bytes: ByteArray, val contentType: String?, val tooLarge: Boolean = false)
+
         internal fun fetchHub(
             hubUrl: String,
             hubOrigin: String,
@@ -262,31 +341,68 @@ class DeviceBridge(
             body: String?,
             bearer: String?,
         ): Pair<Int, String> {
+            val reply = fetchHubBytes(
+                hubUrl, hubOrigin, method, path, body?.toByteArray(Charsets.UTF_8), bearer, Int.MAX_VALUE - 8,
+                contentType = "application/json",
+            )
+            return reply.status to String(reply.bytes, Charsets.UTF_8)
+        }
+
+        /**
+         * One hub call that carries bytes unchanged in both directions. A request
+         * body is sent as is; a response is read up to `maxResponse` bytes.
+         */
+        internal fun fetchHubBytes(
+            hubUrl: String,
+            hubOrigin: String,
+            method: String,
+            path: String,
+            body: ByteArray?,
+            bearer: String?,
+            maxResponse: Int,
+            contentType: String = "application/octet-stream",
+            accept: String = "application/json",
+        ): HubReply {
             val connection = (URL("$hubUrl$path").openConnection() as HttpURLConnection).apply {
                 requestMethod = method
                 // A redirect could carry the token or the code to another host.
                 instanceFollowRedirects = false
                 connectTimeout = 15_000
                 readTimeout = 15_000
-                setRequestProperty("accept", "application/json")
+                setRequestProperty("accept", accept)
                 if (bearer != null) setRequestProperty("authorization", "Bearer $bearer")
                 // The hub requires the exact Origin for a browser-style request.
                 setRequestProperty("origin", hubOrigin)
                 if (body != null) {
                     doOutput = true
-                    setRequestProperty("content-type", "application/json")
-                    outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
+                    setRequestProperty("content-type", contentType)
+                    setFixedLengthStreamingMode(body.size)
+                    outputStream.use { it.write(body) }
                 }
             }
             val status = connection.responseCode
             if (isRedirectStatus(status)) {
                 connection.disconnect()
-                return REDIRECTED to ""
+                return HubReply(REDIRECTED, ByteArray(0), null)
             }
+            val type = connection.contentType
             val stream = if (status in 200..299) connection.inputStream else connection.errorStream
-            val text = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() } ?: ""
+            val out = java.io.ByteArrayOutputStream()
+            var tooLarge = false
+            stream?.use { input ->
+                val buffer = ByteArray(8192)
+                while (true) {
+                    val read = input.read(buffer)
+                    if (read < 0) break
+                    if (out.size().toLong() + read > maxResponse) {
+                        tooLarge = true
+                        break
+                    }
+                    out.write(buffer, 0, read)
+                }
+            }
             connection.disconnect()
-            return status to text
+            return HubReply(status, out.toByteArray(), type, tooLarge)
         }
 
         /** `ghub:pair:CODE@ADDRESS`, `ghub:pair:CODE` or a bare code: the code. */
@@ -357,6 +473,8 @@ class DeviceBridge(
         private val UNSAFE_PATH = Regex("\\\\|#|(^|/)\\.\\.?(/|$)|//|%(2f|5c)", RegexOption.IGNORE_CASE)
         private val READ_PATTERN = Regex("^/api/mail/(peers|recipients|mesh|threads(/[^/]+)?|commands/[^/]+)$")
         private val SEND_PATHS = setOf("/api/mail/messages", "/api/mail/mesh/sync")
+        private val ATTACHMENT_READ_PATTERN = Regex("^/api/mail/attachments/[a-f0-9]{32}$")
+        private val INLINE_IMAGE_TYPES = setOf("image/png", "image/jpeg", "image/gif", "image/webp")
         private const val ROOMS = "/api/mail/rooms"
         private val ROOM_ACTIONS = setOf("rename", "delete", "messages", "read", "members/add", "members/remove")
     }
