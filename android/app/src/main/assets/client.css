@@ -52,7 +52,7 @@ body[data-view="room"] #appbar-brand,
 body[data-view="compose"] #appbar-brand,
 #appbar-title:empty { display: none; }
 body[data-view="pairing"] #appbar-title, body[data-view="chats"] #appbar-title { display: none; }
-body[data-view="rooms"] #appbar-brand, body[data-view="approvals"] #appbar-brand, body[data-view="settings"] #appbar-brand { display: none; }
+body[data-view="rooms"] #appbar-brand, body[data-view="needs"] #appbar-brand, body[data-view="work"] #appbar-brand, body[data-view="settings"] #appbar-brand { display: none; }
 
 main { flex: 1; min-height: 0; overflow-y: auto; position: relative; }
 #chat { height: 100%; }
@@ -62,7 +62,8 @@ body[data-view="thread"] .view[data-name="thread"],
 body[data-view="compose"] .view[data-name="compose"],
 body[data-view="rooms"] .view[data-name="rooms"],
 body[data-view="room"] .view[data-name="room"],
-body[data-view="approvals"] .view[data-name="approvals"],
+body[data-view="needs"] .view[data-name="needs"],
+body[data-view="work"] .view[data-name="work"],
 body[data-view="settings"] .view[data-name="settings"] { display: flex; }
 body[data-view="thread"] .view[data-name="thread"], body[data-view="room"] .view[data-name="room"] { height: 100%; }
 body[data-view="settings"] #chat { height: auto; }
@@ -144,6 +145,25 @@ label.icon input { position: absolute; inset: 0; opacity: 0; padding: 0; cursor:
 #tabs button span { font-size: 20px; }
 #tabs button[aria-current="page"] { color: var(--accent); font-weight: 600; }
 body[data-view="pairing"] #tabs, body[data-view="thread"] #tabs, body[data-view="room"] #tabs, body[data-view="compose"] #tabs { display: none; }
+
+.segments { display: flex; gap: 6px; padding: 10px 12px 4px; }
+.segments button { flex: 1; border-radius: 999px; font-size: 13px; padding: 7px 4px; }
+.segments button[aria-pressed="true"] { background: var(--accent); color: #06120f; font-weight: 600; }
+.page-status { padding: 4px 16px; }
+.counts { display: flex; gap: 4px; padding: 4px 12px; }
+.counts:empty { display: none; }
+.counts div { flex: 1; min-width: 0; background: var(--panel); border-radius: 10px; text-align: center; padding: 6px 2px; font-size: 11px; color: var(--muted); }
+.counts b { display: block; font-size: 19px; color: var(--text); }
+#approvals-list li { background: var(--panel); border: 0; border-radius: 12px; padding: 10px 12px; margin-bottom: 8px; overflow-wrap: anywhere; }
+#approvals-list strong, #approvals-list small { display: block; }
+#approvals-list a { color: var(--accent); margin-right: 12px; }
+#approvals-list button { margin: 8px 0 0; }
+.cards { list-style: none; padding: 0; margin: 8px 0; }
+.card { background: var(--panel); border-radius: 12px; padding: 10px 12px; margin-bottom: 8px; overflow-wrap: anywhere; }
+.card strong { display: block; }
+.card span { display: block; color: var(--muted); font-size: 13px; }
+.card progress { width: 100%; height: 6px; accent-color: var(--accent); }
+.group-title { font-size: 12px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); margin: 12px 2px 6px; }
 
 @media (min-width: 860px) {
   body[data-view="chats"] #chat, body[data-view="thread"] #chat { display: grid; grid-template-columns: 340px 1fr; }

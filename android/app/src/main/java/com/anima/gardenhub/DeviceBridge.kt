@@ -122,6 +122,8 @@ class DeviceBridge(
         // Chat attachments (#364): exactly one upload and one read by id. Mirrors
         // pathKind 6 and 7 of the proven `proxyAllows` rule.
         if (isAttachmentRoute(method, clean) != 0) return hasToken
+        // Lane and Forge status (#372): pathKind 8 of the proven rule.
+        if (method == "GET" && (clean == "/api/device/lanes" || clean == "/api/device/forge")) return hasToken
         if (method == "GET" && clean == "/api/device/approvals") return hasToken && secureTransport()
         if (method == "POST" && clean == "/api/device/approve") return hasToken && secureTransport()
         return false
