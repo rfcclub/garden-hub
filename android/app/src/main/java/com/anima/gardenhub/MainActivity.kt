@@ -12,9 +12,12 @@ import android.os.Handler
 import android.os.Looper
 import android.widget.FrameLayout
 import android.webkit.WebResourceRequest
+import android.webkit.ValueCallback
+import android.webkit.WebChromeClient
 import android.webkit.WebResourceResponse
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
@@ -75,6 +78,13 @@ class MainActivity : AppCompatActivity() {
     private var scanText: String? = null
     @Volatile
     private var scanReason: String? = null
+
+    // The page's file input opens this picker.
+    private var fileCallback: ValueCallback<Array<Uri>>? = null
+    private val filePicker = registerForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+        fileCallback?.onReceiveValue(if (uri != null) arrayOf(uri) else emptyArray())
+        fileCallback = null
+    }
 
     private val scanLauncher = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
         val text = result.data?.getStringExtra(ScanActivity.EXTRA_TEXT)
@@ -162,6 +172,19 @@ class MainActivity : AppCompatActivity() {
         webView.settings.allowFileAccess = false
         webView.settings.allowContentAccess = false
         webView.settings.mediaPlaybackRequiresUserGesture = true
+        // Setting a chrome client also turns on the WebView's own confirm and
+        // prompt dialogs, which renaming and deleting a room use.
+        webView.webChromeClient = object : WebChromeClient() {
+            override fun onShowFileChooser(
+                view: WebView,
+                callback: ValueCallback<Array<Uri>>,
+                params: FileChooserParams,
+            ): Boolean {
+                fileCallback?.onReceiveValue(null)
+                fileCallback = callback
+                return runCatching { filePicker.launch("*/*") }.onFailure { fileCallback = null }.isSuccess
+            }
+        }
         webView.webViewClient = object : WebViewClient() {
             override fun shouldInterceptRequest(
                 view: WebView,
@@ -214,6 +237,18 @@ class MainActivity : AppCompatActivity() {
             WindowInsetsCompat.CONSUMED
         }
         setContentView(root)
+        // Back leaves an open conversation before it leaves the app.
+        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() {
+                if (webView.canGoBack()) {
+                    webView.goBack()
+                } else {
+                    isEnabled = false
+                    onBackPressedDispatcher.onBackPressed()
+                    isEnabled = true
+                }
+            }
+        })
         ViewCompat.requestApplyInsets(root)
         webView.loadUrl("https://appassets.androidplatform.net/index.html")
     }

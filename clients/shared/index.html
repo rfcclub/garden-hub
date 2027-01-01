@@ -7,151 +7,173 @@
   <title>Garden Hub Chat</title>
   <link rel="stylesheet" href="/client.css">
 </head>
-<body>
-  <header>
-    <h1>Garden Hub <small id="build"></small></h1>
-    <span id="connection" class="badge" role="status" aria-live="polite">Checking hub…</span>
+<body data-view="pairing">
+  <header id="appbar">
+    <button type="button" id="nav-back" class="icon" aria-label="Back">&#8592;</button>
+    <div class="appbar-title">
+      <h1 id="appbar-brand">Garden Hub <small id="build"></small></h1>
+      <h1 id="appbar-title"></h1>
+      <span id="connection" role="status" aria-live="polite">Checking hub…</span>
+    </div>
+    <button type="button" id="mute-thread" hidden>Mute this conversation</button>
   </header>
-  <section id="hub-settings" class="panel hub-settings" aria-labelledby="hub-heading">
-    <h2 id="hub-heading">Hub address</h2>
-    <p class="muted">http or https only. Plain http is allowed only to this device, a private network or a tailnet address. Changing the address signs this device out of the old hub.</p>
-    <form id="hub-form" novalidate>
-      <label for="hub-address">Hub address</label>
-      <input id="hub-address" name="hub" autocomplete="off" spellcheck="false" inputmode="url" placeholder="https://hub.example:47820">
-      <button type="submit" id="hub-save">Set hub address</button>
-    </form>
-    <p id="hub-status" class="status muted" role="status" aria-live="polite"></p>
-  </section>
 
-  <section id="hub-confirm" class="panel hub-confirm" aria-labelledby="hub-confirm-heading" hidden>
-    <h2 id="hub-confirm-heading">Confirm hub address</h2>
-    <p id="hub-confirm-text"></p>
-    <div class="row">
-      <button type="button" id="hub-confirm-yes" class="primary">Confirm</button>
-      <button type="button" id="hub-confirm-no">Cancel</button>
+  <section id="hub-confirm" class="sheet" aria-labelledby="hub-confirm-heading" hidden>
+    <div class="sheet-card">
+      <h2 id="hub-confirm-heading">Confirm hub address</h2>
+      <p id="hub-confirm-text"></p>
+      <div class="row">
+        <button type="button" id="hub-confirm-yes" class="primary">Confirm</button>
+        <button type="button" id="hub-confirm-no">Cancel</button>
+      </div>
     </div>
   </section>
 
   <main>
-    <section id="pairing" class="panel pairing" aria-labelledby="pairing-heading" hidden>
+    <section id="pairing" class="pairing" aria-labelledby="pairing-heading" hidden>
+      <div class="logo" aria-hidden="true">&#127793;</div>
       <h2 id="pairing-heading">Pair this device</h2>
-      <p class="muted">Scan the QR code the hub shows, or paste its text (the code and the hub address). A scanned QR code pairs at once and then shows the hub address it paired with. Pasted text asks you to confirm a new address first. You can also type just the code. The code works once and expires in 10 minutes. There are no accounts or passwords.</p>
-      <button type="button" id="pairing-scan" class="primary" hidden>Scan QR code</button>
+      <p class="muted">Open your hub and scan the QR code it shows. The code works once and expires in 10 minutes.</p>
+      <button type="button" id="pairing-scan" class="primary wide" hidden>Scan QR code</button>
       <form id="pairing-form" novalidate>
-        <label for="pairing-code">Pairing code</label>
-        <input id="pairing-code" name="code" autocomplete="off" spellcheck="false" placeholder="XXXX-XXXX-XXXX or ghub:pair:XXXX-XXXX-XXXX@https://hub">
+        <label for="pairing-code">Or enter the pairing code</label>
+        <input id="pairing-code" name="code" autocomplete="off" spellcheck="false" placeholder="XXXX-XXXX-XXXX">
         <label for="pairing-label">Device name</label>
-        <input id="pairing-label" name="label" autocomplete="off" placeholder="My laptop">
-        <button type="submit" id="pairing-submit" class="primary">Pair</button>
+        <input id="pairing-label" name="label" autocomplete="off" placeholder="My phone">
+        <button type="submit" id="pairing-submit" class="wide">Pair</button>
       </form>
       <p id="pairing-status" class="status muted" role="status" aria-live="polite"></p>
     </section>
 
-    <section id="chat" class="panel chat" aria-labelledby="chat-heading" hidden>
-      <div class="row chat-head">
-        <h2 id="chat-heading">Colony chat</h2>
-        <button type="button" id="unpair">Unpair</button>
+    <section id="chat" aria-label="Colony chat" hidden>
+      <div class="view" data-name="chats">
+        <p id="threads-status" class="status muted" role="status" aria-live="polite">Loading threads…</p>
+        <div id="threads" class="list"></div>
+        <button type="button" id="new-message" class="fab" aria-label="New message">&#9998;</button>
       </div>
 
-      <section id="notify" aria-labelledby="notify-heading" hidden>
-        <h2 id="notify-heading">Notifications</h2>
-        <label><input type="checkbox" id="notify-enabled"> Notify me of new messages</label>
-        <label><input type="checkbox" id="notify-text"> Show message text on the lock screen</label>
-        <p id="notify-status" class="status muted" role="status" aria-live="polite"></p>
-      </section>
-
-      <form id="compose-form" class="compose" novalidate>
-        <label for="recipient">Recipient</label>
-        <select id="recipient" name="to"></select>
-        <fieldset class="group">
-          <legend>Or address several at once</legend>
-          <div id="group-list" class="group-list"></div>
-          <label class="colony"><input type="checkbox" id="group-colony"> Whole colony</label>
-        </fieldset>
-        <label for="compose-body">Message</label>
-        <textarea id="compose-body" name="body" rows="3" placeholder="Write a message…"></textarea>
-        <div class="row attach">
-          <label for="compose-file">Attach a file</label>
-          <input type="file" id="compose-file">
-          <span id="compose-files" class="muted"></span>
-          <button type="button" id="compose-files-clear" hidden>Clear files</button>
-        </div>
-        <div class="row compose-actions">
-          <span id="compose-count" class="muted">0 / 20,000</span>
-          <button type="submit" id="send" class="primary">Send</button>
-        </div>
-        <p id="compose-status" class="status muted" role="status" aria-live="polite"></p>
-      </form>
-      <ul id="fanout-results" class="results" hidden></ul>
-
-      <section id="approvals" aria-labelledby="approvals-heading" hidden>
-        <div class="row">
-          <h2 id="approvals-heading">Waiting for approval</h2>
-          <button type="button" id="approvals-refresh">Refresh</button>
-        </div>
-        <p id="approvals-status" class="muted" role="status" aria-live="polite"></p>
-        <ul id="approvals-list" class="results"></ul>
-        <button type="button" id="approve-all" class="primary" hidden>Approve all shown</button>
-      </section>
-
-      <section id="rooms" aria-labelledby="rooms-heading">
-        <h2 id="rooms-heading">Rooms</h2>
-        <p id="rooms-status" class="muted" role="status" aria-live="polite">Loading rooms…</p>
-        <form id="rooms-create-form" class="compose" novalidate>
-          <label for="rooms-create-name">New room</label>
-          <input id="rooms-create-name" name="name" maxlength="80" autocomplete="off" placeholder="Room name">
-          <button type="submit" id="rooms-create-submit" class="primary">Create room</button>
-        </form>
-        <div id="rooms-list" class="threads"></div>
-        <div id="room-detail" hidden>
-          <h3 id="room-title"></h3>
-          <div class="row">
-            <button type="button" id="room-rename">Rename</button>
-            <button type="button" id="room-delete">Delete</button>
-          </div>
-          <ul id="room-members" class="results"></ul>
-          <label for="room-member-add">Add a member</label>
-          <select id="room-member-add"></select>
-          <button type="button" id="room-member-add-button">Add member</button>
-          <p id="room-status" class="status muted" role="status" aria-live="polite"></p>
-          <ol id="room-messages" class="messages"></ol>
-          <form id="room-send-form" class="compose" novalidate>
-            <label for="room-send-body">Message</label>
-            <textarea id="room-send-body" name="body" rows="3" maxlength="10000" placeholder="Write to the room. Mention a member as @name."></textarea>
-            <button type="submit" id="room-send-submit" class="primary">Send to room</button>
-          </form>
-        </div>
-      </section>
-
-      <section aria-labelledby="threads-heading">
-        <h2 id="threads-heading">Threads</h2>
-        <p id="threads-status" class="muted" role="status" aria-live="polite">Loading threads…</p>
-        <div id="threads" class="threads"></div>
-      </section>
-
-      <section aria-labelledby="history-heading">
-        <h2 id="history-heading">Conversation</h2>
-        <p id="history-status" class="muted" role="status" aria-live="polite">Choose a thread.</p>
-        <button type="button" id="mute-thread" hidden>Mute this conversation</button>
+      <div class="view" data-name="thread">
+        <p id="history-status" class="status muted" role="status" aria-live="polite">Choose a thread.</p>
         <ol id="messages" class="messages"></ol>
-        <form id="reply-form" class="compose" hidden novalidate>
-          <label for="reply-body">Reply</label>
-          <textarea id="reply-body" name="body" rows="2" placeholder="Write a reply…"></textarea>
-          <div class="row attach">
-            <label for="reply-file">Attach a file</label>
-            <input type="file" id="reply-file">
+        <form id="reply-form" class="composer" hidden novalidate>
+          <div class="attach-line">
             <span id="reply-files" class="muted"></span>
-            <button type="button" id="reply-files-clear" hidden>Clear files</button>
+            <button type="button" id="reply-files-clear" class="link" hidden>Clear files</button>
+            <span id="reply-count" class="muted count">0 / 20,000</span>
           </div>
-          <div class="row compose-actions">
-            <span id="reply-count" class="muted">0 / 20,000</span>
-            <button type="submit" id="reply-send" class="primary">Reply</button>
+          <div class="composer-row">
+            <label class="icon attach" title="Attach a file">&#128206;<input type="file" id="reply-file" aria-label="Attach a file"></label>
+            <textarea id="reply-body" name="body" rows="1" placeholder="Message" aria-label="Reply"></textarea>
+            <button type="submit" id="reply-send" class="send" aria-label="Send">&#10148;</button>
           </div>
           <p id="reply-status" class="status muted" role="status" aria-live="polite"></p>
         </form>
-      </section>
+      </div>
+
+      <div class="view" data-name="compose">
+        <form id="compose-form" class="page" novalidate>
+          <label for="recipient">To</label>
+          <select id="recipient" name="to"></select>
+          <details class="group">
+            <summary>Send to several at once</summary>
+            <div id="group-list" class="group-list"></div>
+            <label class="check"><input type="checkbox" id="group-colony"> Whole colony</label>
+          </details>
+          <label for="compose-body">Message</label>
+          <textarea id="compose-body" name="body" rows="5" placeholder="Write a message…"></textarea>
+          <div class="attach-line">
+            <label class="icon attach" title="Attach a file">&#128206;<input type="file" id="compose-file" aria-label="Attach a file"></label>
+            <span id="compose-files" class="muted"></span>
+            <button type="button" id="compose-files-clear" class="link" hidden>Clear files</button>
+            <span id="compose-count" class="muted count">0 / 20,000</span>
+          </div>
+          <button type="submit" id="send" class="primary wide">Send</button>
+          <p id="compose-status" class="status muted" role="status" aria-live="polite"></p>
+          <ul id="fanout-results" class="results" hidden></ul>
+        </form>
+      </div>
+
+      <div class="view" data-name="rooms">
+        <p id="rooms-status" class="status muted" role="status" aria-live="polite">Loading rooms…</p>
+        <div id="rooms-list" class="list"></div>
+        <form id="rooms-create-form" class="inline-form" novalidate>
+          <input id="rooms-create-name" name="name" maxlength="80" autocomplete="off" placeholder="New room name" aria-label="New room">
+          <button type="submit" id="rooms-create-submit" class="primary">Create room</button>
+        </form>
+      </div>
+
+      <div class="view" data-name="room">
+        <div id="room-detail" hidden>
+          <h2 id="room-title" class="sr-only"></h2>
+          <details class="room-settings">
+            <summary>Members and room settings</summary>
+            <ul id="room-members" class="results"></ul>
+            <div class="inline-form">
+              <select id="room-member-add" aria-label="Add a member"></select>
+              <button type="button" id="room-member-add-button">Add member</button>
+            </div>
+            <div class="row">
+              <button type="button" id="room-rename">Rename</button>
+              <button type="button" id="room-delete" class="danger">Delete</button>
+            </div>
+          </details>
+          <ol id="room-messages" class="messages"></ol>
+          <form id="room-send-form" class="composer" novalidate>
+            <div class="composer-row">
+              <textarea id="room-send-body" name="body" rows="1" maxlength="10000" placeholder="Message, @name to mention" aria-label="Message"></textarea>
+              <button type="submit" id="room-send-submit" class="send" aria-label="Send to room">&#10148;</button>
+            </div>
+            <p id="room-status" class="status muted" role="status" aria-live="polite"></p>
+          </form>
+        </div>
+      </div>
+
+      <div class="view" data-name="approvals">
+        <section id="approvals" class="page" aria-labelledby="approvals-heading" hidden>
+          <div class="row spread">
+            <h2 id="approvals-heading">Waiting for approval</h2>
+            <button type="button" id="approvals-refresh">Refresh</button>
+          </div>
+          <p id="approvals-status" class="muted" role="status" aria-live="polite"></p>
+          <ul id="approvals-list" class="results"></ul>
+          <button type="button" id="approve-all" class="primary wide" hidden>Approve all shown</button>
+        </section>
+      </div>
+
+      <div class="view" data-name="settings">
+        <section id="notify" class="page" aria-labelledby="notify-heading" hidden>
+          <h2 id="notify-heading">Notifications</h2>
+          <label class="check"><input type="checkbox" id="notify-enabled"> Notify me of new messages</label>
+          <label class="check"><input type="checkbox" id="notify-text"> Show message text on the lock screen</label>
+          <p id="notify-status" class="status muted" role="status" aria-live="polite"></p>
+        </section>
+      </div>
     </section>
+
+    <section id="hub-settings" class="page" aria-labelledby="hub-heading">
+      <details id="hub-details">
+        <summary id="hub-heading">Hub address</summary>
+        <p class="muted">http or https only. Plain http is allowed only to this device, a private network or a tailnet address. Changing the address signs this device out of the old hub.</p>
+        <form id="hub-form" novalidate>
+          <label for="hub-address">Hub address</label>
+          <input id="hub-address" name="hub" autocomplete="off" spellcheck="false" inputmode="url" placeholder="https://hub.example:47820">
+          <button type="submit" id="hub-save">Set hub address</button>
+        </form>
+        <p id="hub-status" class="status muted" role="status" aria-live="polite"></p>
+      </details>
+    </section>
+
+    <div id="unpair-area" class="page">
+      <button type="button" id="unpair" class="danger wide">Unpair this device</button>
+    </div>
   </main>
+
+  <nav id="tabs" aria-label="Sections">
+    <button type="button" data-tab="chats"><span aria-hidden="true">&#128172;</span>Chats</button>
+    <button type="button" data-tab="rooms"><span aria-hidden="true">&#128101;</span>Rooms</button>
+    <button type="button" data-tab="approvals" id="tab-approvals" hidden><span aria-hidden="true">&#9989;</span>Approvals</button>
+    <button type="button" data-tab="settings"><span aria-hidden="true">&#9881;&#65039;</span>Settings</button>
+  </nav>
   <script src="/client.js" defer></script>
 </body>
 </html>

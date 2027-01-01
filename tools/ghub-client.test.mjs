@@ -951,6 +951,47 @@ test('CLIENT-UI-3: the client page reads durable threads and shows recorded deli
   }
 });
 
+test('CLIENT-UI-SCREENS: one screen at a time; the pairing screen is gone once paired and back after unpair', async () => {
+  const { dom, doc, errors } = openClientDom((url) => {
+    if (url.pathname === '/api/client/status') return replyJson({ source: 'available', paired: true, hub_url: 'http://127.0.0.1:47820' });
+    if (url.pathname === '/api/client/unpair') return replyJson({ source: 'available' });
+    if (url.pathname === '/api/hub/api/mail/recipients') return replyJson({ recipients: [{ id: 'codex', name: 'codex' }] });
+    if (url.pathname === '/api/hub/api/mail/threads') return replyJson({ threads: [{ thread_id: 'thr-1', peer: 'codex' }] });
+    if (url.pathname === '/api/hub/api/mail/threads/thr-1') {
+      return replyJson({ messages: [
+        { id: 'm1', from: 'owner', to: 'codex', body: 'stand-up?', delivery: { stage: 'delivered' } },
+        { id: 'm2', from: 'codex', to: 'owner', body: 'on it', delivery: { stage: 'answered' } },
+      ] });
+    }
+    return replyJson({}, 404);
+  });
+  const view = () => doc.body.dataset.view;
+
+  try {
+    await waitFor(() => doc.querySelectorAll('#threads .thread').length === 1, 'thread listed');
+    assert.equal(view(), 'chats');
+    assert.equal(doc.getElementById('pairing').hidden, true);
+
+    doc.querySelector('#threads .thread').click();
+    assert.equal(view(), 'thread');
+    assert.equal(doc.getElementById('appbar-title').textContent, 'codex');
+    await waitFor(() => doc.querySelectorAll('#messages .message').length === 2, 'history shown');
+    assert.deepEqual([...doc.querySelectorAll('#messages .message')].map((node) => node.classList.contains('out')), [true, false]);
+
+    doc.getElementById('nav-back').click();
+    await waitFor(() => view() === 'chats', 'back to the list');
+    doc.querySelector('#tabs [data-tab="settings"]').click();
+    assert.equal(view(), 'settings');
+    doc.getElementById('unpair').click();
+    await waitFor(() => view() === 'pairing', 'pairing screen back');
+    assert.equal(doc.getElementById('pairing').hidden, false);
+    assert.equal(doc.getElementById('chat').hidden, true);
+    assert.equal(errors.length, 0);
+  } finally {
+    dom.window.close();
+  }
+});
+
 test('CLIENT-UI-4: the Android shell transport carries requests over the injected port', async () => {
   const posted = [];
   let listener = null;

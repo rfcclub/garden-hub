@@ -253,7 +253,96 @@
     const chat = $('#chat');
     if (pairing) pairing.hidden = state.paired;
     if (chat) chat.hidden = !state.paired;
+    // The pairing screen goes away for good once paired, and comes back the
+    // moment the device is not.
+    const view = document.body.dataset.view;
+    if (!state.paired && view !== 'pairing') showView('pairing');
+    else if (state.paired && view === 'pairing') showView('chats');
     renderConnection();
+  }
+
+  // ---- screens ---------------------------------------------------------
+  // One screen at a time, like a phone chat app. A screen opened from a list
+  // adds a history entry, so the system back button returns to the list.
+  const PARENT_VIEW = { thread: 'chats', compose: 'chats', room: 'rooms' };
+  const VIEW_TITLES = { compose: 'New message', rooms: 'Rooms', approvals: 'Approvals', settings: 'Settings' };
+
+  function showView(name, title) {
+    const previous = document.body.dataset.view;
+    if (PARENT_VIEW[name] && previous !== name) {
+      const entry = { view: name };
+      if (PARENT_VIEW[previous]) window.history.replaceState(entry, '');
+      else window.history.pushState(entry, '');
+    }
+    document.body.dataset.view = name;
+    const heading = $('#appbar-title');
+    if (heading) heading.textContent = title || VIEW_TITLES[name] || '';
+    const tab = PARENT_VIEW[name] || name;
+    for (const button of document.querySelectorAll('#tabs button')) {
+      if (button.dataset.tab === tab) button.setAttribute('aria-current', 'page');
+      else button.removeAttribute('aria-current');
+    }
+    const details = $('#hub-details');
+    if (details) details.open = name === 'settings';
+  }
+
+  function goBack() {
+    const view = document.body.dataset.view;
+    if (!PARENT_VIEW[view]) return;
+    if (window.history.state && window.history.state.view === view) window.history.back();
+    else showView(PARENT_VIEW[view]);
+  }
+
+  function showThread(threadId, peer) {
+    showView('thread', peer || threadId);
+    const list = $('#messages');
+    if (list && threadId !== state.selectedThreadId) {
+      // Never show one conversation under another one's name while it loads.
+      list.replaceChildren();
+      const form = $('#reply-form');
+      if (form) form.hidden = true;
+    }
+    return openThread(threadId, peer);
+  }
+
+  function showRoom(roomId) {
+    const room = state.rooms.find((entry) => entry.id === roomId);
+    showView('room', room ? room.name : '');
+    const detail = $('#room-detail');
+    if (detail && roomId !== state.roomId) detail.hidden = true;
+    return openRoom(roomId);
+  }
+
+  function avatar(name) {
+    let sum = 0;
+    for (const char of String(name)) sum = (sum + char.codePointAt(0)) % 6;
+    const node = element('span', Array.from(String(name).replace(/^[@#]/, ''))[0] || '?', `avatar avatar-${sum}`);
+    node.setAttribute('aria-hidden', 'true');
+    return node;
+  }
+
+  // A list row: round initial, name and time on top, one line of preview below.
+  function listRow(name, preview, time) {
+    const item = element('button', undefined, 'thread');
+    item.type = 'button';
+    const main = element('span', undefined, 'thread-main');
+    const top = element('span', undefined, 'thread-top');
+    top.append(element('span', name, 'thread-peer'), element('span', time, 'thread-time'));
+    main.append(top, element('small', preview));
+    item.append(avatar(name), main);
+    return item;
+  }
+
+  function shortTime(value) {
+    const when = new Date(typeof value === 'string' ? value : NaN);
+    if (Number.isNaN(when.getTime())) return '';
+    return when.toDateString() === new Date().toDateString()
+      ? when.toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' })
+      : when.toLocaleDateString('en-GB', { day: '2-digit', month: '2-digit' });
+  }
+
+  function scrollToEnd(list) {
+    list.scrollTop = list.scrollHeight;
   }
 
   function renderRecipients() {
@@ -296,15 +385,12 @@
       return;
     }
     for (const thread of state.threads) {
-      const item = element('button', undefined, 'thread');
-      item.type = 'button';
-      if (thread.thread_id === state.selectedThreadId) item.setAttribute('aria-current', 'true');
       const peer = thread.peer || thread.thread_id;
-      const latest = thread.latest_message && typeof thread.latest_message.body === 'string'
-        ? thread.latest_message.body.slice(0, 80)
-        : '';
-      item.append(element('span', peer, 'thread-peer'), element('small', latest));
-      item.addEventListener('click', () => { void openThread(thread.thread_id, peer); });
+      const message = thread.latest_message || {};
+      const latest = typeof message.body === 'string' ? message.body.replace(ATTACHMENT_MARKER, '').trim().slice(0, 80) : '';
+      const item = listRow(peer, latest, shortTime(message.created_at || message.at));
+      if (thread.thread_id === state.selectedThreadId) item.setAttribute('aria-current', 'true');
+      item.addEventListener('click', () => { void showThread(thread.thread_id, peer); });
       list.append(item);
     }
   }
@@ -434,11 +520,14 @@
     if (!list) return;
     list.replaceChildren();
     for (const message of state.messages) {
-      const card = element('article', undefined, 'message');
+      // In a one-to-one thread whatever the peer did not write is ours.
+      const mine = state.selectedPeer !== null && message.from !== state.selectedPeer;
+      const card = element('article', undefined, mine ? 'message out' : 'message in');
       const meta = element('div', undefined, 'meta');
       meta.append(
-        element('span', `${message.from || 'unknown'} → ${message.to || 'unknown'}`),
-        element('span', deliveryNote(message.delivery)),
+        element('span', `${message.from || 'unknown'} → ${message.to || 'unknown'}`, 'route'),
+        element('span', deliveryNote(message.delivery), 'note'),
+        element('span', shortTime(message.created_at || message.at), 'time'),
       );
       const shown = message.body == null ? '' : String(message.body);
       const body = element('p', Array.isArray(message.attachments) && message.attachments.length > 0
@@ -447,9 +536,10 @@
       const delivery = message.delivery || {};
       const stage = element('span', stageLabel(delivery), 'stage');
       stage.dataset.stage = stageLabel(delivery);
-      card.append(meta, body, ...attachmentNodes(message.attachments), stage);
+      card.append(body, ...attachmentNodes(message.attachments), meta, stage);
       list.append(card);
     }
+    scrollToEnd(list);
   }
 
 
@@ -493,17 +583,21 @@
   async function refreshApprovals() {
     const section = $('#approvals');
     if (!section) return;
+    const tab = $('#tab-approvals');
     const result = await hub('/api/device/approvals');
     if (!result.ok || !result.body || !Array.isArray(result.body.issues)) {
       // Not offered: the hub has approval off, this device has no grant, or the transport is not allowed.
       state.approvals = [];
       section.hidden = true;
+      if (tab) tab.hidden = true;
+      if (document.body.dataset.view === 'approvals') showView('chats');
       return;
     }
     state.approvals = result.body.issues.filter((row) => row && typeof row.repo === 'string'
       && Number.isSafeInteger(row.number) && typeof row.title === 'string' && typeof row.updatedAt === 'string');
     state.approvalResults = new Map();
     section.hidden = false;
+    if (tab) tab.hidden = false;
     setStatus('#approvals-status', state.approvals.length
       ? `${state.approvals.length} waiting${result.body.partial ? ' (partial list)' : ''}.`
       : 'Nothing is waiting.');
@@ -581,7 +675,9 @@
     button.hidden = !(info && state.selectedThreadId);
     if (button.hidden) return;
     const muted = Array.isArray(info.muted) && info.muted.includes(state.selectedThreadId);
-    button.textContent = muted ? 'Unmute this conversation' : 'Mute this conversation';
+    button.textContent = muted ? '🔕' : '🔔';
+    button.setAttribute('aria-label', muted ? 'Unmute this conversation' : 'Mute this conversation');
+    button.title = button.getAttribute('aria-label');
   }
 
   async function refreshNotify() {
@@ -602,13 +698,13 @@
     // A clicked room notification names a room instead of a thread (#353).
     const roomId = result.ok && result.body ? result.body.room_id : null;
     if (typeof roomId === 'string' && roomId !== '') {
-      await openRoom(roomId);
+      await showRoom(roomId);
       return;
     }
     const threadId = result.ok && result.body ? result.body.thread_id : null;
     if (typeof threadId !== 'string' || threadId === '') return;
     const known = state.threads.find((thread) => thread.thread_id === threadId);
-    await openThread(threadId, known ? known.peer : null);
+    await showThread(threadId, known ? known.peer : null);
   }
 
   async function refreshStatus() {
@@ -641,14 +737,36 @@
       if (Array.isArray(recipients.body.unavailable_states)) state.unavailableStates = recipients.body.unavailable_states;
       renderRecipients();
     }
+    await refreshThreads();
+    if (state.paired) await refreshRooms();
+    if (state.paired) await refreshApprovals();
+  }
+
+  async function refreshThreads() {
     const threads = await hub('/api/mail/threads');
     if (threads.ok && threads.body && Array.isArray(threads.body.threads)) {
       state.threads = threads.body.threads;
       renderThreads();
       setStatus('#threads-status', state.threads.length ? `${state.threads.length} thread(s).` : 'No conversations yet.');
     }
-    if (state.paired) await refreshRooms();
-    if (state.paired) await refreshApprovals();
+  }
+
+  // New messages show up on the screen that is open, without a button.
+  async function refreshOpenView() {
+    if (!state.paired || document.visibilityState !== 'visible') return;
+    const view = document.body.dataset.view;
+    if (view === 'chats') await refreshThreads();
+    else if (view === 'rooms') await refreshRooms();
+    else if (view === 'room' && state.roomId) await openRoom(state.roomId);
+    else if (view === 'thread' && state.selectedThreadId) {
+      const threadId = state.selectedThreadId;
+      const history = await hub(`/api/mail/threads/${encodeURIComponent(threadId)}`);
+      if (threadId !== state.selectedThreadId || !history.ok || !history.body || !Array.isArray(history.body.messages)) return;
+      // Redraw only on a change, so reading older messages is not interrupted.
+      if (JSON.stringify(history.body.messages) === JSON.stringify(state.messages)) return;
+      state.messages = history.body.messages;
+      renderMessages();
+    }
   }
 
   // ---- rooms (#334) ----------------------------------------------------
@@ -658,15 +776,11 @@
     const list = $('#rooms-list');
     if (!list) return;
     list.replaceChildren();
+    if (!state.rooms.length) list.append(element('p', 'No rooms yet.', 'muted'));
     for (const room of state.rooms) {
-      const button = element('button', undefined, 'thread');
-      button.type = 'button';
+      const button = listRow(room.name, `${room.members.length} member(s)${room.unread > 0 ? `, ${room.unread} unread` : ''}`, '');
       if (room.id === state.roomId) button.setAttribute('aria-current', 'true');
-      button.append(
-        element('strong', room.name),
-        element('span', ` ${room.members.length} member(s)${room.unread > 0 ? `, ${room.unread} unread` : ''}`, 'muted'),
-      );
-      button.addEventListener('click', () => { void openRoom(room.id); });
+      button.addEventListener('click', () => { void showRoom(room.id); });
       list.append(button);
     }
   }
@@ -700,8 +814,12 @@
     const box = $('#room-messages');
     box.replaceChildren();
     for (const message of room.messages) {
-      const item = element('li', undefined, 'message');
-      item.append(element('div', `${message.from} · ${message.at}`, 'muted'), element('p', message.body));
+      const mine = !room.members.includes(message.from);
+      const item = element('li', undefined, mine ? 'message out' : 'message in');
+      const meta = element('div', undefined, 'meta');
+      meta.append(element('span', shortTime(message.at) || message.at));
+      if (!mine) item.append(element('div', message.from, 'sender'));
+      item.append(element('p', message.body), meta);
       if (message.deliveries.length > 0) {
         const line = message.deliveries
           .map((entry) => `${entry.member}: ${entry.status === 'failed' ? 'unavailable' : stageLabel(entry.delivery)}`)
@@ -710,6 +828,7 @@
       }
       box.append(item);
     }
+    scrollToEnd(box);
   }
 
   async function refreshRooms() {
@@ -764,6 +883,7 @@
     if (field) field.value = '';
     state.roomId = result.body.room.id;
     await refreshRooms();
+    showView('room', result.body.room.name);
   }
 
   async function sendRoomMessage(event) {
@@ -808,6 +928,7 @@
     await hub(`/api/mail/rooms/${encodeURIComponent(state.room.id)}/delete`, { method: 'POST', body: {} });
     state.roomId = null;
     state.room = null;
+    goBack();
     await refreshRooms();
   }
 
@@ -1165,6 +1286,22 @@
     const length = textarea.value.length;
     counter.textContent = `${length.toLocaleString('en-US')} / ${MAX_BODY_CHARS.toLocaleString('en-US')}`;
   }
+
+  for (const button of document.querySelectorAll('#tabs button')) {
+    button.addEventListener('click', () => {
+      showView(button.dataset.tab);
+      void refreshOpenView();
+    });
+  }
+  const backButton = $('#nav-back');
+  if (backButton) backButton.addEventListener('click', goBack);
+  const newMessage = $('#new-message');
+  if (newMessage) newMessage.addEventListener('click', () => showView('compose'));
+  window.addEventListener('popstate', () => {
+    const view = document.body.dataset.view;
+    if (PARENT_VIEW[view]) showView(PARENT_VIEW[view]);
+  });
+  window.setInterval(() => { void refreshOpenView(); }, 10_000);
 
   const pairingForm = $('#pairing-form');
   if (pairingForm) pairingForm.addEventListener('submit', (event) => { void pair(event); });
