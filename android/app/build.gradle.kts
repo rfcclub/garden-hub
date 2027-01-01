@@ -1,3 +1,7 @@
+import java.time.ZoneOffset
+import java.time.ZonedDateTime
+import java.time.format.DateTimeFormatter
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
@@ -18,6 +22,12 @@ val configuredVersionCode = System.getenv("ANDROID_VERSION_CODE")?.takeIf { it.i
         ?: throw GradleException("ANDROID_VERSION_CODE must be a positive integer")
 } ?: 1
 val configuredVersionName = System.getenv("ANDROID_VERSION_NAME")?.takeIf { it.isNotBlank() } ?: "0.1.0"
+
+// Every debug build names itself, so the build on a phone can be told apart.
+// Imported above: inside a Gradle script a bare `java` names the Java extension.
+val debugBuildTime: String = ZonedDateTime.now(ZoneOffset.UTC)
+    .format(DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm'Z'"))
+val debugBuildCommit = System.getenv("GITHUB_SHA")?.take(7) ?: "local"
 
 android {
     namespace = "com.anima.gardenhub"
@@ -43,6 +53,9 @@ android {
     }
 
     buildTypes {
+        debug {
+            versionNameSuffix = " ($debugBuildTime, $debugBuildCommit)"
+        }
         release {
             isMinifyEnabled = false
             if (hasReleaseSigning) {

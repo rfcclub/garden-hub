@@ -376,7 +376,8 @@ test('ATT-6: the Android page reads and sends file bytes as base64 over the port
       if (messageIn.path === `/api/hub/api/mail/attachments/${ID}`) return answer(200, { data: PNG.toString('base64'), type: 'image/png' });
       return answer(200, { source: 'available', recipients: [] });
     },
-    addMessageListener(fn) { listener = fn; },
+// The members the object injected by addWebMessageListener really has.
+    addEventListener(type, fn) { if (type === 'message') listener = fn; },
   };
   const errors = [];
   const virtualConsole = new VirtualConsole();

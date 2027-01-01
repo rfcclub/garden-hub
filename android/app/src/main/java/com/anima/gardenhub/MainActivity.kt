@@ -265,9 +265,16 @@ class MainActivity : AppCompatActivity() {
                 .put("body", JSONObject().put("thread_id", threadId ?: JSONObject.NULL))
         }
         val envelope = bridge.handle(method, path, bodyText)
+        if (path == "/api/client/status" && method == "GET") {
+            // So the page can show which build is installed.
+            envelope.optJSONObject("body")?.put("version", appVersion())
+        }
         envelope.put("id", requestId)
         return envelope
     }
+
+    private fun appVersion(): String =
+        runCatching { packageManager.getPackageInfo(packageName, 0).versionName }.getOrNull() ?: ""
 
     private fun notifyPermitted(): Boolean =
         Build.VERSION.SDK_INT < 33 ||
