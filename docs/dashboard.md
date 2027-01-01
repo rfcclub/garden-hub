@@ -840,3 +840,12 @@ when absent. Use actual observation timestamps and report on changes and at
 the producer's regular heartbeat; the UI distinguishes old reports from fresh
 ones. Give only authorized producers write access to the event directory; this
 local reporting source is not an identity authentication protocol.
+
+## Lane and Forge status for paired devices
+
+A paired device reads two routes with its own token; no owner credential is accepted and nothing can be changed through them.
+
+- `GET /api/device/lanes`: the same work orders, attempt evidence and rosters as `GET /api/work-orders`.
+- `GET /api/device/forge`: goals and health of a Forge server on the same machine. Set `GHUB_FORGE_URL` to its loopback address (for example `http://127.0.0.1:<port>`). Any other host is refused, no credential is sent, and only a fixed set of goal fields is returned. Without the setting the answer is `not-configured`.
+
+A reverse proxy in front of the Hub that lists allowed device paths must include these two.

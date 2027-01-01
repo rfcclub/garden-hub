@@ -57,6 +57,7 @@ import { approvalAdmitted, deviceMayApprove } from './ghub-device-approve-rules.
 import { qrSvg } from './ghub-qr.mjs';
 import { normalizeHubAddress, pairingPayload } from './ghub-hub-address.mjs';
 import { chatAccess } from './ghub-chat-rules.ts';
+import { readForgeStatus } from './ghub-forge.mjs';
 import { AttachmentError } from './ghub-attachments.mjs';
 import { createMeshTransport } from './ghub-mesh-transport.mjs';
 import { createHarnessTransport } from './ghub-transport-harness.mjs';
@@ -1279,6 +1280,7 @@ export function createDashboardServer(options = {}) {
   const laneLogPath = options.laneLogPath ?? process.env.GHUB_LANE_LOG
     ?? (dbPath ? join(dirname(dbPath), 'logs', 'server.log') : undefined);
   const laneProviders = laneLogPath ? createLaneProviderSource(laneLogPath) : null;
+  const forgeUrl = options.forgeUrl ?? process.env.GHUB_FORGE_URL ?? null;
 
   const envAllowedHosts = process.env.GHUB_DASHBOARD_ALLOWED_HOSTS;
   const resolvedAllowedHosts = options.allowedHosts !== undefined
@@ -1813,6 +1815,48 @@ export function createDashboardServer(options = {}) {
       console.log(`Garden Hub dashboard: approve ${body.repo}#${body.number} failed ${reason}`);
       return json(res, 502, { error: 'GitHub write failed', reason });
     }
+  }
+
+  // The work orders with their attempt evidence and rosters, as the dashboard and
+  // a paired device (#372) both read them.
+  function workOrdersPage() {
+    const observedAt = new Date().toISOString();
+    const unavailable = { source: 'unavailable', observed_at: observedAt, orders: [], truncated: null };
+    if (!dbPath) return unavailable;
+    try {
+      const page = readWorkOrders(dbPath, config);
+      const repositories = [...config.repositoryLabels.keys()];
+      const attemptEvidence = repositories.length ? readWorkOrderStatus(dbPath, {
+        repositories, nowMs: Date.parse(observedAt), liveOnly: true,
+      }) : { available: false, rows: [], activeCounts: null };
+      const providers = laneProviders ? laneProviders(page.orders.map(order => order.order_id)) : {};
+      const laneSlots = laneProviders?.slots();
+      return { source: 'available', observed_at: observedAt, ...page,
+        ...(Object.keys(providers).length ? { lane_providers: providers } : {}),
+        ...(laneSlots ? { lane_slots: laneSlots } : {}),
+        attempt_evidence: attemptEvidence,
+        worker_roster: config.workers.length ? { agents: config.workers, observed_at: config.workersObservedAt } : null,
+        reviewer_roster: config.reviewers.length ? { agents: config.reviewers, observed_at: config.reviewersObservedAt } : null,
+      };
+    } catch {
+      return unavailable;
+    }
+  }
+
+  // Lane and Forge status for a paired client (#372). Read-only, and only for a
+  // device's own unrevoked token.
+  async function handleDeviceStatus(req, res, url, host, origin) {
+    if (pairing === null) return json(res, 404, { error: 'Not found' });
+    if (req.method !== 'GET') return json(res, 405, { error: 'Method not allowed' }, { Allow: 'GET' });
+    if (origin !== undefined && !isAllowedOrigin(origin, host, { requireHostMatch: true })) {
+      return json(res, 403, { error: 'Forbidden', reason: 'invalid-origin' });
+    }
+    const device = deviceFromRequest(req);
+    if (device === null || device.revoked_at) {
+      return json(res, 401, { error: 'Unauthorized', reason: 'invalid-credentials' }, { 'WWW-Authenticate': 'Bearer' });
+    }
+    if (url.pathname === '/api/device/lanes') return json(res, 200, workOrdersPage());
+    return json(res, 200, await readForgeStatus(forgeUrl));
   }
 
   // Approving waiting issues from a paired client (#265). Only a paired device's
@@ -2494,6 +2538,10 @@ export function createDashboardServer(options = {}) {
 
     // Paired-device approval routes (#265) authenticate with the device token
     // alone, so they run before the owner gate and never accept its credentials.
+    if (url.pathname === '/api/device/lanes' || url.pathname === '/api/device/forge') {
+      return void handleDeviceStatus(req, res, url, host, origin);
+    }
+
     if (url.pathname === '/api/device/approvals' || url.pathname === '/api/device/approve') {
       return void handleDeviceApproval(req, res, url, host, origin);
     }
@@ -2851,27 +2899,7 @@ export function createDashboardServer(options = {}) {
 
     if (url.pathname === '/api/work-orders') {
       if (req.method !== 'GET') return json(res, 405, { error: 'Method not allowed' }, { Allow: 'GET' });
-      const observedAt = new Date().toISOString();
-      const unavailable = { source: 'unavailable', observed_at: observedAt, orders: [], truncated: null };
-      if (!dbPath) return json(res, 200, unavailable);
-      try {
-        const page = readWorkOrders(dbPath, config);
-        const repositories = [...config.repositoryLabels.keys()];
-        const attemptEvidence = repositories.length ? readWorkOrderStatus(dbPath, {
-          repositories, nowMs: Date.parse(observedAt), liveOnly: true,
-        }) : { available: false, rows: [], activeCounts: null };
-        const providers = laneProviders ? laneProviders(page.orders.map(order => order.order_id)) : {};
-        const laneSlots = laneProviders?.slots();
-        return json(res, 200, { source: 'available', observed_at: observedAt, ...page,
-          ...(Object.keys(providers).length ? { lane_providers: providers } : {}),
-          ...(laneSlots ? { lane_slots: laneSlots } : {}),
-          attempt_evidence: attemptEvidence,
-          worker_roster: config.workers.length ? { agents: config.workers, observed_at: config.workersObservedAt } : null,
-          reviewer_roster: config.reviewers.length ? { agents: config.reviewers, observed_at: config.reviewersObservedAt } : null,
-        });
-      } catch {
-        return json(res, 200, unavailable);
-      }
+      return json(res, 200, workOrdersPage());
     }
 
     if (url.pathname === '/api/works') {

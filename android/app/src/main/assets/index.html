@@ -128,7 +128,8 @@
         </div>
       </div>
 
-      <div class="view" data-name="approvals">
+      <div class="view" data-name="needs">
+        <p id="approvals-unavailable" class="page muted" hidden>This device may not approve from here, or the hub has approval off.</p>
         <section id="approvals" class="page" aria-labelledby="approvals-heading" hidden>
           <div class="row spread">
             <h2 id="approvals-heading">Waiting for approval</h2>
@@ -138,6 +139,26 @@
           <ul id="approvals-list" class="results"></ul>
           <button type="button" id="approve-all" class="primary wide" hidden>Approve all shown</button>
         </section>
+        <section class="page" aria-labelledby="attention-heading">
+          <h2 id="attention-heading">Worth a look</h2>
+          <p id="attention-status" class="muted" role="status" aria-live="polite">Loading lane status…</p>
+          <ul id="attention-list" class="cards"></ul>
+        </section>
+        <section id="commands" class="page" aria-labelledby="commands-heading" hidden>
+          <h2 id="commands-heading">Sent from this device</h2>
+          <ul id="commands-list" class="results"></ul>
+        </section>
+      </div>
+
+      <div class="view" data-name="work">
+        <div id="work-segments" class="segments" role="group" aria-label="Lane">
+          <button type="button" data-lane="work" aria-pressed="true">Work lane</button>
+          <button type="button" data-lane="review" aria-pressed="false">Review lane</button>
+          <button type="button" data-lane="forge" aria-pressed="false">Forge</button>
+        </div>
+        <p id="work-status" class="status muted page-status" role="status" aria-live="polite">Loading…</p>
+        <div id="work-counts" class="counts"></div>
+        <div id="work-list" class="page"></div>
       </div>
 
       <div class="view" data-name="settings">
@@ -169,9 +190,10 @@
   </main>
 
   <nav id="tabs" aria-label="Sections">
+    <button type="button" data-tab="needs"><span aria-hidden="true">&#128276;</span>Needs you</button>
     <button type="button" data-tab="chats"><span aria-hidden="true">&#128172;</span>Chats</button>
     <button type="button" data-tab="rooms"><span aria-hidden="true">&#128101;</span>Rooms</button>
-    <button type="button" data-tab="approvals" id="tab-approvals" hidden><span aria-hidden="true">&#9989;</span>Approvals</button>
+    <button type="button" data-tab="work"><span aria-hidden="true">&#128736;&#65039;</span>Work</button>
     <button type="button" data-tab="settings"><span aria-hidden="true">&#9881;&#65039;</span>Settings</button>
   </nav>
   <script src="/client.js" defer></script>

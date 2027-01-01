@@ -41,7 +41,15 @@
     // Files uploaded for the next message, per form (#364).
     attach: { compose: [], reply: [] },
     attachmentCache: new Map(),
+    // Lane and Forge status (#372): null until read, then the hub's answer or
+    // { unavailable: why }.
+    lanes: null,
+    forge: null,
+    lane: 'work',
+    commands: [],
   };
+  // A claim older than this is listed under "Worth a look".
+  const LONG_HELD_MS = 30 * 60 * 1000;
   // The dashboard's own limits for a chat file (#336): one file up to 10 MiB,
   // four to a message. The hub checks the type from the file's bytes.
   const MAX_ATTACH_BYTES = 10 * 1024 * 1024;
@@ -257,7 +265,7 @@
     // moment the device is not.
     const view = document.body.dataset.view;
     if (!state.paired && view !== 'pairing') showView('pairing');
-    else if (state.paired && view === 'pairing') showView('chats');
+    else if (state.paired && view === 'pairing') showView('needs');
     renderConnection();
   }
 
@@ -265,7 +273,7 @@
   // One screen at a time, like a phone chat app. A screen opened from a list
   // adds a history entry, so the system back button returns to the list.
   const PARENT_VIEW = { thread: 'chats', compose: 'chats', room: 'rooms' };
-  const VIEW_TITLES = { compose: 'New message', rooms: 'Rooms', approvals: 'Approvals', settings: 'Settings' };
+  const VIEW_TITLES = { compose: 'New message', needs: 'Needs you', rooms: 'Rooms', work: 'Work', settings: 'Settings' };
 
   function showView(name, title) {
     const previous = document.body.dataset.view;
@@ -597,21 +605,20 @@
   async function refreshApprovals() {
     const section = $('#approvals');
     if (!section) return;
-    const tab = $('#tab-approvals');
+    const denied = $('#approvals-unavailable');
     const result = await hub('/api/device/approvals');
     if (!result.ok || !result.body || !Array.isArray(result.body.issues)) {
       // Not offered: the hub has approval off, this device has no grant, or the transport is not allowed.
       state.approvals = [];
       section.hidden = true;
-      if (tab) tab.hidden = true;
-      if (document.body.dataset.view === 'approvals') showView('chats');
+      if (denied) denied.hidden = false;
       return;
     }
     state.approvals = result.body.issues.filter((row) => row && typeof row.repo === 'string'
       && Number.isSafeInteger(row.number) && typeof row.title === 'string' && typeof row.updatedAt === 'string');
     state.approvalResults = new Map();
     section.hidden = false;
-    if (tab) tab.hidden = false;
+    if (denied) denied.hidden = true;
     setStatus('#approvals-status', state.approvals.length
       ? `${state.approvals.length} waiting${result.body.partial ? ' (partial list)' : ''}.`
       : 'Nothing is waiting.');
@@ -640,6 +647,11 @@
     } finally {
       state.approving.delete(key);
       renderApprovals();
+      const outcome = state.approvalResults.get(key);
+      if (outcome) {
+        state.commands.unshift({ text: `Approve ${key}: ${outcome.word}`, ok: outcome.ok, at: new Date().toISOString() });
+        renderCommands();
+      }
     }
     return keepGoing;
   }
@@ -752,6 +764,7 @@
       renderRecipients();
     }
     await refreshThreads();
+    if (state.paired) await refreshLanes();
     if (state.paired) await refreshRooms();
     if (state.paired) await refreshApprovals();
   }
@@ -771,6 +784,8 @@
     const view = document.body.dataset.view;
     if (view === 'chats') await refreshThreads();
     else if (view === 'rooms') await refreshRooms();
+    else if (view === 'needs') await refreshLanes();
+    else if (view === 'work') await (state.lane === 'forge' ? refreshForge() : refreshLanes());
     else if (view === 'room' && state.roomId) await openRoom(state.roomId);
     else if (view === 'thread' && state.selectedThreadId) {
       const threadId = state.selectedThreadId;
@@ -781,6 +796,187 @@
       state.messages = history.body.messages;
       renderMessages();
     }
+  }
+
+  // ---- lanes and Forge (#372) ------------------------------------------
+
+  function renderCommands() {
+    const section = $('#commands');
+    const list = $('#commands-list');
+    if (!section || !list) return;
+    section.hidden = state.commands.length === 0;
+    list.replaceChildren();
+    for (const entry of state.commands.slice(0, 20)) {
+      list.append(element('li', `${shortTime(entry.at)} · ${entry.text}`, entry.ok ? undefined : 'error'));
+    }
+  }
+
+  function ago(value) {
+    const ms = Date.now() - Date.parse(value);
+    if (!Number.isFinite(ms) || ms < 0) return 'unknown time';
+    const minutes = Math.floor(ms / 60_000);
+    if (minutes < 60) return `${minutes} min`;
+    if (minutes < 48 * 60) return `${Math.floor(minutes / 60)} h`;
+    return `${Math.floor(minutes / (24 * 60))} d`;
+  }
+
+  // The hub's answer, or why there is none. Never an empty page for a failure.
+  async function readStatus(path, rows) {
+    const result = await hub(path);
+    if (result.dropped) return null;
+    if (result.ok && result.body && result.body.source === 'available' && Array.isArray(result.body[rows])) return result.body;
+    if (result.ok && result.body && result.body.source === 'not-configured') return { unavailable: 'not-configured' };
+    if (result.status === 404) return { unavailable: 'This hub is too old to answer. Update the hub.' };
+    return { unavailable: result.status === 0 ? 'The hub cannot be reached.' : 'The source is unavailable.' };
+  }
+
+  async function refreshLanes() {
+    const answer = await readStatus('/api/device/lanes', 'orders');
+    if (answer === null) return;
+    state.lanes = answer;
+    renderAttention();
+    renderWork();
+  }
+
+  async function refreshForge() {
+    const answer = await readStatus('/api/device/forge', 'goals');
+    if (answer === null) return;
+    state.forge = answer;
+    renderWork();
+  }
+
+  function orderTitle(order) {
+    const where = order.repository ? order.repository.split('/').pop() : 'private repository';
+    const number = order.pull_request ? `PR ${order.pull_request}` : order.issue ? `#${order.issue}` : '';
+    return `${order.assignee || 'unassigned'} · ${where} ${number}`.trim();
+  }
+
+  function card(title, ...lines) {
+    const node = element('article', undefined, 'card');
+    node.append(element('strong', title), ...lines.filter(Boolean).map((line) => element('span', line)));
+    return node;
+  }
+
+  function orderCard(order, running) {
+    const held = order.state === 'claimed';
+    return card(
+      orderTitle(order),
+      held ? `${order.kind || 'order'} · ${running.has(order.order_id) ? 'running' : 'claimed'} · held ${ago(order.claimed_at)}`
+        : `${order.kind || 'order'} · ${order.state === 'open' ? 'queued' : order.state} · ${ago(order.updated_at)} ago`,
+    );
+  }
+
+  function runningOrders(page) {
+    const rows = page.attempt_evidence && Array.isArray(page.attempt_evidence.rows) ? page.attempt_evidence.rows : [];
+    return new Set(rows.filter((row) => row.state === 'running' && row.execution_started_at).map((row) => row.order_id));
+  }
+
+  function renderAttention() {
+    const list = $('#attention-list');
+    const page = state.lanes;
+    if (!list || !page) return;
+    list.replaceChildren();
+    if (page.unavailable) {
+      setStatus('#attention-status', `Lane status: ${page.unavailable}`, 'error');
+      return;
+    }
+    const long = page.orders.filter((order) => order.state === 'claimed'
+      && Date.now() - Date.parse(order.claimed_at) > LONG_HELD_MS);
+    const running = runningOrders(page);
+    for (const order of long) list.append(orderCard(order, running));
+    setStatus('#attention-status', long.length ? 'Held for a long time. It may still be working.' : 'No order has been held for more than 30 minutes.');
+  }
+
+  function showCounts(pairs) {
+    const box = $('#work-counts');
+    box.replaceChildren();
+    for (const [label, value] of pairs) {
+      const cell = element('div');
+      cell.append(element('b', value), document.createTextNode(label));
+      box.append(cell);
+    }
+  }
+
+  function group(list, title, nodes, empty) {
+    list.append(element('p', title, 'group-title'));
+    if (nodes.length) list.append(...nodes);
+    else list.append(element('p', empty, 'muted'));
+  }
+
+  function renderLane(list, page) {
+    const review = state.lane === 'review';
+    const orders = page.orders.filter((order) => (order.kind === 'review') === review);
+    const running = runningOrders(page);
+    const held = orders.filter((order) => order.state === 'claimed');
+    const queued = orders.filter((order) => order.state === 'open' || order.state === 'waiting');
+    const finished = orders.filter((order) => !['claimed', 'open', 'waiting'].includes(order.state));
+    const today = finished.filter((order) => Date.now() - Date.parse(order.updated_at) < 24 * 60 * 60 * 1000);
+    const more = page.truncated ? '+' : '';
+    showCounts([
+      ['Queued', queued.length],
+      ['Held', held.length],
+      ['Done 24h', `${today.filter((order) => order.state === 'done').length}${more}`],
+      ['Dropped 24h', `${today.filter((order) => order.state === 'dropped').length}${more}`],
+    ]);
+    const roster = review ? page.reviewer_roster : page.worker_roster;
+    const busy = new Set(held.map((order) => order.assignee));
+    group(list, 'Held now', held.map((order) => orderCard(order, running)), 'Nothing is held.');
+    group(list, 'Queue', queued.map((order) => orderCard(order, running)), 'Nothing is queued.');
+    group(list, 'Recently finished', finished.slice(0, 10).map((order) => orderCard(order, running)), 'Nothing finished.');
+    const free = roster ? roster.agents.filter((name) => !busy.has(name)) : [];
+    group(list, review ? 'Reviewers with no claim' : 'Workers with no claim',
+      free.length ? [element('p', free.join(', '), 'card')] : [], roster ? 'None.' : 'No roster is configured.');
+    setStatus('#work-status', `Read ${shortTime(page.observed_at)}.`);
+  }
+
+  function renderForge(list, page) {
+    const done = (goal) => ['COMPLETED', 'CANCELLED', 'FAILED'].includes(goal.status);
+    showCounts([
+      ['Open', page.goals.filter((goal) => !done(goal)).length],
+      ['Paused', page.goals.filter((goal) => goal.paused && !done(goal)).length],
+      ['Completed', page.goals.filter((goal) => goal.status === 'COMPLETED').length],
+      ['Failed', page.goals.filter((goal) => goal.status === 'FAILED').length],
+    ]);
+    const nodes = [...page.goals].sort((a, b) => Number(done(a)) - Number(done(b))).map((goal) => {
+      const node = card(
+        goal.title || goal.id || 'Goal',
+        `${goal.paused ? 'PAUSED' : goal.status || 'unknown'} · ${goal.repository || 'unknown repository'} · ${ago(goal.updated_at)} ago`,
+        goal.items === null ? null : `${goal.accepted ?? 0}/${goal.items} items accepted · ${goal.running ?? 0} running · ${goal.blocked ?? 0} blocked`,
+        goal.open_questions ? `${goal.open_questions} open question(s)` : null,
+        goal.reason,
+      );
+      if (goal.items > 0) {
+        const bar = document.createElement('progress');
+        bar.max = goal.items;
+        bar.value = goal.accepted ?? 0;
+        node.append(bar);
+      }
+      return node;
+    });
+    group(list, page.truncated ? 'Goals (newest 20)' : 'Goals', nodes, 'Forge has no goals.');
+    setStatus('#work-status', `Forge ${page.healthy ? 'is healthy' : 'did not pass its health check'} · read ${shortTime(page.observed_at)}.`, page.healthy ? '' : 'error');
+  }
+
+  function renderWork() {
+    const list = $('#work-list');
+    if (!list) return;
+    for (const button of document.querySelectorAll('#work-segments button')) {
+      button.setAttribute('aria-pressed', String(button.dataset.lane === state.lane));
+    }
+    const page = state.lane === 'forge' ? state.forge : state.lanes;
+    list.replaceChildren();
+    $('#work-counts').replaceChildren();
+    if (!page) {
+      setStatus('#work-status', 'Loading…');
+      return;
+    }
+    if (page.unavailable) {
+      setStatus('#work-status', page.unavailable === 'not-configured'
+        ? 'Forge is not configured on this hub (GHUB_FORGE_URL).' : page.unavailable, 'error');
+      return;
+    }
+    if (state.lane === 'forge') renderForge(list, page);
+    else renderLane(list, page);
   }
 
   // ---- rooms (#334) ----------------------------------------------------
@@ -1104,6 +1300,11 @@
     state.roomId = null;
     state.room = null;
     state.roomCommandId = null;
+    state.lanes = null;
+    state.forge = null;
+    state.commands = [];
+    renderCommands();
+    renderWork();
     renderRecipients();
     renderThreads();
     renderMessages();
@@ -1293,6 +1494,11 @@
       state.rooms = [];
       state.roomId = null;
       state.room = null;
+      state.lanes = null;
+      state.forge = null;
+      state.commands = [];
+      renderCommands();
+      renderWork();
       renderPairing();
       renderThreads();
       renderMessages();
@@ -1311,6 +1517,13 @@
     button.addEventListener('click', () => {
       showView(button.dataset.tab);
       void refreshOpenView();
+    });
+  }
+  for (const button of document.querySelectorAll('#work-segments button')) {
+    button.addEventListener('click', () => {
+      state.lane = button.dataset.lane;
+      renderWork();
+      void (state.lane === 'forge' ? refreshForge() : refreshLanes());
     });
   }
   const backButton = $('#nav-back');

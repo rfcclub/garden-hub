@@ -186,9 +186,18 @@ if [ "$mesh_q_poison_rc" -ne 1 ] || ! grep -q "broken" <<<"$mesh_q_poison_out"; 
   echo "$mesh_q_poison_out"; echo "ERROR: poisoned mesh queue rule was not refused" >&2; exit 1
 fi
 
-echo "==> Paired client rules (expect 44 proven)"
+echo "==> Paired client rules (expect 47 proven)"
 client_out="$(gdp-wired check --no-propose tools/ghub-client-rules.ts 2>&1)" || { echo "$client_out"; exit 1; }
-grep -q "44 of 44 stated laws proven" <<<"$client_out" || { echo "$client_out"; echo "ERROR: client rules not proven" >&2; exit 1; }
+grep -q "47 of 47 stated laws proven" <<<"$client_out" || { echo "$client_out"; echo "ERROR: client rules not proven" >&2; exit 1; }
+
+echo "==> Negative control: status read forwarded without a token (expect broken)"
+set +e
+status_broken_out="$(gdp-wired check --no-propose tests/fixtures/gdp/broken-client-status.ts 2>&1)"
+status_broken_rc=$?
+set -e
+if [ "$status_broken_rc" -ne 1 ] || ! grep -q "1 broken" <<<"$status_broken_out"; then
+  echo "$status_broken_out"; echo "ERROR: broken status rule was not refused" >&2; exit 1
+fi
 
 echo "==> Negative control: client rule that exposes a token or forwards management (expect broken)"
 set +e

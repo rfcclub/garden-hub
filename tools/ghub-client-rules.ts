@@ -17,7 +17,8 @@
 //              4 = waiting-issue list (GET /api/device/approvals),
 //              5 = issue approval (POST /api/device/approve) (#265),
 //              6 = attachment upload (POST /api/mail/attachments) (#364),
-//              7 = attachment read (GET /api/mail/attachments/<id>) (#364).
+//              7 = attachment read (GET /api/mail/attachments/<id>) (#364),
+//              8 = lane or Forge status (GET /api/device/lanes, /forge) (#372).
 //   hasToken:  1 = the shell holds a stored, unrevoked device token.
 //   secureTransport: 1 = the hub URL is https or loopback (approvalTransportAllowed).
 //   result:    1 = forward, 0 = refuse.
@@ -33,8 +34,11 @@
 // gdp: law mail_read_needs_token: pathKind != 0 || result == 0 || hasToken >= 1
 // gdp: law mail_send_needs_token: pathKind != 1 || result == 0 || hasToken >= 1
 // gdp: law management_never_forwarded: pathKind != 3 || result == 0
-// gdp: law only_known_routes_forwarded: result != 1 || pathKind <= 7
-// gdp: law get_never_sends: method != 0 || result == 0 || pathKind == 0 || pathKind == 4 || pathKind == 7
+// gdp: law only_known_routes_forwarded: result != 1 || pathKind <= 8
+// gdp: law get_never_sends: method != 0 || result == 0 || pathKind == 0 || pathKind == 4 || pathKind == 7 || pathKind == 8
+// gdp: law status_needs_token: pathKind != 8 || result == 0 || hasToken >= 1
+// gdp: law status_read_is_get: pathKind != 8 || method == 0 || result == 0
+// gdp: law token_status_is_forwarded: pathKind != 8 || method != 0 || hasToken < 1 || result == 1
 // gdp: law post_never_reads: pathKind != 0 || method == 0 || result == 0
 // gdp: law token_needed_for_mail: pathKind > 1 || hasToken >= 1 || result == 0
 // gdp: law approval_needs_token: pathKind < 4 || hasToken >= 1 || result == 0
@@ -55,6 +59,7 @@ export function proxyAllows(method: number, pathKind: number, hasToken: number, 
   if (pathKind === 5) return method === 1 && hasToken >= 1 && secureTransport >= 1 ? 1 : 0
   if (pathKind === 6) return method === 1 && hasToken >= 1 ? 1 : 0
   if (pathKind === 7) return method === 0 && hasToken >= 1 ? 1 : 0
+  if (pathKind === 8) return method === 0 && hasToken >= 1 ? 1 : 0
   return 0
 }
 
