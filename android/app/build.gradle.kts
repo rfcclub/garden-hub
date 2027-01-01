@@ -1,3 +1,7 @@
+import java.time.ZoneOffset
+import java.time.ZonedDateTime
+import java.time.format.DateTimeFormatter
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
@@ -20,8 +24,9 @@ val configuredVersionCode = System.getenv("ANDROID_VERSION_CODE")?.takeIf { it.i
 val configuredVersionName = System.getenv("ANDROID_VERSION_NAME")?.takeIf { it.isNotBlank() } ?: "0.1.0"
 
 // Every debug build names itself, so the build on a phone can be told apart.
-val debugBuildTime: String = java.time.ZonedDateTime.now(java.time.ZoneOffset.UTC)
-    .format(java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm'Z'"))
+// Imported above: inside a Gradle script a bare `java` names the Java extension.
+val debugBuildTime: String = ZonedDateTime.now(ZoneOffset.UTC)
+    .format(DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm'Z'"))
 val debugBuildCommit = System.getenv("GITHUB_SHA")?.take(7) ?: "local"
 
 android {
