@@ -1,0 +1,51 @@
+name: codeql-analyse
+description: Analyse one language, gate on the finding count, and upload alerts outside pull requests.
+
+inputs:
+  language:
+    description: CodeQL language
+    required: true
+  build-mode:
+    description: CodeQL build mode (none or manual)
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
+      if: inputs.build-mode == 'manual'
+      with:
+        distribution: temurin
+        java-version: "17"
+    # A Kotlin pull request run in diff-informed mode reported a finding that the
+    # full analysis of the same code does not. Analyse the whole code for Kotlin
+    # only; nothing is excluded or suppressed.
+    - name: Analyse the whole Kotlin code on pull requests
+      if: inputs.language == 'java-kotlin'
+      shell: bash
+      run: echo "CODEQL_ACTION_DIFF_INFORMED_QUERIES=false" >> "$GITHUB_ENV"
+    - uses: github/codeql-action/init@107d1bed955603d0450c957e04541fd3660ec063 # v3
+      with:
+        languages: ${{ inputs.language }}
+        build-mode: ${{ inputs.build-mode }}
+    - name: Build the Android app under CodeQL
+      if: inputs.build-mode == 'manual'
+      shell: bash
+      working-directory: android
+      run: ./gradlew --no-daemon --no-build-cache assembleDebug
+    - uses: github/codeql-action/analyze@107d1bed955603d0450c957e04541fd3660ec063 # v3
+      with:
+        category: /language:${{ inputs.language }}
+        upload: never
+        output: sarif-results
+    - name: Gate on the finding count (count only)
+      # A pull request is analysed on its own lines, so any finding fails it.
+      # Default-branch and scheduled runs report the total; alerts hold the details.
+      shell: bash
+      run: node tools/security-gate.mjs sarif sarif-results ${{ github.event_name != 'pull_request' && '--report' || '' }}
+    - name: Upload alerts to code scanning (default branch and schedule only)
+      if: github.event_name != 'pull_request' && always()
+      uses: github/codeql-action/upload-sarif@107d1bed955603d0450c957e04541fd3660ec063 # v3
+      with:
+        sarif_file: sarif-results
+        category: /language:${{ inputs.language }}

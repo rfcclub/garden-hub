@@ -43,14 +43,16 @@ jobs:
           npm audit --package-lock-only --json > audit.json 2>/dev/null || true
           node "$GITHUB_WORKSPACE/tools/security-gate.mjs" npm-audit audit.json --expect-findings
 
+  # CodeQL runs as two jobs with the same steps so that a pull request run never
+  # holds a write token. Nothing is passed between them: SARIF stays on the
+  # runner, because an artifact of a public repository can be downloaded.
   codeql:
+    # Pull requests (forks included): read-only, pass/fail and a count only.
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    # Read-only for pull requests (forks included). Alerts are uploaded only
-    # from runs on the default branch and the schedule.
     permissions:
       contents: read
-      security-events: write
     strategy:
       fail-fast: false
       matrix:
@@ -64,40 +66,35 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
-        if: matrix.build-mode == 'manual'
+      - uses: ./.github/actions/codeql-analyse
         with:
-          distribution: temurin
-          java-version: "17"
-      # A Kotlin pull request run in diff-informed mode reported a finding that the
-      # full analysis of the same code does not. Analyse the whole code for Kotlin
-      # only; nothing is excluded or suppressed.
-      - name: Analyse the whole Kotlin code on pull requests
-        if: matrix.language == 'java-kotlin'
-        run: echo "CODEQL_ACTION_DIFF_INFORMED_QUERIES=false" >> "$GITHUB_ENV"
-      - uses: github/codeql-action/init@107d1bed955603d0450c957e04541fd3660ec063 # v3
-        with:
-          languages: ${{ matrix.language }}
+          language: ${{ matrix.language }}
           build-mode: ${{ matrix.build-mode }}
-      - name: Build the Android app under CodeQL
-        if: matrix.build-mode == 'manual'
-        working-directory: android
-        run: ./gradlew --no-daemon --no-build-cache assembleDebug
-      - uses: github/codeql-action/analyze@107d1bed955603d0450c957e04541fd3660ec063 # v3
+
+  codeql-default:
+    # Default branch and schedule: the only CodeQL job that may upload alerts.
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      security-events: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - language: javascript-typescript
+            build-mode: none
+          - language: java-kotlin
+            build-mode: manual
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          category: /language:${{ matrix.language }}
-          upload: never
-          output: sarif-results
-      - name: Gate on the finding count (count only)
-        # A pull request is analysed on its own lines, so any finding fails it.
-        # Default-branch and scheduled runs report the total; alerts hold the details.
-        run: node tools/security-gate.mjs sarif sarif-results ${{ github.event_name != 'pull_request' && '--report' || '' }}
-      - name: Upload alerts to code scanning (default branch and schedule only)
-        if: github.event_name != 'pull_request' && always()
-        uses: github/codeql-action/upload-sarif@107d1bed955603d0450c957e04541fd3660ec063 # v3
+          persist-credentials: false
+      - uses: ./.github/actions/codeql-analyse
         with:
-          sarif_file: sarif-results
-          category: /language:${{ matrix.language }}
+          language: ${{ matrix.language }}
+          build-mode: ${{ matrix.build-mode }}
 
   codeql-control:
     # Negative control: a sample made at run time with a known defect must fail the gate.
