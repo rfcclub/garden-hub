@@ -223,3 +223,54 @@ export function fanoutTargetAction(recorded: number, sameMessage: number, sent: 
   if (sameAddress < 1) return 2
   return 1
 }
+
+// activityPollAllowed: may the page ask the hub for live map activity now? The
+// page mirrors this function (clients/shared/client.js) and uses it both to
+// run the map and to send each poll.
+//   paired:      1 = this device holds a pairing.
+//   mapShown:    1 = the map is the screen on display.
+//   visible:     1 = the page is visible, not hidden or in the background.
+//   busy:        1 = a poll is still in flight.
+//   coolingDown: 1 = the hub refused the route a short while ago.
+//   result:      1 = poll, 0 = do nothing.
+// gdp: law unpaired_never_polls: paired >= 1 || result == 0
+// gdp: law other_screen_never_polls: mapShown >= 1 || result == 0
+// gdp: law hidden_page_never_polls: visible >= 1 || result == 0
+// gdp: law polls_never_overlap: busy < 1 || result == 0
+// gdp: law refused_route_rests: coolingDown < 1 || result == 0
+// gdp: law shown_map_polls: paired < 1 || mapShown < 1 || visible < 1 || busy >= 1 || coolingDown >= 1 || result == 1
+export function activityPollAllowed(paired: number, mapShown: number, visible: number, busy: number, coolingDown: number): number {
+  if (paired < 1) return 0
+  if (mapShown < 1) return 0
+  if (visible < 1) return 0
+  if (busy >= 1) return 0
+  if (coolingDown >= 1) return 0
+  return 1
+}
+
+// linkAlive: is a link on the map still drawn? clients/shared/map.js mirrors it.
+//   age:    milliseconds since the last message in that direction.
+//   ttl:    how long a link lasts.
+//   result: 1 = draw it, 0 = remove it.
+// gdp: law expired_link_removed: age < ttl || result == 0
+// gdp: law fresh_link_kept: age >= ttl || result == 1
+export function linkAlive(age: number, ttl: number): number {
+  if (age >= ttl) return 0
+  return 1
+}
+
+// defaultPinApplies: may the page pin an agent on its own? The page mirrors it.
+//   chosen:  1 = the user has pinned or unpinned something before.
+//   pinned:  1 = some agent is pinned already.
+//   written: how many messages the user wrote to the agent written to most.
+//   result:  1 = pin that agent, 0 = leave the list alone.
+// gdp: law user_choice_never_overridden: chosen < 1 || result == 0
+// gdp: law existing_pin_kept: pinned < 1 || result == 0
+// gdp: law unwritten_agent_never_pinned: written >= 1 || result == 0
+// gdp: law first_pin_applied: chosen >= 1 || pinned >= 1 || written < 1 || result == 1
+export function defaultPinApplies(chosen: number, pinned: number, written: number): number {
+  if (chosen >= 1) return 0
+  if (pinned >= 1) return 0
+  if (written < 1) return 0
+  return 1
+}
