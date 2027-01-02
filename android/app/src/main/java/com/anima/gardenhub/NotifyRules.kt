@@ -6,20 +6,23 @@ package com.anima.gardenhub
  * for one: `notifyDecision`, `cursorNext` and `summaryCollapsed`.
  */
 object NotifyRules {
-    // A Mesh id is <agent>-<harness>-<8 hex>@<host>; a notification names the
-    // agent and the harness only. Same patterns as tools/ghub-notify-poll.mjs.
+    // A Mesh id is <agent>-<harness>-<8 hex>@<host>, or <agent>@<harness> for a
+    // static endpoint; a notification names the agent and the harness only. Same
+    // patterns as tools/ghub-notify-poll.mjs.
     private val MESH_ID_IN_TEXT = Regex("""[A-Za-z0-9_][A-Za-z0-9._-]*?-[a-z0-9]+-[0-9a-f]{8}@[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*""")
-    private val MESH_PEER = Regex("""^(.+?)-([a-z0-9]+(?:-code|-cli)?)-[0-9a-f]{8}@[^@]+$""")
+    private val MESH_PEER = Regex("""^(.+?)-(claude-code|claude-cli|codex-cli|gemini-cli|oh-my-pi|mcp-bridge|[a-z0-9]+(?:-code|-cli)?)-[0-9a-f]{8}@[^@]+$""")
     private val TWIN_PEER = Regex("""^(.+)-(\1)-[0-9a-f]{8}@([^@]+)$""")
+    private val STATIC_ID_IN_TEXT = Regex("""(?<![A-Za-z0-9._%+-])[A-Za-z0-9_][A-Za-z0-9._-]*@(?:claude-code|claude-cli|claude|codex-cli|codex|openclaw|anima|hermes|opencode|goose|agy|gemini-cli|gemini|oh-my-pi|pi|reasonix|mcp-bridge)(?![A-Za-z0-9_-]|\.[A-Za-z0-9])""")
 
-    fun withoutMeshIds(text: String): String = MESH_ID_IN_TEXT.replace(text) { found ->
-        val parts = TWIN_PEER.find(found.value) ?: MESH_PEER.find(found.value)
-        if (parts == null) {
-            found.value.substringBefore('@')
-        } else {
-            val agent = parts.groupValues[1]
-            val harness = parts.groupValues[2]
-            "${agent.replaceFirstChar { it.uppercase() }} ($harness)"
+    private fun named(agent: String, harness: String) = "${agent.replaceFirstChar { it.uppercase() }} ($harness)"
+
+    fun withoutMeshIds(text: String): String {
+        val live = MESH_ID_IN_TEXT.replace(text) { found ->
+            val parts = TWIN_PEER.find(found.value) ?: MESH_PEER.find(found.value)
+            if (parts == null) found.value.substringBefore('@') else named(parts.groupValues[1], parts.groupValues[2])
+        }
+        return STATIC_ID_IN_TEXT.replace(live) { found ->
+            named(found.value.substringBefore('@'), found.value.substringAfter('@'))
         }
     }
 

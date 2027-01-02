@@ -112,17 +112,22 @@ export function planPoll({ cursor, latest, muted, enabled, paired }) {
   return { notify: fresh, summary: summaryCollapsed(fresh.length) === 1, cursor: next };
 }
 
-// A Mesh id is <agent>-<harness>-<8 hex>@<host>; a notification names the agent
-// and the harness only.
+// A Mesh id is <agent>-<harness>-<8 hex>@<host>, or <agent>@<harness> for a
+// static endpoint; a notification names the agent and the harness only.
 const MESH_ID_IN_TEXT = /[A-Za-z0-9_][A-Za-z0-9._-]*?-[a-z0-9]+-[0-9a-f]{8}@[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*/g;
-const MESH_PEER = /^(.+?)-([a-z0-9]+(?:-code|-cli)?)-[0-9a-f]{8}@[^@]+$/;
+const MESH_PEER = /^(.+?)-(claude-code|claude-cli|codex-cli|gemini-cli|oh-my-pi|mcp-bridge|[a-z0-9]+(?:-code|-cli)?)-[0-9a-f]{8}@[^@]+$/;
 const TWIN_PEER = /^(.+)-(\1)-[0-9a-f]{8}@([^@]+)$/;
+const STATIC_ID_IN_TEXT = /(?<![A-Za-z0-9._%+-])[A-Za-z0-9_][A-Za-z0-9._-]*@(?:claude-code|claude-cli|claude|codex-cli|codex|openclaw|anima|hermes|opencode|goose|agy|gemini-cli|gemini|oh-my-pi|pi|reasonix|mcp-bridge)(?![A-Za-z0-9_-]|\.[A-Za-z0-9])/g;
+
+const named = (agent, harness) => `${agent.charAt(0).toUpperCase()}${agent.slice(1)} (${harness})`;
 
 export function withoutMeshIds(text) {
-  return String(text).replace(MESH_ID_IN_TEXT, (id) => {
-    const [, agent, harness] = TWIN_PEER.exec(id) ?? MESH_PEER.exec(id);
-    return `${agent.charAt(0).toUpperCase()}${agent.slice(1)} (${harness})`;
-  });
+  return String(text)
+    .replace(MESH_ID_IN_TEXT, (id) => {
+      const [, agent, harness] = TWIN_PEER.exec(id) ?? MESH_PEER.exec(id);
+      return named(agent, harness);
+    })
+    .replace(STATIC_ID_IN_TEXT, (id) => named(...id.split('@')));
 }
 
 /** What the owner sees for a notification: a generic line unless text is allowed. */

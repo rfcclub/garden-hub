@@ -16,6 +16,8 @@ class NotifyRulesTest {
         assertEquals("Alpha (claude)", NotifyRules.withoutMeshIds("alpha-claude-1111aaaa${at}host-a"))
         assertEquals("from Beta (claude-code).", NotifyRules.withoutMeshIds("from beta-claude-code-2222bbbb${at}host-a."))
         assertEquals("codex", NotifyRules.withoutMeshIds("codex"))
+        assertEquals("ask Beta (openclaw).", NotifyRules.withoutMeshIds("ask beta${at}openclaw."))
+        assertEquals("beta${at}hermes.example", NotifyRules.withoutMeshIds("beta${at}hermes.example"))
     }
 
     private class MemoryPrefs(
