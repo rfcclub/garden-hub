@@ -15,6 +15,7 @@
       <h1 id="appbar-title"></h1>
       <span id="connection" role="status" aria-live="polite">Checking hub…</span>
     </div>
+    <button type="button" id="pin-agent" aria-pressed="false" hidden>&#128204;</button>
     <button type="button" id="mute-thread" hidden>Mute this conversation</button>
   </header>
 
@@ -46,6 +47,15 @@
     </section>
 
     <section id="chat" aria-label="Colony chat" hidden>
+      <div class="view" data-name="map">
+        <p id="map-note" class="status muted page-status" role="status" aria-live="polite" hidden></p>
+        <div class="map-stage">
+          <svg id="map-canvas" role="group" aria-label="Agents and who is sending to whom"></svg>
+          <p id="map-label" role="status" aria-live="polite" hidden></p>
+        </div>
+        <ul id="map-recent" class="map-recent" aria-label="Recent exchanges"></ul>
+      </div>
+
       <div class="view" data-name="chats">
         <p id="threads-status" class="status muted" role="status" aria-live="polite">Loading threads…</p>
         <div id="threads" class="list"></div>
@@ -198,12 +208,14 @@
   </main>
 
   <nav id="tabs" aria-label="Sections">
+    <button type="button" data-tab="map"><span aria-hidden="true">&#127757;</span>Map</button>
     <button type="button" data-tab="needs"><span aria-hidden="true">&#128276;</span>Needs you</button>
     <button type="button" data-tab="chats"><span aria-hidden="true">&#128172;</span>Chats</button>
     <button type="button" data-tab="rooms"><span aria-hidden="true">&#128101;</span>Rooms</button>
     <button type="button" data-tab="work"><span aria-hidden="true">&#128736;&#65039;</span>Work</button>
     <button type="button" data-tab="settings"><span aria-hidden="true">&#9881;&#65039;</span>Settings</button>
   </nav>
+  <script src="/map.js" defer></script>
   <script src="/client.js" defer></script>
 </body>
 </html>

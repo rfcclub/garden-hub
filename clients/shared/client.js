@@ -24,6 +24,24 @@
     moreThreads: false,
     // The conversation on screen: one agent and all of its threads.
     chat: null,
+    // The name the hub gives the person using this device.
+    actor: 'owner',
+    // Which rows of the chat list are folded open or shut by a tap.
+    fold: new Map(),
+    // The default pin is counted once, not at every list refresh.
+    pinCounted: false,
+    // The live map: null until the hub has answered, then whether it reports
+    // live links; the agents it says are online; the ids it has named.
+    liveLinks: null,
+    liveAgents: new Set(),
+    liveIds: new Set(),
+    activityCursor: null,
+    activityRetryAt: 0,
+    activityFailed: false,
+    activityBusy: false,
+    activityTimer: null,
+    // The latest message id of each thread, to tell new mail from old.
+    mail: null,
     unavailableStates: [],
     composeCommandId: null,
     // Bumped when the hub address changes; a reply that began under an older
@@ -61,6 +79,15 @@
   const MESH_PEER = /^(.+?)-([a-z0-9]+(?:-code|-cli)?)-[0-9a-f]{8}@([^@]+)$/;
   // How many of an agent's threads are read for its merged timeline.
   const MAX_CHAT_THREADS = 10;
+  // Any Mesh id inside a longer text.
+  const MESH_ID_IN_TEXT = /[A-Za-z0-9_][A-Za-z0-9._-]*?-[a-z0-9]+-[0-9a-f]{8}@[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*/g;
+  // The agent the hub sends this device's messages as.
+  const HUB_AGENT = 'garden-hub';
+  // The list row that folds the agents that are not pinned.
+  const OTHERS = '\n';
+  const ACTIVITY_MS = 2000;
+  // New mail older than this is listed on the map but draws no link.
+  const FRESH_MS = 60_000;
   // Only these types are ever drawn as an image, and only from a data: URL,
   // which the page's content security policy (img-src 'self' data:) allows.
   const INLINE_IMAGE_TYPES = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp']);
@@ -73,9 +100,105 @@
     'approval-not-granted': 'this device may not approve',
   };
 
+  // Kept on this device only: which agents are pinned, and the last message
+  // seen in each thread.
+  function stored(key, fallback) {
+    try {
+      return JSON.parse(window.localStorage.getItem(key)) ?? fallback;
+    } catch {
+      return fallback;
+    }
+  }
+
+  function store(key, value) {
+    try {
+      if (value === null) window.localStorage.removeItem(key);
+      else window.localStorage.setItem(key, JSON.stringify(value));
+    } catch {
+      // Without storage the choice lasts until the page closes.
+    }
+  }
+
+  const readPins = () => {
+    const value = stored('ghub.pins', null);
+    return value && Array.isArray(value.list) ? { list: value.list, chosen: value.chosen === true } : { list: [], chosen: false };
+  };
+  state.pins = readPins();
+  state.seen = stored('ghub.seen', null);
+
+  const worldMap = window.GhubMap && document.querySelector('#map-canvas')
+    ? window.GhubMap.create({ svg: $('#map-canvas'), recent: $('#map-recent'), label: $('#map-label') })
+    : null;
+
+  // ---- names -----------------------------------------------------------
+  // No Mesh id is ever shown: an agent has a short name and an instance is
+  // named by its harness.
+  function parsePeer(peer) {
+    const text = String(peer ?? '');
+    const match = MESH_PEER.exec(text);
+    const [agent, harness, host] = match ? match.slice(1) : [text, '', ''];
+    return { agent, harness, host, instance: `${harness}@${host}` };
+  }
+
+  const isUser = (agent) => agent === state.actor || agent === HUB_AGENT;
+
+  function agentName(agent) {
+    if (isUser(agent)) return 'You';
+    const at = agent.indexOf('@');
+    const base = at > 0 ? agent.slice(0, at) : agent;
+    return base.charAt(0).toUpperCase() + base.slice(1);
+  }
+
+  const knownPeers = () => [
+    ...state.threads.map((thread) => thread.peer),
+    ...state.recipients.map((entry) => entry.id),
+    ...state.liveIds,
+  ].filter(Boolean).map(parsePeer);
+
+  // "claude", or "claude 2" when one agent has that harness on two hosts.
+  function instanceName({ agent, harness, host }) {
+    if (!harness) return 'direct';
+    const hosts = new Set(knownPeers().filter((peer) => peer.agent === agent && peer.harness === harness).map((peer) => peer.host));
+    hosts.add(host);
+    return hosts.size > 1 ? `${harness} ${[...hosts].sort().indexOf(host) + 1}` : harness;
+  }
+
+  // "Alpha", or "Alpha (claude)" when the agent has more than one instance.
+  function meshName(id) {
+    const peer = parsePeer(id);
+    if (!peer.harness) return agentName(id);
+    const several = knownPeers().some((other) => other.agent === peer.agent && other.instance !== peer.instance);
+    return several ? `${agentName(peer.agent)} (${instanceName(peer)})` : agentName(peer.agent);
+  }
+
+  // Every remote string goes through here before it is shown.
+  const scrub = (text) => String(text).replace(MESH_ID_IN_TEXT, (id) => meshName(id));
+
+  // How a recipient or room member reads: its listed name, else its Mesh name.
+  function peerLabel(id) {
+    const entry = state.recipients.find((item) => item.id === id);
+    if (entry && entry.name && entry.name !== id) return scrub(entry.name);
+    return parsePeer(id).harness ? meshName(id) : scrub(id);
+  }
+
+  // One choice per instance: the id of its newest thread, else the first listed.
+  function pickable(recipients) {
+    const chosen = new Map();
+    for (const entry of recipients) {
+      const peer = parsePeer(entry.id);
+      const key = peer.harness ? `${peer.agent}\n${peer.instance}` : entry.id;
+      const newer = state.threads.find((thread) => {
+        const other = parsePeer(thread.peer);
+        return peer.harness && other.agent === peer.agent && other.instance === peer.instance;
+      });
+      if (!chosen.has(key) || newer?.peer === entry.id) chosen.set(key, entry);
+    }
+    return [...chosen.values()];
+  }
+
   function element(tag, text, className) {
     const node = document.createElement(tag);
-    if (text !== undefined && text !== null) node.textContent = String(text);
+    if (text !== undefined && text !== null) node.textContent = scrub(text);
     if (className) node.className = className;
     return node;
   }
@@ -83,7 +206,7 @@
   function setStatus(selector, text, kind = '') {
     const node = $(selector);
     if (!node) return;
-    node.textContent = text;
+    node.textContent = scrub(text);
     node.classList.toggle('error', kind === 'error');
   }
 
@@ -270,7 +393,7 @@
     // moment the device is not.
     const view = document.body.dataset.view;
     if (!state.paired && view !== 'pairing') showView('pairing');
-    else if (state.paired && view === 'pairing') showView('needs');
+    else if (state.paired && view === 'pairing') showView('map');
     renderConnection();
   }
 
@@ -278,7 +401,7 @@
   // One screen at a time, like a phone chat app. A screen opened from a list
   // adds a history entry, so the system back button returns to the list.
   const PARENT_VIEW = { thread: 'chats', compose: 'chats', room: 'rooms' };
-  const VIEW_TITLES = { compose: 'New message', needs: 'Needs you', rooms: 'Rooms', work: 'Work', settings: 'Settings' };
+  const VIEW_TITLES = { map: 'Map', compose: 'New message', needs: 'Needs you', rooms: 'Rooms', work: 'Work', settings: 'Settings' };
 
   function showView(name, title) {
     const previous = document.body.dataset.view;
@@ -289,7 +412,7 @@
     }
     document.body.dataset.view = name;
     const heading = $('#appbar-title');
-    if (heading) heading.textContent = title || VIEW_TITLES[name] || '';
+    if (heading) heading.textContent = scrub(title || VIEW_TITLES[name] || '');
     const tab = PARENT_VIEW[name] || name;
     for (const button of document.querySelectorAll('#tabs button')) {
       if (button.dataset.tab === tab) button.setAttribute('aria-current', 'page');
@@ -297,6 +420,8 @@
     }
     const details = $('#hub-details');
     if (details) details.open = name === 'settings';
+    syncMap();
+    if (name === 'chats') void pinDefault();
   }
 
   function goBack() {
@@ -325,21 +450,28 @@
   }
 
   function avatar(name) {
+    const text = scrub(name);
     let sum = 0;
-    for (const char of String(name)) sum = (sum + char.codePointAt(0)) % 6;
-    const node = element('span', Array.from(String(name).replace(/^[@#]/, ''))[0] || '?', `avatar avatar-${sum}`);
+    for (const char of text) sum = (sum + char.codePointAt(0)) % 6;
+    const words = text.replace(/^[@#]/, '').split(/[\s._-]+/).filter(Boolean);
+    const initials = words.slice(0, 2).map((word) => Array.from(word)[0]).join('');
+    const node = element('span', initials || '?', `avatar avatar-${sum}`);
     node.setAttribute('aria-hidden', 'true');
     return node;
   }
 
-  // A list row: round initial, name and time on top, one line of preview below.
-  function listRow(name, preview, time) {
+  // A list row: round initials, name and time on top, one line of preview and
+  // the unread count below.
+  function listRow(name, preview, time, unread = 0) {
     const item = element('button', undefined, 'thread');
     item.type = 'button';
     const main = element('span', undefined, 'thread-main');
     const top = element('span', undefined, 'thread-top');
     top.append(element('span', name, 'thread-peer'), element('span', time, 'thread-time'));
-    main.append(top, element('small', preview));
+    const bottom = element('span', undefined, 'thread-bottom');
+    bottom.append(element('small', preview));
+    if (unread > 0) bottom.append(element('span', unread > 99 ? '99+' : unread, 'unread'));
+    main.append(top, bottom);
     item.append(avatar(name), main);
     return item;
   }
@@ -361,8 +493,8 @@
     if (select) {
       const previous = select.value;
       select.replaceChildren();
-      for (const entry of state.recipients) {
-        const option = element('option', entry.name || entry.id);
+      for (const entry of pickable(state.recipients)) {
+        const option = element('option', peerLabel(entry.id));
         option.value = entry.id;
         select.append(option);
       }
@@ -371,7 +503,7 @@
     const groupList = $('#group-list');
     if (groupList) {
       groupList.replaceChildren();
-      for (const entry of state.recipients) {
+      for (const entry of pickable(state.recipients)) {
         const label = element('label', undefined, 'group-item');
         const box = document.createElement('input');
         box.type = 'checkbox';
@@ -381,7 +513,7 @@
           if (box.checked) state.group.add(entry.id);
           else state.group.delete(entry.id);
         });
-        label.append(box, element('span', entry.name || entry.id));
+        label.append(box, element('span', peerLabel(entry.id)));
         groupList.append(label);
       }
     }
@@ -391,20 +523,6 @@
   // The hub lists one thread per Mesh id, so one agent appears many times. The
   // page shows one conversation per agent, split into instances (a harness on a
   // host). Anything that is not a Mesh id is its own agent with one instance.
-  function parsePeer(peer) {
-    const text = String(peer ?? '');
-    const match = MESH_PEER.exec(text);
-    const [agent, harness, host] = match ? match.slice(1) : [text, '', ''];
-    return { agent, harness, host, instance: `${harness}@${host}` };
-  }
-
-  // The harness names an instance; the host is added only when two share it.
-  function labelInstances(instances) {
-    for (const entry of instances) {
-      const shared = instances.some((other) => other !== entry && other.harness === entry.harness);
-      entry.label = shared ? `${entry.harness || 'direct'} · ${entry.host}` : entry.harness || 'direct';
-    }
-  }
 
   // Threads arrive newest first, so the first one seen for an instance is its
   // newest, and its peer is the address a message to that instance goes to.
@@ -415,19 +533,18 @@
       const { agent, harness, host, instance } = parsePeer(peer);
       let group = groups.get(agent);
       if (!group) {
-        const name = agent.charAt(0).toUpperCase() + agent.slice(1);
-        group = { key: `agent:${agent}`, agent, name, threads: [], instances: [] };
+        group = { key: `agent:${agent}`, agent, name: agentName(agent), threads: [], instances: [] };
         groups.set(agent, group);
       }
       group.threads.push(thread);
       let entry = group.instances.find((item) => item.key === instance);
       if (!entry) {
-        entry = { key: instance, harness, host, address: peer, threadId: thread.thread_id, latest: thread.latest_message, threadIds: [] };
+        const label = instanceName({ agent, harness, host });
+        entry = { key: instance, harness, host, label, address: peer, threadId: thread.thread_id, latest: thread.latest_message, threadIds: [] };
         group.instances.push(entry);
       }
       entry.threadIds.push(thread.thread_id);
     }
-    for (const group of groups.values()) labelInstances(group.instances);
     return [...groups.values()];
   }
 
@@ -435,7 +552,7 @@
   // and who it is with is not known.
   function loneThread(threadId) {
     return {
-      key: `thread:${threadId}`, agent: null, name: threadId, threads: [{ thread_id: threadId }],
+      key: `thread:${threadId}`, agent: null, name: 'Conversation', threads: [{ thread_id: threadId }],
       instances: [{ key: '@', harness: '', host: '', label: 'direct', address: null, threadId, threadIds: [threadId] }],
     };
   }
@@ -447,6 +564,83 @@
     return one ? [one] : chat.group.instances;
   }
 
+  const textOf = (message) => (typeof message?.body === 'string' ? message.body.replace(ATTACHMENT_MARKER, '').trim().slice(0, 80) : '');
+  const timeOf = (message) => shortTime(message?.created_at || message?.at);
+  const fromAgent = (agent, message) => parsePeer(message.from).agent === agent;
+
+  // Online by the hub's live answer when it gives one, else by the recipient
+  // list; null when neither says.
+  function onlineOf(agent) {
+    if (state.liveLinks === true) return state.liveAgents.has(agent);
+    const known = state.recipients.filter((entry) => parsePeer(entry.id).agent === agent).map((entry) => entry.online);
+    if (known.includes(true)) return true;
+    return known.includes(false) ? false : null;
+  }
+
+  // Messages from the agent since the last one seen in each thread.
+  function unreadIn(group, threads = group.threads) {
+    let total = 0;
+    for (const thread of threads) {
+      const message = thread.latest_message;
+      if (!message || !state.seen || !fromAgent(group.agent, message)) continue;
+      const seen = state.seen[thread.thread_id];
+      if (!seen) total += thread.message_count || 1;
+      else if (seen.id !== message.id) total += Math.max(1, (thread.message_count || 0) - (seen.count || 0));
+    }
+    return total;
+  }
+
+  function markSeen(threads) {
+    state.seen ??= {};
+    for (const thread of threads) {
+      const id = thread.latest_message?.id;
+      if (id) state.seen[thread.thread_id] = { id, count: thread.message_count || 0 };
+    }
+    store('ghub.seen', state.seen);
+  }
+
+  function foldRow(row, key, open) {
+    row.setAttribute('aria-expanded', String(open));
+    row.addEventListener('click', () => {
+      state.fold.set(key, !open);
+      renderThreads();
+    });
+  }
+
+  // An instance, or every instance, of an expanded agent.
+  function sessionRow(group, entry) {
+    const row = element('button', undefined, 'session');
+    row.type = 'button';
+    const threads = entry ? group.threads.filter((thread) => entry.threadIds.includes(thread.thread_id)) : group.threads;
+    const unread = entry ? unreadIn(group, threads) : 0;
+    row.append(element('span', entry ? entry.label : 'All sessions', 'session-name'));
+    if (unread > 0) row.append(element('span', unread > 99 ? '99+' : unread, 'unread'));
+    if (entry) row.append(element('span', timeOf(threads[0]?.latest_message), 'thread-time'));
+    row.addEventListener('click', () => { void openChat(group, { filter: entry ? entry.key : null }); });
+    return row;
+  }
+
+  // One row per agent. With several instances it opens like an accordion,
+  // otherwise it opens the chat.
+  function agentRows(group) {
+    const split = group.instances.length > 1;
+    const open = split && (state.fold.get(group.agent) ?? state.pins.list.includes(group.agent));
+    const message = group.threads[0].latest_message;
+    const harness = split ? group.instances[0].harness : '';
+    const latest = textOf(message);
+    const row = listRow(group.name, latest && harness ? `${harness}: ${latest}` : latest, timeOf(message), unreadIn(group));
+    if (onlineOf(group.agent) === true) row.querySelector('.avatar').classList.add('online');
+    if (state.chat && state.chat.group.key === group.key) row.setAttribute('aria-current', 'true');
+    // A long press pins or unpins.
+    row.addEventListener('contextmenu', (event) => {
+      event.preventDefault();
+      togglePin(group.agent);
+    });
+    if (split) foldRow(row, group.agent, open);
+    else row.addEventListener('click', () => { void openChat(group, { filter: null }); });
+    return open ? [row, sessionRow(group, null), ...group.instances.map((entry) => sessionRow(group, entry))] : [row];
+  }
+
   function renderThreads() {
     const list = $('#threads');
     if (!list) return;
@@ -455,18 +649,67 @@
       list.append(element('p', 'No conversations yet.', 'muted'));
       return;
     }
-    for (const group of agentGroups()) {
-      const message = group.threads[0].latest_message || {};
-      const latest = typeof message.body === 'string' ? message.body.replace(ATTACHMENT_MARKER, '').trim().slice(0, 80) : '';
-      const harness = group.instances[0].harness;
-      const item = listRow(group.name, latest && harness ? `${harness}: ${latest}` : latest, shortTime(message.created_at || message.at));
-      if (group.instances.length > 1) {
-        item.querySelector('.thread-peer').after(element('span', `${group.instances.length} sessions`, 'thread-sessions'));
-      }
-      if (state.chat && state.chat.group.key === group.key) item.setAttribute('aria-current', 'true');
-      item.addEventListener('click', () => { void openChat(group); });
-      list.append(item);
+    const groups = agentGroups();
+    const pinned = groups.filter((group) => state.pins.list.includes(group.agent));
+    const others = groups.filter((group) => !pinned.includes(group));
+    for (const group of pinned) list.append(...agentRows(group));
+    // With nothing pinned there is nothing to fold the rest under.
+    if (pinned.length > 0 && others.length > 0) {
+      const open = state.fold.get(OTHERS) ?? false;
+      const unread = others.reduce((sum, group) => sum + unreadIn(group), 0);
+      const row = listRow('Other agents', others.map((group) => group.name).join(', '), '', unread);
+      row.classList.add('others');
+      foldRow(row, OTHERS, open);
+      list.append(row);
+      if (!open) return;
     }
+    for (const group of others) list.append(...agentRows(group));
+  }
+
+  function togglePin(agent) {
+    const list = state.pins.list.includes(agent) ? state.pins.list.filter((name) => name !== agent) : [...state.pins.list, agent];
+    state.pins = { list, chosen: true };
+    store('ghub.pins', state.pins);
+    state.fold.delete(agent);
+    renderThreads();
+    renderPin();
+  }
+
+  function renderPin() {
+    const button = $('#pin-agent');
+    if (!button) return;
+    const agent = state.chat?.group.agent ?? null;
+    button.hidden = agent === null;
+    if (agent === null) return;
+    const pinned = state.pins.list.includes(agent);
+    button.setAttribute('aria-pressed', String(pinned));
+    button.setAttribute('aria-label', pinned ? 'Unpin this agent' : 'Pin this agent');
+    button.title = button.getAttribute('aria-label');
+  }
+
+  // Until the user pins or unpins, the agent they have written to most is
+  // pinned. Counted once, from the threads the hub lists.
+  // Mirrors defaultPinApplies in tools/ghub-client-rules.ts.
+  function defaultPinApplies(chosen, pinned, written) {
+    return chosen >= 1 || pinned >= 1 || written < 1 ? 0 : 1;
+  }
+
+  async function pinDefault() {
+    if (state.pinCounted || !state.paired || state.pins.chosen || state.pins.list.length > 0) return;
+    const groups = agentGroups();
+    if (groups.length < 2) return;
+    state.pinCounted = true;
+    const counts = await Promise.all(groups.map(async (group) => {
+      const histories = await Promise.all(group.threads.map((thread) => hub(`/api/mail/threads/${encodeURIComponent(thread.thread_id)}`)));
+      const written = histories.flatMap((history) => history.body?.messages ?? []).filter((message) => !fromAgent(group.agent, message));
+      return { agent: group.agent, count: written.length };
+    }));
+    const most = counts.sort((a, b) => b.count - a.count)[0];
+    if (!state.paired || !defaultPinApplies(Number(state.pins.chosen), Number(state.pins.list.length > 0), most.count)) return;
+    state.pins = { list: [most.agent], chosen: false };
+    store('ghub.pins', state.pins);
+    renderThreads();
+    renderPin();
   }
 
   // ---- one agent's conversation ----------------------------------------
@@ -530,6 +773,7 @@
     if (threadId) chat.pinned = threadId;
     renderMessages();
     renderComposer();
+    renderPin();
     return loadChat(chat);
   }
 
@@ -562,8 +806,16 @@
     renderHistoryNote(chat, ids.length, loaded);
     const replyForm = $('#reply-form');
     if (replyForm) replyForm.hidden = false;
+    seeChat(chat);
     renderThreads();
     renderMute();
+  }
+
+  // What is on screen has been read.
+  function seeChat(chat) {
+    if (document.body.dataset.view !== 'thread' || document.visibilityState === 'hidden') return;
+    const entry = instanceOf(chat, chat.filter);
+    markSeen(entry ? chat.group.threads.filter((thread) => entry.threadIds.includes(thread.thread_id)) : chat.group.threads);
   }
 
   // What the timeline on screen leaves out.
@@ -595,6 +847,8 @@
           chat.target = entry.key;
           renderMessages();
           renderComposer();
+          seeChat(chat);
+          renderThreads();
         });
         chips.append(button);
       }
@@ -613,7 +867,7 @@
     }
     const recipients = $('#reply-recipients');
     if (recipients) {
-      recipients.textContent = split ? `Recipients: ${targetsOf(chat).map((entry) => `${entry.label} (${entry.address})`).join(', ')}` : '';
+      recipients.textContent = split ? `Recipients: ${targetsOf(chat).map((entry) => entry.label).join(', ')}` : '';
       recipients.hidden = !split;
     }
     renderResults();
@@ -678,7 +932,7 @@
       return;
     }
     image.remove();
-    note.textContent = `${name} (${result.ok ? 'not an image' : attachmentFailure(result)})`;
+    note.textContent = scrub(`${name} (${result.ok ? 'not an image' : attachmentFailure(result)})`);
   }
 
   async function downloadAttachment(note, name, id) {
@@ -686,7 +940,7 @@
     const result = await fetchAttachment(id);
     if (result.dropped) return;
     if (!result.ok) {
-      note.textContent = `${name} (${attachmentFailure(result)})`;
+      note.textContent = scrub(`${name} (${attachmentFailure(result)})`);
       return;
     }
     const link = document.createElement('a');
@@ -706,11 +960,11 @@
       const box = element('div', undefined, 'attachment');
       const note = element('span', undefined, 'muted');
       if (file.expired === true) {
-        note.textContent = `${name} (expired)`;
+        note.textContent = scrub(`${name} (expired)`);
         box.append(note);
       } else if (INLINE_IMAGE_TYPES.has(file.type)) {
         const image = document.createElement('img');
-        image.alt = name;
+        image.alt = scrub(name);
         image.className = 'attachment-image';
         box.append(image, note);
         void showAttachmentImage(image, note, name, file.id);
@@ -736,7 +990,7 @@
     const list = $(`#${kind}-files`);
     const clear = $(`#${kind}-files-clear`);
     const files = state.attach[kind];
-    if (list) list.textContent = files.map((file) => file.name).join(', ');
+    if (list) list.textContent = scrub(files.map((file) => file.name).join(', '));
     if (clear) clear.hidden = files.length === 0;
   }
 
@@ -1040,8 +1294,10 @@
     const recipients = await hub('/api/mail/recipients');
     if (recipients.ok && recipients.body && Array.isArray(recipients.body.recipients)) {
       state.recipients = recipients.body.recipients;
+      if (typeof recipients.body.actor === 'string') state.actor = recipients.body.actor;
       if (Array.isArray(recipients.body.unavailable_states)) state.unavailableStates = recipients.body.unavailable_states;
       renderRecipients();
+      syncPlanets();
     }
     await refreshThreads();
     if (state.paired) await refreshLanes();
@@ -1054,8 +1310,13 @@
     if (threads.ok && threads.body && Array.isArray(threads.body.threads)) {
       state.threads = threads.body.threads;
       state.moreThreads = Boolean(threads.body.next);
+      if (typeof threads.body.actor === 'string') state.actor = threads.body.actor;
+      // On the first read of a new device nothing counts as unread.
+      if (state.seen === null) markSeen(state.threads);
       syncChat();
+      noteMail();
       renderThreads();
+      if (document.body.dataset.view === 'chats') void pinDefault();
       setStatus('#threads-status', state.threads.length ? `${state.threads.length} thread(s).` : 'No conversations yet.');
     }
   }
@@ -1065,6 +1326,8 @@
     if (!state.paired || document.visibilityState !== 'visible') return;
     const view = document.body.dataset.view;
     if (view === 'chats') await refreshThreads();
+    // Without live links the map still shows this device's own mail.
+    else if (view === 'map') { if (state.liveLinks !== true) await refreshThreads(); }
     else if (view === 'rooms') await refreshRooms();
     else if (view === 'needs') await refreshLanes();
     else if (view === 'work') await (state.lane === 'forge' ? refreshForge() : refreshLanes());
@@ -1074,6 +1337,143 @@
       await refreshThreads();
       if (state.chat === chat) await loadChat(chat, { poll: true });
     }
+  }
+
+  // ---- the live map ----------------------------------------------------
+  // The map is view-only. It draws what the hub reports sent, metadata only,
+  // and this device's own mail.
+  const planetOf = (agent) => (isUser(agent) ? window.GhubMap.YOU : agent);
+
+  function syncPlanets() {
+    if (!worldMap) return;
+    const agents = new Set(knownPeers().map((peer) => peer.agent).filter((agent) => agent && !agent.startsWith('@') && !isUser(agent)));
+    worldMap.setAgents([...agents].map((agent) => ({ key: agent, name: agentName(agent), online: onlineOf(agent) })));
+  }
+
+  // The latest message of a thread, when it is new to this page.
+  function noteMail() {
+    if (!worldMap) return;
+    syncPlanets();
+    const first = state.mail === null;
+    state.mail ??= new Map();
+    for (const thread of state.threads) {
+      const message = thread.latest_message;
+      if (!message?.id || state.mail.get(thread.thread_id) === message.id) continue;
+      state.mail.set(thread.thread_id, message.id);
+      const at = Date.parse(message.created_at || message.at);
+      if (!Number.isFinite(at)) continue;
+      const { agent } = parsePeer(thread.peer || thread.thread_id);
+      const [from, to] = fromAgent(agent, message) ? [agent, state.actor] : [state.actor, agent];
+      const age = Date.now() - at;
+      worldMap.traffic(planetOf(from), planetOf(to), {
+        at: Math.min(at, Date.now()), link: age < (first ? window.GhubMap.LINK_TTL_MS : FRESH_MS),
+      });
+    }
+  }
+
+  // This device just sent: drawn at once, before the hub reports it.
+  function sentTo(ids) {
+    if (!worldMap) return;
+    for (const id of ids) {
+      if (typeof id !== 'string' || id.startsWith('@')) continue;
+      worldMap.traffic(window.GhubMap.YOU, planetOf(parsePeer(id).agent));
+    }
+  }
+
+  function renderMapNote() {
+    const note = $('#map-note');
+    if (!note) return;
+    const text = state.activityFailed ? 'Cannot read the hub. Retrying.'
+      : state.liveLinks === false ? 'Live links are unavailable on this hub. Showing your own messages.' : '';
+    note.textContent = text;
+    note.hidden = text === '';
+  }
+
+  function applyActivity(body, first) {
+    state.liveLinks = true;
+    state.activityCursor = typeof body.cursor === 'string' ? body.cursor : null;
+    const ids = (rows) => rows.filter((id) => typeof id === 'string' && id !== '');
+    state.liveAgents = new Set(ids(body.agents.filter((row) => row?.online === true).map((row) => row.id)).map((id) => parsePeer(id).agent));
+    const events = body.events.filter((row) => typeof row?.from === 'string' && typeof row.to === 'string');
+    for (const id of ids([...body.agents.map((row) => row?.id), ...events.flatMap((row) => [row.from, row.to])])) state.liveIds.add(id);
+    syncPlanets();
+    for (const event of events) {
+      const at = Math.min(Date.parse(event.at) || Date.now(), Date.now());
+      worldMap.traffic(planetOf(parsePeer(event.from).agent), planetOf(parsePeer(event.to).agent), {
+        at, link: Date.now() - at < (first ? window.GhubMap.LINK_TTL_MS : FRESH_MS),
+      });
+    }
+  }
+
+  // Mirrors activityPollAllowed in tools/ghub-client-rules.ts.
+  function activityPollAllowed(paired, mapShown, visible, busy, coolingDown) {
+    return paired < 1 || mapShown < 1 || visible < 1 || busy >= 1 || coolingDown >= 1 ? 0 : 1;
+  }
+
+  // The same rule runs the animation and sends each poll.
+  const mayPoll = (busy, coolingDown) => worldMap !== null && activityPollAllowed(
+    Number(state.paired), Number(document.body.dataset.view === 'map'), Number(document.visibilityState === 'visible'),
+    Number(busy), Number(coolingDown),
+  ) === 1;
+  const mapVisible = () => mayPoll(false, false);
+
+  async function pollActivity() {
+    if (!mayPoll(state.activityBusy, Date.now() < state.activityRetryAt)) return;
+    state.activityBusy = true;
+    try {
+      const first = state.activityCursor === null;
+      const since = first ? '' : `?since=${encodeURIComponent(state.activityCursor)}`;
+      const result = await hub(`/api/device/activity${since}`);
+      if (result.dropped || !state.paired) return;
+      const read = result.ok && Array.isArray(result.body?.agents) && Array.isArray(result.body?.events);
+      // A hub without the route, or that refuses it, is asked again later.
+      const missing = result.status === 404 || result.status === 403;
+      state.activityFailed = !read && !missing;
+      if (read) applyActivity(result.body, first);
+      else if (missing) {
+        state.liveLinks = false;
+        state.activityRetryAt = Date.now() + FRESH_MS;
+      }
+      syncPlanets();
+      renderMapNote();
+    } finally {
+      state.activityBusy = false;
+    }
+  }
+
+  // Animation and polling run only while the map is on screen.
+  function syncMap() {
+    if (mapVisible()) {
+      worldMap.start();
+      if (state.activityTimer === null) {
+        state.activityTimer = window.setInterval(() => { void pollActivity(); }, ACTIVITY_MS);
+        void pollActivity();
+      }
+      return;
+    }
+    worldMap?.stop();
+    if (state.activityTimer !== null) window.clearInterval(state.activityTimer);
+    state.activityTimer = null;
+  }
+
+  // Everything remembered about one hub goes with it.
+  function forgetHub() {
+    state.liveLinks = null;
+    state.liveAgents = new Set();
+    state.liveIds = new Set();
+    state.activityCursor = null;
+    state.activityRetryAt = 0;
+    state.activityFailed = false;
+    state.mail = null;
+    state.seen = null;
+    state.pins = { list: [], chosen: false };
+    state.fold = new Map();
+    state.pinCounted = false;
+    store('ghub.seen', null);
+    store('ghub.pins', null);
+    worldMap?.clear();
+    renderMapNote();
+    renderPin();
   }
 
   // ---- lanes and Forge (#372) ------------------------------------------
@@ -1203,7 +1603,7 @@
     group(list, 'Recently finished', finished.slice(0, 10).map((order) => orderCard(order, running)), 'Nothing finished.');
     const free = roster ? roster.agents.filter((name) => !busy.has(name)) : [];
     group(list, review ? 'Reviewers with no claim' : 'Workers with no claim',
-      free.length ? [element('p', free.join(', '), 'card')] : [], roster ? 'None.' : 'No roster is configured.');
+      free.length ? [element('p', free.map(peerLabel).join(', '), 'card')] : [], roster ? 'None.' : 'No roster is configured.');
     setStatus('#work-status', `Read ${shortTime(page.observed_at)}.`);
   }
 
@@ -1279,23 +1679,23 @@
     const room = state.room;
     detail.hidden = room === null;
     if (room === null) return;
-    $('#room-title').textContent = room.name;
+    $('#room-title').textContent = scrub(room.name);
     const members = $('#room-members');
     members.replaceChildren();
     for (const member of room.members) {
-      const item = element('li', member);
+      const item = element('li', peerLabel(member));
       const remove = element('button', 'Remove');
       remove.type = 'button';
-      remove.setAttribute('aria-label', `Remove ${member}`);
+      remove.setAttribute('aria-label', `Remove ${peerLabel(member)}`);
       remove.addEventListener('click', () => { void changeRoomMember('remove', member); });
       item.append(' ', remove);
       members.append(item);
     }
     const select = $('#room-member-add');
     select.replaceChildren();
-    for (const entry of state.recipients) {
-      if (room.members.includes(entry.id)) continue;
-      const option = element('option', entry.name && entry.name !== entry.id ? `${entry.name} (${entry.id})` : entry.id);
+    for (const entry of pickable(state.recipients.filter((item) => !room.members.includes(item.id)))) {
+      const named = entry.name && entry.name !== entry.id && !parsePeer(entry.id).harness;
+      const option = element('option', named ? `${entry.name} (${entry.id})` : peerLabel(entry.id));
       option.value = entry.id;
       select.append(option);
     }
@@ -1306,13 +1706,13 @@
       const item = element('li', undefined, mine ? 'message out' : 'message in');
       const meta = element('div', undefined, 'meta');
       meta.append(element('span', shortTime(message.at) || message.at));
-      if (!mine) item.append(element('div', message.from, 'sender'));
+      if (!mine) item.append(element('div', peerLabel(message.from), 'sender'));
       item.append(element('p', message.body), meta);
       if (message.deliveries.length > 0) {
         const line = message.deliveries
-          .map((entry) => `${entry.member}: ${entry.status === 'failed' ? 'unavailable' : stageLabel(entry.delivery)}`)
+          .map((entry) => `${peerLabel(entry.member)}: ${entry.status === 'failed' ? 'unavailable' : stageLabel(entry.delivery)}`)
           .join(', ');
-        item.append(element('small', `To ${message.members.join(', ')}. ${line}. Accepted is not delivered.`, 'muted'));
+        item.append(element('small', `To ${message.members.map(peerLabel).join(', ')}. ${line}. Accepted is not delivered.`, 'muted'));
       }
       box.append(item);
     }
@@ -1406,7 +1806,7 @@
 
   async function renameRoom() {
     if (!state.room) return;
-    const name = window.prompt('Room name', state.room.name);
+    const name = window.prompt('Room name', scrub(state.room.name));
     if (name === null) return;
     const result = await hub(`/api/mail/rooms/${encodeURIComponent(state.room.id)}/rename`, { method: 'POST', body: { name } });
     if (!result.ok) setStatus('#room-status', `Rename failed: ${(result.body && result.body.reason) || result.status}`, 'error');
@@ -1414,7 +1814,7 @@
   }
 
   async function deleteRoom() {
-    if (!state.room || !window.confirm(`Delete the room "${state.room.name}" and its timeline?`)) return;
+    if (!state.room || !window.confirm(scrub(`Delete the room "${state.room.name}" and its timeline?`))) return;
     await hub(`/api/mail/rooms/${encodeURIComponent(state.room.id)}/delete`, { method: 'POST', body: {} });
     state.roomId = null;
     state.room = null;
@@ -1436,7 +1836,7 @@
     fanoutList.replaceChildren();
     for (const entry of results) {
       const stage = stageLabel(entry.delivery);
-      const item = element('li', `${entry.to}: ${stage}`);
+      const item = element('li', `${peerLabel(entry.to)}: ${stage}`);
       if (stage === 'accepted') item.append(element('span', ' — not delivered', 'muted'));
       fanoutList.append(item);
     }
@@ -1474,6 +1874,7 @@
     state.composeCommandId = null;
     if (bodyField) bodyField.value = '';
     clearAttachments('compose');
+    sentTo(Array.isArray(result.body?.results) ? result.body.results.map((entry) => entry.to) : [to].flat());
     if (result.body && Array.isArray(result.body.results)) renderFanout(result.body.results);
     setStatus('#compose-status', 'Sent. Accepted is not delivered: the stage rises only from recorded evidence.');
     await refreshChat();
@@ -1490,7 +1891,7 @@
   }
 
   // The two functions a test compares with what they stand for.
-  window.ghubRules = { parsePeer, fanoutTargetAction };
+  window.ghubRules = { parsePeer, fanoutTargetAction, activityPollAllowed, defaultPinApplies };
 
   // A stored file belongs to the first message that names it, so every further
   // request uploads a copy of its own.
@@ -1519,6 +1920,7 @@
     const result = await hub('/api/mail/messages', { method: 'POST', body: record.payload });
     if (!result.ok) return { ok: false, reason: result.body?.reason || result.status };
     record.sent = true;
+    sentTo([record.request.to]);
     return { ok: true, delivery: result.body?.receipt?.outcome };
   }
 
@@ -1646,6 +2048,7 @@
     state.colony = false;
     state.threads = [];
     state.chat = null;
+    forgetHub();
     state.composeCommandId = null;
     state.rooms = [];
     state.roomId = null;
@@ -1842,6 +2245,8 @@
       state.paired = false;
       state.threads = [];
       state.chat = null;
+      state.recipients = [];
+      forgetHub();
       state.rooms = [];
       state.roomId = null;
       state.room = null;
@@ -1961,8 +2366,11 @@
       renderComposer();
     });
   }
+  const pinButton = $('#pin-agent');
+  if (pinButton) pinButton.addEventListener('click', () => { if (state.chat?.group.agent != null) togglePin(state.chat.group.agent); });
   // Coming back from a tapped notification opens its conversation.
   document.addEventListener('visibilitychange', () => {
+    syncMap();
     if (document.visibilityState === 'visible' && state.paired) {
       void refreshNotify().then(openPendingThread);
     }

@@ -969,7 +969,7 @@ test('CLIENT-UI-SCREENS: one screen at a time; the pairing screen is gone once p
 
   try {
     await waitFor(() => doc.querySelectorAll('#threads .thread').length === 1, 'thread listed');
-    assert.equal(view(), 'needs');
+    assert.equal(view(), 'map');
     assert.equal(doc.getElementById('pairing').hidden, true);
     doc.querySelector('#tabs [data-tab="chats"]').click();
 

@@ -48,7 +48,7 @@ async function waitFor(check, label) {
 }
 
 // The page with a fake hub. `send(payload, n)` answers the nth message POST.
-function openPage({ threads, histories, send = null, notify = null, pending = null, next = null }) {
+function openPage({ threads, histories, send = null, notify = null, pending = null, next = null, storage = {} }) {
   const errors = [];
   const virtualConsole = new VirtualConsole();
   virtualConsole.on('jsdomError', (error) => errors.push(error));
@@ -92,6 +92,7 @@ function openPage({ threads, histories, send = null, notify = null, pending = nu
     }
     return replyJson({}, 404);
   };
+  for (const [key, value] of Object.entries(storage)) dom.window.localStorage.setItem(key, JSON.stringify(value));
   dom.window.eval(SCRIPT);
   const doc = dom.window.document;
   const all = (selector) => [...doc.querySelectorAll(selector)];
@@ -102,10 +103,23 @@ function openPage({ threads, histories, send = null, notify = null, pending = nu
     bubbles: () => texts('#messages .message p'),
     chips: () => all('#agent-chips button'),
     chip: (label) => all('#agent-chips button').find((node) => node.textContent === label),
+    row: (name) => page.rows().find((row) => row.querySelector('.thread-peer').textContent === name),
+    sessions: () => texts('#threads .session .session-name'),
+    session: (label) => all('#threads .session').find((row) => row.querySelector('.session-name').textContent === label),
+    // One tap for an agent with one instance; otherwise open the row, then "All sessions".
     async open(name) {
       await waitFor(() => page.rows().length > 0, 'list');
-      page.rows().find((row) => row.querySelector('.thread-peer').textContent === name).click();
+      if (!page.row(name)) page.row('Other agents').click();
+      const row = page.row(name);
+      if (row.hasAttribute('aria-expanded')) {
+        if (row.getAttribute('aria-expanded') !== 'true') row.click();
+        page.session('All sessions').click();
+      } else row.click();
       await waitFor(() => doc.getElementById('reply-form').hidden === false, 'conversation loaded');
+    },
+    back: async () => {
+      doc.getElementById('nav-back').click();
+      await waitFor(() => doc.body.dataset.view === 'chats', 'back to the list');
     },
     send(text) {
       if (text !== undefined) doc.getElementById('reply-body').value = text;
@@ -154,16 +168,30 @@ test('CHATS-2: the page retry rule is the proven rule', () => withPage(world(), 
   }
 }));
 
-test('CHATS-3: the list shows one row per agent with a short name, session count and newest preview', () => withPage(world(), async (page) => {
+test('CHATS-3: the list has one compact row per agent, opening into its sessions', () => withPage(world(), async (page) => {
   await waitFor(() => page.rows().length === 2, 'two agents');
   assert.deepEqual(page.texts('#threads .thread-peer'), ['Alpha', 'Beta']);
   const [alpha, beta] = page.rows();
-  assert.equal(alpha.querySelector('.thread-sessions').textContent, '2 sessions');
-  assert.equal(beta.querySelector('.thread-sessions'), null);
+  assert.equal(alpha.getAttribute('aria-expanded'), 'false');
+  assert.equal(beta.hasAttribute('aria-expanded'), false);
   assert.equal(alpha.querySelector('small').textContent, `claude: claude answer ${XSS}`);
-  assert.equal(beta.querySelector('small').textContent, 'claude-code: beta here');
+  assert.equal(beta.querySelector('small').textContent, 'beta here');
+  assert.equal(alpha.querySelector('.avatar').textContent, 'A');
   assert.equal(page.doc.querySelector('#chats-xss'), null);
-  assert.equal(page.doc.getElementById('threads').textContent.includes('1111aaaa'), false);
+
+  alpha.click();
+  assert.deepEqual(page.sessions(), ['All sessions', 'claude', 'codex']);
+  assert.equal(page.doc.body.dataset.view, 'map', 'opening the accordion opens no chat');
+  page.row('Alpha').click();
+  assert.deepEqual(page.sessions(), []);
+
+  page.row('Alpha').click();
+  page.session('codex').click();
+  await waitFor(() => page.bubbles().length === 1, 'the codex session');
+  assert.equal(page.chip('codex').getAttribute('aria-pressed'), 'true');
+
+  page.row('Beta').click();
+  await waitFor(() => page.bubbles()[0] === 'beta here', 'one instance opens directly');
 }));
 
 test('CHATS-4: a row opens one timeline of every session, filtered by chip', () => withPage(world(), async (page) => {
@@ -187,8 +215,7 @@ test('CHATS-4: a row opens one timeline of every session, filtered by chip', () 
   page.chip('All').click();
   assert.equal(page.bubbles().length, 4);
 
-  page.doc.getElementById('nav-back').click();
-  await waitFor(() => page.doc.body.dataset.view === 'chats', 'back to the list');
+  await page.back();
 }));
 
 test('CHATS-5: the recipients are shown, and a bubble or a chip narrows them', () => withPage(world(), async (page) => {
@@ -196,20 +223,20 @@ test('CHATS-5: the recipients are shown, and a bubble or a chip narrows them', (
   const target = page.doc.getElementById('reply-target');
   const recipients = () => page.doc.getElementById('reply-recipients').textContent;
   assert.equal(target.options[target.selectedIndex].textContent, 'all 2 sessions');
-  assert.equal(recipients(), `Recipients: claude (${CLAUDE_NEW}), codex (${CODEX})`);
+  assert.equal(recipients(), 'Recipients: claude, codex');
 
   page.chip('codex').click();
   assert.equal(target.options[target.selectedIndex].textContent, 'codex');
-  assert.equal(recipients(), `Recipients: codex (${CODEX})`);
+  assert.equal(recipients(), 'Recipients: codex');
 
   page.chip('All').click();
   page.all('#messages .message.in')[0].click();
-  assert.equal(recipients(), `Recipients: claude (${CLAUDE_NEW})`);
+  assert.equal(recipients(), 'Recipients: claude');
   assert.equal(page.chip('All').getAttribute('aria-pressed'), 'true', 'tapping targets; it does not filter');
 
   target.value = '';
   target.dispatchEvent(new page.dom.window.Event('change', { bubbles: true }));
-  assert.equal(recipients(), `Recipients: claude (${CLAUDE_NEW}), codex (${CODEX})`);
+  assert.equal(recipients(), 'Recipients: claude, codex');
 }));
 
 test('CHATS-6: sending to all posts once per instance, on its newest thread', () => withPage(world(), async (page) => {
@@ -377,6 +404,49 @@ test('CHATS-15: a new instance appearing does not widen a picked recipient', () 
     page.send('only codex');
     await waitFor(() => page.chip('omp') !== undefined, 'new chip');
     assert.equal(page.chip('codex').getAttribute('aria-pressed'), 'true');
-    assert.equal(page.doc.getElementById('reply-recipients').textContent, `Recipients: codex (${CODEX})`);
+    assert.equal(page.doc.getElementById('reply-recipients').textContent, 'Recipients: codex');
+  });
+});
+
+test('CHATS-16: the agent written to most is pinned, open, and the rest fold under one row', () => {
+  const { threads, histories } = world();
+  histories['thr-4'].unshift(message('m7', 'owner', BETA, 'one', 0), message('m8', 'owner', BETA, 'two', 0));
+  return withPage({ threads, histories }, async (page) => {
+    await waitFor(() => page.rows().length === 2, 'list');
+    page.doc.querySelector('#tabs [data-tab="chats"]').click();
+    await waitFor(() => page.row('Other agents') !== undefined, 'default pin');
+    assert.deepEqual(page.texts('#threads .thread-peer'), ['Beta', 'Other agents']);
+    assert.equal(page.row('Other agents').getAttribute('aria-expanded'), 'false');
+    page.row('Other agents').click();
+    assert.deepEqual(page.texts('#threads .thread-peer'), ['Beta', 'Other agents', 'Alpha']);
+
+    // A long press pins; a pinned agent with sessions is already open.
+    page.row('Alpha').dispatchEvent(new page.dom.window.MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
+    assert.deepEqual(page.texts('#threads .thread-peer'), ['Alpha', 'Beta']);
+    assert.deepEqual(page.sessions(), ['All sessions', 'claude', 'codex']);
+    assert.deepEqual(JSON.parse(page.dom.window.localStorage.getItem('ghub.pins')), { list: ['beta', 'alpha'], chosen: true });
+
+    // The chat header unpins.
+    page.session('All sessions').click();
+    const pin = page.doc.getElementById('pin-agent');
+    await waitFor(() => pin.hidden === false, 'pin button');
+    assert.equal(pin.getAttribute('aria-pressed'), 'true');
+    pin.click();
+    assert.equal(pin.getAttribute('aria-pressed'), 'false');
+    assert.deepEqual(page.texts('#threads .thread-peer'), ['Beta', 'Other agents', 'Alpha']);
+  });
+});
+
+test('CHATS-17: new mail shows an unread count until the chat is opened', () => {
+  const { threads, histories } = world();
+  const seen = Object.fromEntries(threads.map((thread) => [thread.thread_id, { id: thread.latest_message.id, count: 1 }]));
+  seen['thr-4'] = { id: 'earlier', count: 0 };
+  threads[3].message_count = 3;
+  return withPage({ threads, histories, storage: { 'ghub.seen': seen, 'ghub.pins': { list: [], chosen: true } } }, async (page) => {
+    await waitFor(() => page.rows().length === 2, 'list');
+    assert.equal(page.row('Beta').querySelector('.unread').textContent, '3');
+    assert.equal(page.row('Alpha').querySelector('.unread'), null);
+    await page.open('Beta');
+    await waitFor(() => page.row('Beta').querySelector('.unread') === null, 'read');
   });
 });
