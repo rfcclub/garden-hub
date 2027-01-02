@@ -27,25 +27,31 @@ export function readMeshActivity(dbPath, since, now = Date.now()) {
     const replyTop = top('realtime_events');
     const seen = CURSOR.exec(since ?? '');
     const from = new Date(now - FIRST_WINDOW_MS).toISOString();
-    const sent = seen
-      ? db.prepare(`${SENT} WHERE rowid > ? AND rowid <= ? ORDER BY rowid DESC LIMIT ${MAX_ROWS}`)
-        .all(Number(seen[1]), sentTop)
-      : db.prepare(`${SENT} WHERE created_at >= ? ORDER BY rowid DESC LIMIT ${MAX_ROWS}`).all(from);
-    const replied = seen
-      ? db.prepare(`${REPLIED} AND e.rowid > ? AND e.rowid <= ? ORDER BY e.rowid DESC LIMIT ${MAX_ROWS}`)
-        .all(Number(seen[2]), replyTop)
-      : db.prepare(`${REPLIED} AND e.created_at >= ? ORDER BY e.rowid DESC LIMIT ${MAX_ROWS}`).all(from);
+    let sent;
+    let replied;
+    let cursor = `${sentTop}.${replyTop}`;
+    if (seen) {
+      // Oldest first, so a burst larger than one page continues on the next poll.
+      sent = db.prepare(`${SENT.replace('SELECT', 'SELECT rowid AS "id",')} WHERE rowid > ? AND rowid <= ? ORDER BY rowid LIMIT ${MAX_ROWS}`)
+        .all(Number(seen[1]), sentTop);
+      replied = db.prepare(`${REPLIED.replace('SELECT', 'SELECT e.rowid AS "id",')} AND e.rowid > ? AND e.rowid <= ? ORDER BY e.rowid LIMIT ${MAX_ROWS}`)
+        .all(Number(seen[2]), replyTop);
+      cursor = `${sent.length ? sent.at(-1).id : seen[1]}.${replied.length ? replied.at(-1).id : seen[2]}`;
+    } else {
+      sent = db.prepare(`${SENT} WHERE created_at >= ? ORDER BY rowid DESC LIMIT ${MAX_ROWS}`).all(from);
+      replied = db.prepare(`${REPLIED} AND e.created_at >= ? ORDER BY e.rowid DESC LIMIT ${MAX_ROWS}`).all(from);
+    }
     const events = [...sent, ...replied]
       .map(row => ({ from: row.from, to: row.to, at: row.at }))
       .filter(event => !NOT_AGENTS.has(event.from) && !NOT_AGENTS.has(event.to))
       .sort((a, b) => a.at.localeCompare(b.at))
-      .slice(-MAX_ROWS);
+      .slice(seen ? 0 : -MAX_ROWS);
     const agents = db.prepare(`SELECT address FROM realtime_endpoints
       WHERE enabled = 1 AND lease_expires_at > ? ORDER BY address LIMIT ${MAX_ROWS}`)
       .all(new Date(now).toISOString())
       .filter(row => !NOT_AGENTS.has(row.address))
       .map(row => ({ id: row.address, online: true }));
-    return { cursor: `${sentTop}.${replyTop}`, agents, events };
+    return { cursor, agents, events };
   } catch {
     return null; // another schema, or the file is not a database
   } finally {
