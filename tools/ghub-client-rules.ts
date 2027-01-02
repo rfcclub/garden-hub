@@ -289,3 +289,19 @@ export function threadListed(age: number, limit: number, showArchived: number): 
   if (age >= limit) return 0
   return 1
 }
+
+// needsAnswer: is a conversation waiting for the owner? The page mirrors it.
+//   fromAgent:    1 = the row's newest message is the agent's, 0 = the owner's.
+//   age:          milliseconds since the row's newest message.
+//   limit:        how long a quiet row stays listed.
+//   showArchived: 1 = the owner asked for archived rows too.
+//   result:       1 = it is under "Needs you", 0 = it is not.
+// gdp: law answered_row_removed: fromAgent >= 1 || result == 0
+// gdp: law fresh_raise_listed: fromAgent < 1 || age >= limit || result == 1
+// gdp: law archived_raise_hidden: age < limit || showArchived >= 1 || result == 0
+export function needsAnswer(fromAgent: number, age: number, limit: number, showArchived: number): number {
+  if (fromAgent < 1) return 0
+  if (showArchived >= 1) return 1
+  if (age >= limit) return 0
+  return 1
+}

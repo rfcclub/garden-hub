@@ -676,8 +676,32 @@
     return showArchived >= 1 || age < limit ? 1 : 0;
   }
 
+  // Mirrors needsAnswer in tools/ghub-client-rules.ts.
+  function needsAnswer(fromAgent, age, limit, showArchived) {
+    return fromAgent >= 1 && threadListed(age, limit, showArchived) === 1 ? 1 : 0;
+  }
+
   // A row whose time is not known is kept.
-  const isListed = (group) => threadListed(group.latestAt ? Date.now() - group.latestAt : 0, ARCHIVE_MS, Number(state.showArchived)) === 1;
+  const ageOf = (group) => (group.latestAt ? Date.now() - group.latestAt : 0);
+  const isListed = (group) => threadListed(ageOf(group), ARCHIVE_MS, Number(state.showArchived)) === 1;
+
+  // What agents raised: rows whose newest message, across all their threads, is
+  // theirs. Writing back makes the newest message the owner's.
+  const raisedRows = () => agentGroups().filter((group) => !isUser(group.agent) && group.latest
+    && needsAnswer(Number(fromAgent(group.agent, group.latest)), ageOf(group), ARCHIVE_MS, Number(state.showArchived)) === 1);
+
+  function renderRaised() {
+    const list = $('#raised-list');
+    if (!list) return;
+    const all = knownIdentities();
+    const rows = raisedRows();
+    list.replaceChildren(...rows.map((group) => rowButton(group, label(group.key, all), textOf(group.latest), timeOf(group.latest), unreadIn(group), (key) => {
+      // This screen's history entry goes, so back does not stop on nothing.
+      if (window.history.state?.view === 'needs') window.history.back();
+      void openChat(key);
+    })));
+    setStatus('#raised-status', rows.length ? '' : 'No agent is waiting for an answer.');
+  }
 
   // Pinned rows first, then by newest mail.
   function listedRows() {
@@ -718,13 +742,15 @@
       note.hidden = hidden === 0;
       note.textContent = `Show ${hidden} archived`;
     }
+    renderRaised();
     renderBadges();
   }
 
   function renderBadges() {
     const unread = listedRows().filter((group) => group.key !== state.chat?.key).reduce((sum, group) => sum + unreadIn(group), 0);
-    const waiting = state.approvals.length;
-    for (const [selector, count] of [['#menu-badge', unread + waiting], ['#needs-count', waiting], ['#rooms-count', state.rooms.reduce((sum, room) => sum + (room.unread || 0), 0)]]) {
+    const approvals = state.approvals.length;
+    const waiting = raisedRows().length + approvals;
+    for (const [selector, count] of [['#menu-badge', unread + approvals], ['#needs-count', waiting], ['#tab-count', waiting], ['#rooms-count', state.rooms.reduce((sum, room) => sum + (room.unread || 0), 0)]]) {
       const badge = $(selector);
       if (!badge) continue;
       badge.textContent = count > 99 ? '99+' : String(count);
@@ -1421,15 +1447,14 @@
   async function refreshOpenView() {
     if (!state.paired || document.visibilityState !== 'visible') return;
     const view = document.body.dataset.view;
-    // Without live links the map still shows this device's own mail.
-    if (view === 'map') { if (state.liveLinks !== true) await refreshThreads(); }
-    else if (view === 'rooms') await refreshRooms();
+    const chat = state.chat;
+    // Read on every screen: the count of what needs an answer is always shown.
+    await refreshThreads();
+    if (view === 'rooms') await refreshRooms();
     else if (view === 'needs') await refreshLanes();
     else if (view === 'work') await (state.lane === 'forge' ? refreshForge() : refreshLanes());
     else if (view === 'room' && state.roomId) await openRoom(state.roomId);
     else if (view === 'thread') {
-      const chat = state.chat;
-      await refreshThreads();
       await refreshLive();
       if (chat && state.chat === chat) await loadChat(chat, { poll: true });
     }
@@ -2008,7 +2033,7 @@
   }
 
   // The two functions a test compares with what they stand for.
-  window.ghubRules = { parsePeer, fanoutTargetAction, activityPollAllowed, sessionBeats, threadListed };
+  window.ghubRules = { parsePeer, fanoutTargetAction, activityPollAllowed, sessionBeats, threadListed, needsAnswer };
 
   // A stored file belongs to the first message that names it, so every further
   // request uploads a copy of its own.

@@ -5,7 +5,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { JSDOM, VirtualConsole } from 'jsdom';
-import { fanoutTargetAction, sessionBeats, threadListed } from './ghub-client-rules.ts';
+import { fanoutTargetAction, needsAnswer, sessionBeats, threadListed } from './ghub-client-rules.ts';
 
 const HTML = readFileSync(new URL('../clients/shared/index.html', import.meta.url), 'utf8');
 const SCRIPT = readFileSync(new URL('../clients/shared/client.js', import.meta.url), 'utf8');
@@ -170,6 +170,7 @@ test('CHATS-2: the page retry, session and archive rules are the proven rules', 
   }
   for (const input of [[0, 10, 0], [9, 10, 0], [10, 10, 0], [11, 10, 0], [11, 10, 1]]) {
     assert.equal(rules.threadListed(...input), threadListed(...input), input.join(','));
+    for (const fromAgent of [0, 1]) assert.equal(rules.needsAnswer(fromAgent, ...input), needsAnswer(fromAgent, ...input), [fromAgent, ...input].join(','));
   }
 }));
 
@@ -460,3 +461,70 @@ test('CHATS-18: the recipient picker also offers listed recipients with no conve
     assert.equal(page.doc.getElementById('chat-empty').textContent, 'GWrite to Gamma');
   },
 ));
+
+// The fake hub records what the owner sends, as the newest message of its thread.
+function answering() {
+  const { threads, histories } = world();
+  const send = (payload) => {
+    const sent = message(`sent-${payload.commandId}`, 'owner', payload.to, payload.body, 59);
+    histories[payload.threadId].push(sent);
+    const index = threads.findIndex((thread) => thread.thread_id === payload.threadId);
+    threads.unshift({ ...threads.splice(index, 1)[0], latest_message: sent });
+    return replyJson({});
+  };
+  return { threads, histories, send };
+}
+
+const raised = (page) => page.texts('#raised-list .thread-peer');
+const counts = (page) => ['tab-count', 'needs-count'].map((name) => {
+  const badge = page.doc.getElementById(name);
+  return badge.hidden ? '' : badge.textContent;
+});
+const openNeeds = (page) => {
+  page.doc.getElementById('nav-menu').click();
+  page.doc.querySelector('#drawer [data-view="needs"]').click();
+};
+
+test('CHATS-19: Needs you lists what agents raised, one row per identity, until it is answered', () => withPage(answering(), async (page) => {
+  await waitFor(() => raised(page).length === 3, 'raised rows');
+  assert.deepEqual(raised(page), ['Alpha · Claude', 'Alpha · Codex', 'Beta']);
+  assert.deepEqual(page.texts('#raised-list small'), [`claude answer ${XSS}`, 'codex note', 'beta here']);
+  assert.equal(page.doc.querySelector('#chats-xss'), null);
+  assert.deepEqual(counts(page), ['3', '3']);
+
+  page.tab();
+  openNeeds(page);
+  assert.equal(page.doc.body.dataset.view, 'needs');
+  page.all('#raised-list .thread')[0].click();
+  await waitFor(() => page.doc.getElementById('reply-form').hidden === false, 'conversation');
+  assert.equal(page.doc.body.dataset.view, 'thread');
+  assert.equal(page.title(), 'Alpha · Claude');
+  await waitFor(() => page.dom.window.history.state?.view !== 'needs', 'no dead entry behind the conversation');
+  assert.deepEqual(counts(page), ['3', '3'], 'reading is not answering');
+
+  // The older session of the same identity still ends with its own message.
+  page.send('go ahead');
+  await waitFor(() => raised(page).length === 2, 'answered');
+  assert.deepEqual(raised(page), ['Alpha · Codex', 'Beta']);
+  assert.deepEqual(counts(page), ['2', '2']);
+}));
+
+test('CHATS-20: a raise that is archived stays out of Needs you until archived rows are shown', () => withPage(withOldThread(), async (page) => {
+  await waitFor(() => raised(page).length === 2, 'recent raises');
+  assert.deepEqual(raised(page), ['Alpha · Claude', 'Alpha · Codex']);
+  assert.deepEqual(counts(page), ['2', '2']);
+  page.doc.getElementById('archived-note').click();
+  assert.deepEqual(raised(page), ['Alpha · Claude', 'Alpha · Codex', 'Beta']);
+  assert.deepEqual(counts(page), ['3', '3']);
+}));
+
+test('CHATS-21: with nothing raised Needs you says so and shows no count', () => {
+  const histories = { 'thr-1': [message('m1', 'owner', BETA, 'ping', 5)] };
+  const threads = [{ thread_id: 'thr-1', peer: BETA, latest_message: histories['thr-1'][0] }];
+  return withPage({ threads, histories }, async (page) => {
+    await waitFor(() => page.rows().length === 1, 'list');
+    assert.deepEqual(raised(page), []);
+    assert.equal(page.doc.getElementById('raised-status').textContent, 'No agent is waiting for an answer.');
+    assert.deepEqual(counts(page), ['', '']);
+  });
+});

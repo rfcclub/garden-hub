@@ -218,6 +218,10 @@ label.icon input { position: absolute; inset: 0; opacity: 0; padding: 0; cursor:
 #tabs { display: flex; background: var(--panel); border-top: 1px solid var(--line); }
 #tabs button { flex: 1; display: flex; flex-direction: column; align-items: center; gap: 3px; background: none; border-radius: 0; padding: 7px 2px; font-size: 12px; color: var(--muted); }
 #tabs button svg { width: 22px; height: 22px; }
+/* The open conversation is not a choice made on this screen. */
+#raised-list [aria-current] { background: none; }
+#tabs button { position: relative; }
+#tabs button .badge { position: absolute; top: 2px; left: calc(50% + 5px); }
 #tabs button[aria-current="page"] { color: var(--accent); font-weight: 600; }
 body[data-view="pairing"] #tabs, body[data-view="room"] #tabs, body[data-view="compose"] #tabs { display: none; }
 /* The keyboard takes the room the bar had. */
