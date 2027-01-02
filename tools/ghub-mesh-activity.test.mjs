@@ -92,3 +92,15 @@ test('ACTIVITY-4 only a paired device token reads activity', async (t) => {
   assert.equal(classifyPath('GET', '/api/device/activity?since=1.2'), 8);
   assert.equal(classifyPath('POST', '/api/device/activity'), 3);
 });
+
+test('ACTIVITY-5 a burst larger than one page arrives whole over two polls', () => {
+  const mesh = meshDb();
+  const first = readMeshActivity(mesh.path, null, NOW);
+  for (let i = 0; i < 201; i += 1) mesh.send('b' + i, A, B, new Date(NOW - 1000 + i).toISOString());
+  const one = readMeshActivity(mesh.path, first.cursor, NOW);
+  assert.equal(one.events.length, 200);
+  const two = readMeshActivity(mesh.path, one.cursor, NOW);
+  assert.equal(two.events.length, 1);
+  assert.equal(two.events[0].at, new Date(NOW - 1000 + 200).toISOString());
+  assert.deepEqual(readMeshActivity(mesh.path, two.cursor, NOW).events, []);
+});

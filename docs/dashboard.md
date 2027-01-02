@@ -856,10 +856,10 @@ local reporting source is not an identity authentication protocol.
 
 ## Lane and Forge status for paired devices
 
-A paired device reads two routes with its own token; no owner credential is accepted and nothing can be changed through them.
+A paired device reads three routes with its own token; no owner credential is accepted and nothing can be changed through them.
 
 - `GET /api/device/lanes`: the same work orders, attempt evidence and rosters as `GET /api/work-orders`.
 - `GET /api/device/activity?since=<cursor>`: who sent to whom and when, for the client's live map. Set `GHUB_MESH_DB` to the local mesh daemon's database. It is opened read-only and only sender, target and time are selected, never content. The answer is `{cursor, agents, events}`; without the setting it is 404.
 - `GET /api/device/forge`: goals and health of a Forge server on the same machine. Set `GHUB_FORGE_URL` to its loopback address (for example `http://127.0.0.1:<port>`). Any other host is refused, no credential is sent, and only a fixed set of goal fields is returned. Without the setting the answer is `not-configured`.
 
-A reverse proxy in front of the Hub that lists allowed device paths must include these two.
+A reverse proxy in front of the Hub that lists allowed device paths must include these three.
