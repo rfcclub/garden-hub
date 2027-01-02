@@ -10,6 +10,14 @@ import org.junit.Test
 
 /** Message notifications (#335): the rules proven in tools/ghub-notify-rules.ts, run on the real Kotlin functions. */
 class NotifyRulesTest {
+    @Test
+    fun aNotificationNamesTheAgentAndHarnessNeverTheMeshId() {
+        val at = 64.toChar()
+        assertEquals("Alpha (claude)", NotifyRules.withoutMeshIds("alpha-claude-1111aaaa${at}host-a"))
+        assertEquals("from Beta (claude-code).", NotifyRules.withoutMeshIds("from beta-claude-code-2222bbbb${at}host-a."))
+        assertEquals("codex", NotifyRules.withoutMeshIds("codex"))
+    }
+
     private class MemoryPrefs(
         var on: Boolean = true,
         var mutedIds: Set<String> = emptySet(),
