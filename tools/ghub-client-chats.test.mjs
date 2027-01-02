@@ -528,3 +528,13 @@ test('CHATS-21: with nothing raised Needs you says so and shows no count', () =>
     assert.deepEqual(counts(page), ['', '']);
   });
 });
+
+test('CHATS-22: under a message stands only its plain state, never a transport name', () => {
+  const cases = [['accepted', 'queued', 'sent'], ['delivered', 'delivered', 'delivered'], ['answered', 'replied', 'delivered'], ['unavailable', 'failed', 'failed'], ['unavailable', 'unknown', 'unknown']];
+  const sent = cases.map(([stage, status], i) => message(`m${i}`, 'owner', BETA, `note ${i}`, i, { delivery: { stage, state: status, provenance: 'mesh-conversation' } }));
+  const world1 = { threads: [{ thread_id: 'thr-1', peer: BETA, latest_message: sent.at(-1) }], histories: { 'thr-1': sent } };
+  return withPage(world1, async (page) => {
+    await page.open('Beta');
+    await waitFor(() => page.bubbles().length === cases.length, 'history');
+    assert.deepEqual(page.texts('#messages .message.out .note'), cases.map(([, , shown]) => shown));  });
+});

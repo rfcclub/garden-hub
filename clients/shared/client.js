@@ -392,11 +392,12 @@
     return typeof delivery.stage === 'string' && delivery.stage ? delivery.stage : 'accepted';
   }
 
+  // The plain state under a message: no transport name. A stage this page does
+  // not know claims no more than that the message was sent.
   function deliveryNote(delivery) {
     const stage = stageLabel(delivery);
-    if (stage === 'accepted') return 'accepted — not delivered';
-    const provenance = delivery && typeof delivery.provenance === 'string' ? delivery.provenance : 'unknown';
-    return `${stage} · ${provenance}`;
+    if (stage === 'unavailable') return delivery.state === 'unknown' ? 'unknown' : 'failed';
+    return ['delivered', 'visible', 'read', 'answered'].includes(stage) ? 'delivered' : 'sent';
   }
 
   function renderConnection() {
