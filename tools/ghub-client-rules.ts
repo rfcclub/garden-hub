@@ -18,7 +18,7 @@
 //              5 = issue approval (POST /api/device/approve) (#265),
 //              6 = attachment upload (POST /api/mail/attachments) (#364),
 //              7 = attachment read (GET /api/mail/attachments/<id>) (#364),
-//              8 = lane or Forge status (GET /api/device/lanes, /forge) (#372).
+//              8 = lane, Forge or map status (GET /api/device/lanes, /forge, /activity) (#372).
 //   hasToken:  1 = the shell holds a stored, unrevoked device token.
 //   secureTransport: 1 = the hub URL is https or loopback (approvalTransportAllowed).
 //   result:    1 = forward, 0 = refuse.

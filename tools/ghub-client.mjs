@@ -83,7 +83,7 @@ export function classifyPath(method, path) {
   if (method === 'POST' && clean === '/api/device/approve') return 5;
   if (method === 'POST' && clean === ATTACHMENT_UPLOAD) return 6;
   if (method === 'GET' && ATTACHMENT_READ.test(clean)) return 7;
-  if (method === 'GET' && (clean === '/api/device/lanes' || clean === '/api/device/forge')) return 8;
+  if (method === 'GET' && (clean === '/api/device/lanes' || clean === '/api/device/forge' || clean === '/api/device/activity')) return 8;
   return 3;
 }
 
