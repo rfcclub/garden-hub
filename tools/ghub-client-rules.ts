@@ -195,3 +195,31 @@ export function shellRequestAllowed(originPresent: number, originMatches: number
   if (safeMethod >= 1) return clientHeader >= 1 ? 1 : 0
   return 0
 }
+
+// fanoutTargetAction: what "Send" does for one target of a message that goes
+// to several sessions of an agent, one POST each. The page keeps one record per
+// target and mirrors this function (clients/shared/client.js).
+//   recorded:    1 = this target was tried before.
+//   sameMessage: 1 = the record holds the same text and files as the draft.
+//   sent:        1 = the hub accepted the recorded send.
+//   sameAddress: 1 = the target still has the address the record was sent to.
+//   result:      0 = send nothing, 1 = repeat the recorded request with its
+//                command id, 2 = send a new request with a new command id.
+// A retry never resends to a target that already has the message, and repeats
+// a failed request unchanged, so a send that did reach the hub is not doubled.
+// The hub refuses a command id reused with another payload.
+// gdp: law sent_target_never_resent: recorded < 1 || sameMessage < 1 || sent < 1 || result == 0
+// gdp: law untried_target_never_skipped: result != 0 || recorded >= 1
+// gdp: law changed_message_never_skipped: result != 0 || sameMessage >= 1
+// gdp: law unsent_target_never_skipped: result != 0 || sent >= 1
+// gdp: law untried_target_gets_new_command: recorded >= 1 || result == 2
+// gdp: law changed_message_gets_new_command: sameMessage >= 1 || result == 2
+// gdp: law moved_target_gets_new_command: sent >= 1 || sameAddress >= 1 || result == 2
+// gdp: law retry_repeats_command: recorded < 1 || sameMessage < 1 || sent >= 1 || sameAddress < 1 || result == 1
+export function fanoutTargetAction(recorded: number, sameMessage: number, sent: number, sameAddress: number): number {
+  if (recorded < 1) return 2
+  if (sameMessage < 1) return 2
+  if (sent >= 1) return 0
+  if (sameAddress < 1) return 2
+  return 1
+}
