@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { JSDOM, VirtualConsole } from 'jsdom';
 import { classifyPath } from './ghub-client.mjs';
-import { activityPollAllowed, defaultPinApplies, linkAlive } from './ghub-client-rules.ts';
+import { activityPollAllowed, linkAlive } from './ghub-client-rules.ts';
 
 const HTML = readFileSync(new URL('../clients/shared/index.html', import.meta.url), 'utf8');
 const MAP = readFileSync(new URL('../clients/shared/map.js', import.meta.url), 'utf8');
@@ -217,7 +217,7 @@ test('MAP-8: animation and polling stop when the page is hidden or another scree
   page.hide(false);
   const resumed = place();
   await waitFor(() => place() !== resumed, 'drift again');
-  page.doc.querySelector('#tabs [data-tab="settings"]').click();
+  page.doc.querySelector('#drawer [data-view="settings"]').click();
   await still('another screen');
 }));
 
@@ -229,7 +229,7 @@ test('MAP-9: with reduced motion nothing drifts or travels', () => withPage({ ac
   assert.equal(page.doc.querySelector('.map-particle').getAttribute('visibility'), 'hidden');
 }));
 
-test('MAP-12: the page runs the proven poll, link and default pin rules', () => {
+test('MAP-12: the page runs the proven poll and link rules', () => {
   const dom = new JSDOM(HTML, { url: 'http://127.0.0.1:47830/', runScripts: 'outside-only' });
   dom.window.fetch = async () => replyJson({ paired: false });
   dom.window.eval(MAP);
@@ -240,15 +240,18 @@ test('MAP-12: the page runs the proven poll, link and default pin rules', () => 
     assert.equal(page.activityPollAllowed(...input), activityPollAllowed(...input), `poll ${input}`);
   }
   for (const age of [0, 5999, 6000, 6001]) assert.equal(pure.linkAlive(age, 6000), linkAlive(age, 6000), `age ${age}`);
-  for (const chosen of [0, 1]) {
-    for (const pinned of [0, 1]) {
-      for (const written of [0, 1, 7]) {
-        const input = [chosen, pinned, written];
-        assert.equal(page.defaultPinApplies(...input), defaultPinApplies(...input), `pin ${input}`);
-      }
-    }
-  }
   dom.window.close();
+});
+
+test('MAP-13: one planet per name and system; an endpoint without a suffix joins its own', () => {
+  const recipients = [`alpha${AT}claude`, `alpha${AT}codex`, `beta${AT}codex`, GAMMA].map((peer) => ({ id: peer, name: peer }));
+  return withPage({ activity: live(), recipients }, async (page) => {
+    await waitFor(() => page.links().length === 1, 'a link');
+    assert.deepEqual(page.texts('#map-canvas .map-planet text').sort(), ['Alpha · Claude', 'Alpha · Codex', 'Beta', 'Gamma', 'You']);
+    assert.ok(page.planet('Alpha · Claude').classList.contains('online'));
+    assert.ok(page.planet('Alpha · Codex').classList.contains('offline'));
+    assert.match(page.texts('#map-recent li')[0], /^Alpha · Claude → Beta, \ds ago$/);
+  });
 });
 
 test('MAP-10: the shells forward the activity read and serve map.js', () => {

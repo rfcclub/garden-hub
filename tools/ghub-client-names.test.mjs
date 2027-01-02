@@ -18,7 +18,10 @@ const ALPHA_ANIMA = id('alpha', 'anima', '2222bbbb', 'host-a');
 const BETA = id('beta', 'openclaw', '3333cccc', 'host-a');
 const GAMMA = id('gamma', 'claude-code', '4444dddd', 'host-b');
 // Any piece of an id: the hex suffix, or a host name.
-const LEAK = new RegExp(`-[0-9a-f]{8}\\b|${AT}host|host-[ab]`);
+const LEAK = new RegExp(`-[0-9a-f]{8}\\b|${AT}host|host-[ab]|(?:alpha|beta|gamma)${AT}`);
+// Static endpoints: no suffix at all.
+const BETA_STATIC = `beta${AT}openclaw`;
+const ALPHA_STATIC = `alpha${AT}claude`;
 
 const replyJson = (value, status = 200) => ({ ok: status >= 200 && status < 300, status, json: async () => value });
 
@@ -48,8 +51,9 @@ function world() {
     'thr-2': [message('m2', ALPHA_TWIN, 'owner', 'second machine')],
     'thr-3': [message('m3', ALPHA_ANIMA, 'owner', 'from anima')],
     'thr-4': [message('m4', BETA, 'owner', `reply to ${GAMMA}`)],
+    'thr-5': [message('m5', BETA_STATIC, 'owner', `ask ${ALPHA_STATIC}.`)],
   };
-  const threads = [['thr-1', ALPHA], ['thr-2', ALPHA_TWIN], ['thr-3', ALPHA_ANIMA], ['thr-4', BETA]]
+  const threads = [['thr-1', ALPHA], ['thr-2', ALPHA_TWIN], ['thr-3', ALPHA_ANIMA], ['thr-4', BETA], ['thr-5', BETA_STATIC]]
     .map(([threadId, peer]) => ({ thread_id: threadId, peer, latest_message: histories[threadId][0] }));
   const recipients = [ALPHA, ALPHA_TWIN, ALPHA_ANIMA, BETA, GAMMA].map((peer) => ({ id: peer, name: peer, kind: 'mesh', online: null }));
   const room = {
@@ -113,34 +117,41 @@ test('NAMES-1: no view of the page shows a Mesh id', async () => {
 
     doc.querySelector('#tabs [data-tab="chats"]').click();
     const row = (name) => all('#threads .thread').find((node) => node.querySelector('.thread-peer').textContent === name);
-    await waitFor(() => row('Alpha'), 'chat list');
-    if (row('Alpha').getAttribute('aria-expanded') !== 'true') row('Alpha').click();
-    // Two claude instances get a number, not a host.
-    assert.deepEqual(all('#threads .session-name').map((node) => node.textContent), ['All sessions', 'claude 1', 'claude 2', 'anima']);
+    // One row per name and system; the static endpoint is the same Beta.
+    await waitFor(() => row('Alpha · Claude'), 'chat list');
+    assert.deepEqual(all('#threads .thread-peer').map((node) => node.textContent), ['Alpha · Claude', 'Alpha · ANIMA', 'Beta']);
     clean('chat list');
 
-    all('#threads .session')[0].click();
+    row('Alpha · Claude').click();
     await waitFor(() => doc.getElementById('reply-form').hidden === false, 'chat');
-    assert.match(doc.getElementById('messages').textContent, /\[mesh from Alpha \(claude 1\)\] ping Beta\./);
-    clean('chat header, bubbles, target selector, recipients');
-    doc.getElementById('reply-body').value = 'to everyone';
+    assert.match(doc.getElementById('messages').textContent, /\[mesh from Alpha · Claude\] ping Beta\./);
+    clean('chat title, bubbles, recipient chip');
+    row('Beta').click();
+    await waitFor(() => /ask Alpha · Claude\./.test(doc.getElementById('messages').textContent), 'static id in text');
+    clean('static ids');
+    doc.getElementById('recipient-chip').click();
+    assert.deepEqual(all('#picker-list .thread-peer').map((node) => node.textContent), ['Alpha · Claude', 'Alpha · ANIMA', 'Beta', 'Gamma']);
+    clean('recipient picker');
+    all('#picker-list .thread')[1].click();
+    await waitFor(() => doc.getElementById('reply-form').hidden === false, 'chat with the failing one');
+    doc.getElementById('reply-body').value = 'hello';
     submit('reply-form');
-    await waitFor(() => /Sent to 2 of 3/.test(doc.getElementById('reply-status').textContent), 'results');
-    assert.match(doc.getElementById('reply-results').textContent, /anima: failed \(no route to Alpha \(anima\)\)/);
-    clean('send results');
+    await waitFor(() => /failed/.test(doc.getElementById('reply-status').textContent), 'refusal');
+    assert.match(doc.getElementById('reply-status').textContent, /no route to Alpha · ANIMA/);
+    clean('send refusal');
 
     assert.deepEqual(all('#recipient option').map((node) => node.textContent),
-      ['Alpha (claude 1)', 'Alpha (claude 2)', 'Alpha (anima)', 'Beta', 'Gamma']);
+      ['Alpha · Claude', 'Alpha · ANIMA', 'Beta', 'Gamma']);
     for (const box of all('#group-list input')) {
       box.checked = true;
       box.dispatchEvent(new dom.window.Event('change', { bubbles: true }));
     }
     doc.getElementById('compose-body').value = 'group';
     submit('compose-form');
-    await waitFor(() => all('#fanout-results li').length === 5, 'fan-out results');
+    await waitFor(() => all('#fanout-results li').length === 4, 'fan-out results');
     clean('new message picker and results');
 
-    doc.querySelector('#tabs [data-tab="rooms"]').click();
+    doc.querySelector('#drawer [data-view="rooms"]').click();
     all('#rooms-list .thread')[0].click();
     await waitFor(() => all('#room-messages li').length === 2, 'room');
     clean('room');
@@ -148,8 +159,8 @@ test('NAMES-1: no view of the page shows a Mesh id', async () => {
     await waitFor(() => confirmed !== '', 'confirm');
     assert.equal(LEAK.test(confirmed), false);
 
-    for (const tab of ['needs', 'work']) {
-      doc.querySelector(`#tabs [data-tab="${tab}"]`).click();
+    for (const [tab, button] of [['needs', '#drawer [data-view="needs"]'], ['work', '#tabs [data-tab="work"]']]) {
+      doc.querySelector(button).click();
       await waitFor(() => all('#attention-list .card').length === 1, tab);
       clean(tab);
     }
@@ -165,6 +176,8 @@ test('NAMES-2: a notification names the agent and harness, not the id', () => {
   assert.deepEqual(describeNotification(items[0], true), { title: 'Alpha (claude)', text: '[mesh from Alpha (claude)] hi' });
   assert.equal(summaryNotification(items, true).text, 'Alpha (claude), Beta (openclaw)');
   assert.equal(LEAK.test(JSON.stringify([describeNotification(items[1], true), summaryNotification(items, true)])), false);
+  const still = latestFromThreads({ threads: [{ thread_id: 't', peer: BETA_STATIC, latest_message: message('m', BETA_STATIC, 'owner', `ask ${ALPHA_STATIC}, not mail${AT}hermes.example`) }] });
+  assert.deepEqual(describeNotification(still[0], true), { title: 'Beta (openclaw)', text: `ask Alpha (claude), not mail${AT}hermes.example` });
 });
 
 test('NAMES-4: a service registered under its own name keeps that name', () => {
@@ -179,7 +192,7 @@ test('NAMES-4: a service registered under its own name keeps that name', () => {
 test('NAMES-3: the Android notification uses the same patterns and applies them', () => {
   const rules = read('../android/app/src/main/java/com/anima/gardenhub/NotifyRules.kt');
   const poll = read('./ghub-notify-poll.mjs');
-  for (const name of ['MESH_ID_IN_TEXT', 'MESH_PEER', 'TWIN_PEER']) {
+  for (const name of ['MESH_ID_IN_TEXT', 'MESH_PEER', 'TWIN_PEER', 'STATIC_ID_IN_TEXT']) {
     const js = new RegExp(`const ${name} = /(.*)/g?;`).exec(poll)[1];
     const kotlin = new RegExp(`${name} = Regex\\("""(.*)"""\\)`).exec(rules)[1];
     assert.equal(kotlin, js, name);

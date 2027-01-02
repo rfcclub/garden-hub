@@ -1,11 +1,11 @@
-// One chat row per agent in the shared client page: threads of the same agent
-// are merged, and a message can go to all of its sessions or to one of them.
+// The chat screen of the shared client page: one row per identity (a name on a
+// system), the list behind the menu, and a message that goes to one session.
 // Every id here is invented.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { JSDOM, VirtualConsole } from 'jsdom';
-import { fanoutTargetAction } from './ghub-client-rules.ts';
+import { fanoutTargetAction, sessionBeats, threadListed } from './ghub-client-rules.ts';
 
 const HTML = readFileSync(new URL('../clients/shared/index.html', import.meta.url), 'utf8');
 const SCRIPT = readFileSync(new URL('../clients/shared/client.js', import.meta.url), 'utf8');
@@ -18,7 +18,9 @@ const CODEX = id('alpha', 'codex', '2222bbbb', 'host-b');
 const CLAUDE_OLD = id('alpha', 'claude', '3333cccc', 'host-a');
 const BETA = id('beta', 'claude-code', '4444dddd', 'host-a');
 
-const at = (minute) => `2026-12-10T10:${String(minute).padStart(2, '0')}:00.000Z`;
+// Within the last hour, so nothing here is archived.
+const START = Date.now() - 60 * 60_000;
+const at = (minute) => new Date(START + minute * 60_000).toISOString();
 
 function message(messageId, from, to, body, minute, extra = {}) {
   return { id: messageId, from, to, body, created_at: at(minute), delivery: { stage: 'delivered' }, ...extra };
@@ -48,7 +50,7 @@ async function waitFor(check, label) {
 }
 
 // The page with a fake hub. `send(payload, n)` answers the nth message POST.
-function openPage({ threads, histories, send = null, notify = null, pending = null, next = null, storage = {} }) {
+function openPage({ threads, histories, send = null, notify = null, pending = null, next = null, storage = {}, recipients = [], live = null }) {
   const errors = [];
   const virtualConsole = new VirtualConsole();
   virtualConsole.on('jsdomError', (error) => errors.push(error));
@@ -73,7 +75,8 @@ function openPage({ threads, histories, send = null, notify = null, pending = nu
       pendingThread = null;
       return replyJson({ thread_id: threadId });
     }
-    if (pathname === '/api/hub/api/mail/recipients') return replyJson({ recipients: [] });
+    if (pathname === '/api/hub/api/mail/recipients') return replyJson({ recipients });
+    if (pathname === '/api/hub/api/device/activity' && live) return replyJson({ cursor: '1.0', agents: live().map((agent) => ({ id: agent, online: true })), events: [] });
     if (pathname === '/api/hub/api/mail/threads') return replyJson({ actor: 'owner', threads, next });
     if (pathname.startsWith('/api/hub/api/mail/threads/')) {
       const threadId = decodeURIComponent(pathname.split('/').pop());
@@ -104,25 +107,18 @@ function openPage({ threads, histories, send = null, notify = null, pending = nu
     dom, doc, errors, log, all, texts,
     rows: () => all('#threads .thread'),
     bubbles: () => texts('#messages .message p'),
-    chips: () => all('#agent-chips button'),
-    chip: (label) => all('#agent-chips button').find((node) => node.textContent === label),
     row: (name) => page.rows().find((row) => row.querySelector('.thread-peer').textContent === name),
-    sessions: () => texts('#threads .session .session-name'),
-    session: (label) => all('#threads .session').find((row) => row.querySelector('.session-name').textContent === label),
-    // One tap for an agent with one instance; otherwise open the row, then "All sessions".
+    names: () => texts('#threads .thread-peer'),
+    chip: () => doc.getElementById('recipient-chip').textContent,
+    title: () => doc.getElementById('appbar-title').textContent,
+    sheet: () => doc.body.dataset.sheet ?? '',
+    press: (node) => node.dispatchEvent(new dom.window.MouseEvent('contextmenu', { bubbles: true, cancelable: true })),
+    tab: () => doc.querySelector('#tabs [data-tab="chats"]').click(),
+    // The menu, then the row.
     async open(name) {
-      await waitFor(() => page.rows().length > 0, 'list');
-      if (!page.row(name)) page.row('Other agents').click();
-      const row = page.row(name);
-      if (row.hasAttribute('aria-expanded')) {
-        if (row.getAttribute('aria-expanded') !== 'true') row.click();
-        page.session('All sessions').click();
-      } else row.click();
+      await waitFor(() => page.row(name) !== undefined, `row ${name}`);
+      page.row(name).click();
       await waitFor(() => doc.getElementById('reply-form').hidden === false, 'conversation loaded');
-    },
-    back: async () => {
-      doc.getElementById('nav-back').click();
-      await waitFor(() => doc.body.dataset.view === 'chats', 'back to the list');
     },
     send(text) {
       if (text !== undefined) doc.getElementById('reply-body').value = text;
@@ -151,305 +147,316 @@ async function withPage(options, run) {
 
 const refusal = () => replyJson({ reason: 'mesh-unavailable' }, 503);
 
-test('CHATS-1: a thread peer maps to an agent and an instance', () => withPage(world(), async ({ dom }) => {
+test('CHATS-1: a Mesh id, with or without its suffix, names an agent and a system', () => withPage(world(), async ({ dom }) => {
   const parse = (peer) => ({ ...dom.window.ghubRules.parsePeer(peer) });
-  assert.deepEqual(parse(CLAUDE_NEW), { agent: 'alpha', harness: 'claude', host: 'host-a', instance: `claude${AT}host-a` });
-  assert.deepEqual(parse(BETA), { agent: 'beta', harness: 'claude-code', host: 'host-a', instance: `claude-code${AT}host-a` });
+  assert.deepEqual(parse(CLAUDE_NEW), { agent: 'alpha', harness: 'claude', host: 'host-a', system: 'claude' });
+  assert.deepEqual(parse(BETA), { agent: 'beta', harness: 'claude-code', host: 'host-a', system: 'claude' });
+  assert.deepEqual(parse(`alpha${AT}claude`), { agent: 'alpha', harness: 'claude', host: '', system: 'claude' });
+  assert.deepEqual(parse(`two-part${AT}anima`), { agent: 'two-part', harness: 'anima', host: '', system: 'anima' });
   assert.equal(parse(id('two-part', 'codex', '5555eeee', 'host-a')).agent, 'two-part');
-  assert.equal(parse(id('two-part', 'claude-code', '5555eeee', 'host-a')).harness, 'claude-code');
-  // The same harness and host is the same instance, whatever the registration.
-  assert.equal(parse(CLAUDE_OLD).instance, parse(CLAUDE_NEW).instance);
+  assert.equal(parse(id('two-part', 'oh-my-pi', '5555eeee', 'host-a')).agent, 'two-part');
+  assert.equal(parse(id('two-part', 'oh-my-pi', '5555eeee', 'host-a')).system, 'pi');
   for (const other of ['gamma', `gamma${AT}host-a`, `gamma-claude-123${AT}host-a`, 'gamma-claude-1111aaaa', '']) {
-    assert.deepEqual(parse(other), { agent: other, harness: '', host: '', instance: `${AT}` }, other);
+    assert.deepEqual(parse(other), { agent: other, harness: '', host: '', system: '' }, other);
   }
 }));
 
-test('CHATS-2: the page retry rule is the proven rule', () => withPage(world(), async ({ dom }) => {
+test('CHATS-2: the page retry, session and archive rules are the proven rules', () => withPage(world(), async ({ dom }) => {
+  const rules = dom.window.ghubRules;
   for (let bits = 0; bits < 16; bits += 1) {
     const input = [(bits >> 3) & 1, (bits >> 2) & 1, (bits >> 1) & 1, bits & 1];
-    assert.equal(dom.window.ghubRules.fanoutTargetAction(...input), fanoutTargetAction(...input), input.join(','));
+    assert.equal(rules.fanoutTargetAction(...input), fanoutTargetAction(...input), input.join(','));
+    if (bits < 8) assert.equal(rules.sessionBeats(...input.slice(1)), sessionBeats(...input.slice(1)), input.join(','));
+  }
+  for (const input of [[0, 10, 0], [9, 10, 0], [10, 10, 0], [11, 10, 0], [11, 10, 1]]) {
+    assert.equal(rules.threadListed(...input), threadListed(...input), input.join(','));
   }
 }));
 
-test('CHATS-3: the list has one compact row per agent, opening into its sessions', () => withPage(world(), async (page) => {
-  await waitFor(() => page.rows().length === 2, 'two agents');
-  assert.deepEqual(page.texts('#threads .thread-peer'), ['Alpha', 'Beta']);
-  const [alpha, beta] = page.rows();
-  assert.equal(alpha.getAttribute('aria-expanded'), 'false');
-  assert.equal(beta.hasAttribute('aria-expanded'), false);
-  assert.equal(alpha.querySelector('small').textContent, `claude: claude answer ${XSS}`);
-  assert.equal(beta.querySelector('small').textContent, 'beta here');
-  assert.equal(alpha.querySelector('.avatar').textContent, 'A');
-  assert.equal(page.doc.querySelector('#chats-xss'), null);
+test('CHATS-3: one row per name and system, and the system is named only when it tells two apart', () => {
+  const { threads, histories } = world();
+  // A static endpoint of the same identity, and a plain recipient listed with its harness.
+  histories['thr-5'] = [message('m9', `beta${AT}claude`, 'owner', 'beta again', 0)];
+  threads.push({ thread_id: 'thr-5', peer: `beta${AT}claude`, latest_message: histories['thr-5'][0] });
+  const recipients = [{ id: 'beta', name: 'beta', harness: 'claude-code' }, { id: `alpha${AT}anima`, name: `alpha${AT}anima` }];
+  return withPage({ threads, histories, recipients }, async (page) => {
+    await waitFor(() => page.rows().length === 3, 'three rows');
+    await waitFor(() => page.names()[0] === 'Alpha · Claude', 'labels');
+    assert.deepEqual(page.names(), ['Alpha · Claude', 'Alpha · Codex', 'Beta']);
+    const [claude, codex, beta] = page.rows();
+    assert.equal(claude.querySelector('small').textContent, `claude answer ${XSS}`);
+    assert.equal(codex.querySelector('small').textContent, 'codex note');
+    assert.equal(beta.querySelector('small').textContent, 'beta here');
+    assert.equal(claude.querySelector('.avatar').textContent, 'AC');
+    assert.equal(page.doc.querySelector('#chats-xss'), null);
+    assert.equal(page.doc.querySelector('[aria-expanded]'), null, 'rows are flat');
+    await page.open('Beta');
+    await waitFor(() => page.bubbles().length === 2, 'both endpoints of beta');
+    assert.deepEqual(page.bubbles(), ['beta again', 'beta here']);
+  });
+});
 
-  alpha.click();
-  assert.deepEqual(page.sessions(), ['All sessions', 'claude', 'codex']);
-  assert.equal(page.doc.body.dataset.view, 'map', 'opening the accordion opens no chat');
-  page.row('Alpha').click();
-  assert.deepEqual(page.sessions(), []);
-
-  page.row('Alpha').click();
-  page.session('codex').click();
-  await waitFor(() => page.bubbles().length === 1, 'the codex session');
-  assert.equal(page.chip('codex').getAttribute('aria-pressed'), 'true');
-
-  page.row('Beta').click();
-  await waitFor(() => page.bubbles()[0] === 'beta here', 'one instance opens directly');
-}));
-
-test('CHATS-4: a row opens one timeline of every session, filtered by chip', () => withPage(world(), async (page) => {
-  await page.open('Alpha');
-  assert.equal(page.doc.getElementById('appbar-title').textContent, 'Alpha');
-  assert.deepEqual([...page.log.reads].sort(), ['thr-1', 'thr-2', 'thr-3']);
-  assert.deepEqual(page.bubbles(), ['old registration', 'question for claude', 'codex note', `claude answer ${XSS}`]);
-  assert.deepEqual(page.all('#messages .message').map((node) => node.classList.contains('out')), [false, true, false, false]);
-  assert.deepEqual(page.texts('#messages .message.in .sender'), ['claude', 'codex', 'claude']);
-  assert.deepEqual(page.texts('#messages .message.out .sender'), ['to claude']);
-  assert.equal(page.doc.querySelector('#chats-xss'), null);
-  assert.deepEqual(page.chips().map((node) => node.textContent), ['All', 'claude', 'codex']);
-  assert.equal(page.chip('All').getAttribute('aria-pressed'), 'true');
-  assert.equal(page.doc.getElementById('history-note').hidden, true);
-
-  page.chip('codex').click();
-  assert.deepEqual(page.bubbles(), ['codex note']);
-  assert.equal(page.chip('codex').getAttribute('aria-pressed'), 'true');
-  page.chip('claude').click();
+test('CHATS-4: a row opens one timeline of all its sessions, named in the title and the chip', () => withPage(world(), async (page) => {
+  await page.open('Alpha · Claude');
+  assert.equal(page.doc.body.dataset.view, 'thread');
+  assert.equal(page.sheet(), '');
+  assert.equal(page.title(), 'Alpha · Claude');
+  assert.equal(page.chip(), 'Alpha · Claude');
+  assert.deepEqual([...page.log.reads].sort(), ['thr-1', 'thr-3']);
   assert.deepEqual(page.bubbles(), ['old registration', 'question for claude', `claude answer ${XSS}`]);
-  page.chip('All').click();
-  assert.equal(page.bubbles().length, 4);
-
-  await page.back();
+  assert.deepEqual(page.all('#messages .message').map((node) => node.classList.contains('out')), [false, true, false]);
+  assert.equal(page.doc.querySelector('#chats-xss'), null);
+  assert.equal(page.doc.getElementById('history-note').hidden, true);
+  assert.equal(page.doc.getElementById('chat-empty').hidden, true);
 }));
 
-test('CHATS-5: the recipients are shown, and a bubble or a chip narrows them', () => withPage(world(), async (page) => {
-  await page.open('Alpha');
-  const target = page.doc.getElementById('reply-target');
-  const recipients = () => page.doc.getElementById('reply-recipients').textContent;
-  assert.equal(target.options[target.selectedIndex].textContent, 'all 2 sessions');
-  assert.equal(recipients(), 'Recipients: claude, codex');
-
-  page.chip('codex').click();
-  assert.equal(target.options[target.selectedIndex].textContent, 'codex');
-  assert.equal(recipients(), 'Recipients: codex');
-
-  page.chip('All').click();
-  page.all('#messages .message.in')[0].click();
-  assert.equal(recipients(), 'Recipients: claude');
-  assert.equal(page.chip('All').getAttribute('aria-pressed'), 'true', 'tapping targets; it does not filter');
-
-  target.value = '';
-  target.dispatchEvent(new page.dom.window.Event('change', { bubbles: true }));
-  assert.equal(recipients(), 'Recipients: claude, codex');
-}));
-
-test('CHATS-6: sending to all posts once per instance, on its newest thread', () => withPage(world(), async (page) => {
-  await page.open('Alpha');
-  page.send('hello all');
-  await waitFor(() => page.log.posted.length === 2, 'two posts');
+test('CHATS-5: without a live list a message goes to the newest session of the row', () => withPage(world(), async (page) => {
+  await page.open('Alpha · Claude');
+  page.send('hello');
+  await waitFor(() => page.log.posted.length === 1, 'one post');
+  await page.idle();
+  const [sent] = page.log.posted;
+  assert.deepEqual([sent.to, sent.threadId, sent.replyTo, sent.body], [CLAUDE_NEW, 'thr-1', 'm2', 'hello']);
   await waitFor(() => page.doc.getElementById('reply-body').value === '', 'draft cleared');
-  const [first, second] = page.log.posted;
-  assert.deepEqual([first.to, first.threadId, first.replyTo, first.body], [CLAUDE_NEW, 'thr-1', 'm2', 'hello all']);
-  assert.deepEqual([second.to, second.threadId, second.replyTo, second.body], [CODEX, 'thr-2', 'm3', 'hello all']);
-  assert.notEqual(first.commandId, second.commandId);
-  assert.deepEqual(page.texts('#reply-results li'), ['claude: accepted — not delivered', 'codex: accepted — not delivered']);
-  assert.equal(page.doc.getElementById('reply-status').textContent, 'Reply sent.');
+  assert.equal(page.log.posted.length, 1);
 }));
 
-test('CHATS-7: a failed target is reported, and a retry sends only to it with the same command', () => withPage(
-  { ...world(), send: (payload, n) => (n === 2 || n === 3 ? refusal() : replyJson({})) },
+test('CHATS-6: a message goes to the online session when there is one', () => withPage(
+  { ...world(), live: () => [CLAUDE_OLD] },
   async (page) => {
-    await page.open('Alpha');
-    page.send('hello all');
-    await waitFor(() => page.log.posted.length === 2, 'two posts');
-    await page.idle();
-    assert.deepEqual(page.texts('#reply-results li'), ['claude: accepted — not delivered', 'codex: failed (mesh-unavailable)']);
-    assert.match(page.doc.getElementById('reply-status').textContent, /Sent to 1 of 2/);
-    assert.equal(page.doc.getElementById('reply-body').value, 'hello all', 'the draft stays');
+    await page.open('Alpha · Claude');
+    await waitFor(() => page.doc.getElementById('recipient-chip').classList.contains('online'), 'online');
+    page.send('to the live one');
+    await waitFor(() => page.log.posted.length === 1, 'one post');
+    const [sent] = page.log.posted;
+    assert.deepEqual([sent.to, sent.threadId, sent.replyTo], [CLAUDE_OLD, 'thr-3', 'm4']);
+  },
+));
 
-    // A second failure, then success: always the same request, only to codex.
-    for (const count of [3, 4]) {
-      page.send();
-      await waitFor(() => page.log.posted.length === count, 'retry');
+test('CHATS-7: an online address the hub lists but has no thread with starts a new one', () => {
+  const fresh = id('alpha', 'claude', '7777abab', 'host-b');
+  return withPage({ ...world(), recipients: [{ id: fresh, name: fresh, online: true }] }, async (page) => {
+    await page.open('Alpha · Claude');
+    page.send('hello');
+    await waitFor(() => page.log.posted.length === 1, 'one post');
+    const [sent] = page.log.posted;
+    assert.equal(sent.to, fresh);
+    assert.equal('threadId' in sent || 'replyTo' in sent, false);
+  });
+});
+
+test('CHATS-8: a retry repeats the same request; an edit or a moved session makes a new one', () => {
+  let online = [];
+  let refuse = true;
+  return withPage({ ...world(), live: () => online, send: () => (refuse ? refusal() : replyJson({})) }, async (page) => {
+    await page.open('Alpha · Claude');
+    const attempt = async (count, text) => {
+      page.send(text);
+      await waitFor(() => page.log.posted.length === count, `post ${count}`);
       await page.idle();
-    }
-    assert.deepEqual(page.log.posted[2], page.log.posted[1]);
-    assert.deepEqual(page.log.posted[3], page.log.posted[1]);
+    };
+    await attempt(1, 'first');
+    assert.equal(page.doc.getElementById('reply-status').textContent, 'Reply failed: mesh-unavailable');
+    assert.equal(page.doc.getElementById('reply-body').value, 'first', 'the draft stays');
+    await attempt(2);
+    assert.deepEqual(page.log.posted[1], page.log.posted[0]);
+    await attempt(3, 'second');
+    assert.notEqual(page.log.posted[2].commandId, page.log.posted[0].commandId);
+    online = [CLAUDE_OLD];
+    refuse = false;
+    await attempt(4);
+    assert.equal(page.log.posted[3].to, CLAUDE_OLD);
+    assert.notEqual(page.log.posted[3].commandId, page.log.posted[2].commandId);
     await waitFor(() => page.doc.getElementById('reply-body').value === '', 'draft cleared');
-    assert.equal(page.log.posted.length, 4);
-  },
-));
+  });
+});
 
-test('CHATS-8: an edited message is a new message to every target; one already sent is not sent again', () => withPage(
-  { ...world(), send: (payload) => (payload.to === CODEX ? refusal() : replyJson({})) },
+test('CHATS-9: a retry reuses the uploaded file', () => withPage(
+  { ...world(), send: (payload, n) => (n === 1 ? refusal() : replyJson({})) },
   async (page) => {
-    await page.open('Alpha');
-    page.send('first');
-    await waitFor(() => page.log.posted.length === 2, 'two posts');
-    await page.idle();
-
-    // Narrowed to the instance that already has it: nothing leaves the page.
-    page.chip('claude').click();
-    page.send();
-    await page.idle();
-    assert.equal(page.log.posted.length, 2);
-    assert.match(page.doc.getElementById('reply-status').textContent, /Already sent/);
-
-    page.chip('All').click();
-    page.send('second');
-    await waitFor(() => page.log.posted.length === 4, 'both again');
-    assert.deepEqual(page.log.posted.slice(2).map((entry) => [entry.to, entry.body]), [[CLAUDE_NEW, 'second'], [CODEX, 'second']]);
-    assert.equal(new Set(page.log.posted.map((entry) => entry.commandId)).size, 4);
-  },
-));
-
-test('CHATS-9: each target gets its own copy of a file, and a retry reuses it', () => withPage(
-  { ...world(), send: (payload, n) => (n === 2 ? refusal() : replyJson({})) },
-  async (page) => {
-    await page.open('Alpha');
+    await page.open('Alpha · Claude');
     page.attach('notes.txt');
     await waitFor(() => page.log.uploads.length === 1 && page.doc.getElementById('reply-files').textContent !== '', 'attached');
     page.send('with a file');
-    await waitFor(() => page.log.posted.length === 2, 'two posts');
+    await waitFor(() => page.log.posted.length === 1, 'post');
     await page.idle();
-    assert.equal(page.log.uploads.length, 2, 'a stored file belongs to one message, so the second target gets a copy');
-    assert.notDeepEqual(page.log.posted[0].attachments, page.log.posted[1].attachments);
     page.send();
-    await waitFor(() => page.log.posted.length === 3, 'retry');
-    assert.deepEqual(page.log.posted[2], page.log.posted[1]);
-    assert.equal(page.log.uploads.length, 2);
+    await waitFor(() => page.log.posted.length === 2, 'retry');
+    assert.deepEqual(page.log.posted[1], page.log.posted[0]);
+    assert.equal(page.log.uploads.length, 1);
+    await waitFor(() => page.doc.getElementById('reply-files').textContent === '', 'files cleared');
   },
 ));
 
-test('CHATS-10: at most the 10 newest threads are read, every instance included, and the rest are announced', () => {
+test('CHATS-10: at most the 10 newest threads are read, every session included, and the rest are announced', () => {
   const threads = [];
   const histories = {};
   for (let n = 0; n < 12; n += 1) {
-    const peer = n === 11 ? CODEX : CLAUDE_NEW;
+    const peer = n === 11 ? CLAUDE_OLD : CLAUDE_NEW;
     histories[`thr-${n}`] = [message(`m${n}`, peer, 'owner', `note ${n}`, 50 - n)];
     threads.push({ thread_id: `thr-${n}`, peer, latest_message: histories[`thr-${n}`][0] });
   }
   return withPage({ threads, histories }, async (page) => {
     await page.open('Alpha');
     assert.equal(page.log.reads.length, 10);
-    assert.ok(page.log.reads.includes('thr-11'), 'the only codex thread is the oldest, and is still read');
+    assert.ok(page.log.reads.includes('thr-11'), 'the only thread of one session is the oldest, and is still read');
     assert.equal(page.doc.getElementById('history-note').hidden, false);
     assert.equal(page.doc.getElementById('history-note').textContent, 'Showing 10 of 12 conversations.');
   });
 });
 
-test('CHATS-11: an agent with one instance reads like a single thread', () => withPage(world(), async (page) => {
-  await page.open('Beta');
-  assert.equal(page.doc.getElementById('appbar-title').textContent, 'Beta');
-  assert.equal(page.chips().length, 0);
-  assert.equal(page.doc.getElementById('target-row').hidden, true);
-  assert.equal(page.doc.getElementById('reply-recipients').hidden, true);
-  assert.equal(page.all('#messages .sender').length, 0);
-  page.send('hi');
-  await waitFor(() => page.log.posted.length === 1, 'one post');
-  await page.idle();
-  assert.deepEqual([page.log.posted[0].to, page.log.posted[0].threadId, page.log.posted[0].replyTo], [BETA, 'thr-4', 'm5']);
-  assert.equal(page.doc.getElementById('reply-results').hidden, true);
-}));
-
-test('CHATS-12: a tapped notification opens the agent on the instance it came from', () => withPage(
+test('CHATS-11: a tapped notification opens the row it came from', () => withPage(
   { ...world(), notify: true, pending: 'thr-2' },
   async (page) => {
     await waitFor(() => page.bubbles().length === 1, 'conversation opened');
     assert.equal(page.doc.body.dataset.view, 'thread');
-    assert.equal(page.doc.getElementById('appbar-title').textContent, 'Alpha');
-    assert.equal(page.chip('codex').getAttribute('aria-pressed'), 'true');
+    assert.equal(page.title(), 'Alpha · Codex');
     assert.deepEqual(page.bubbles(), ['codex note']);
   },
 ));
 
-test('CHATS-13: mute covers every thread of the selected instance, and is off on All', () => withPage(
+test('CHATS-12: mute covers every thread of the row', () => withPage(
   { ...world(), notify: true },
   async (page) => {
-    await page.open('Alpha');
+    await page.open('Alpha · Claude');
+    page.doc.getElementById('appbar-title').click();
+    assert.equal(page.sheet(), 'actions');
     const mute = page.doc.getElementById('mute-thread');
-    assert.equal(mute.hidden, true);
-    page.chip('claude').click();
     assert.equal(mute.hidden, false);
     mute.click();
-    await waitFor(() => mute.getAttribute('aria-label') === 'Unmute this conversation', 'muted');
+    await waitFor(() => mute.textContent === 'Unmute notifications', 'muted');
     assert.deepEqual(page.log.mutes, [{ thread_id: 'thr-1', muted: true }, { thread_id: 'thr-3', muted: true }]);
     mute.click();
-    await waitFor(() => mute.getAttribute('aria-label') === 'Mute this conversation', 'unmuted');
+    await waitFor(() => mute.textContent === 'Mute notifications', 'unmuted');
     assert.equal(page.log.mutes.length, 4);
   },
 ));
 
-test('CHATS-14: another agent starts with an empty draft and no filter', () => withPage(world(), async (page) => {
-  await page.open('Alpha');
-  page.chip('codex').click();
+test('CHATS-13: another row starts with an empty draft; changing the recipient keeps it', () => withPage(world(), async (page) => {
+  await page.open('Alpha · Claude');
   page.doc.getElementById('reply-body').value = 'for alpha only';
-  page.doc.getElementById('nav-back').click();
-  await waitFor(() => page.doc.body.dataset.view === 'chats', 'back');
   await page.open('Beta');
-  await waitFor(() => page.bubbles().length === 1, 'beta history');
+  await waitFor(() => page.bubbles()[0] === 'beta here', 'beta history');
   assert.equal(page.doc.getElementById('reply-body').value, '');
-  assert.deepEqual(page.bubbles(), ['beta here']);
-  assert.equal(page.chips().length, 0);
+
+  page.doc.getElementById('reply-body').value = 'meant for codex';
+  page.doc.getElementById('recipient-chip').click();
+  assert.equal(page.sheet(), 'picker');
+  page.all('#picker-list .thread').find((row) => row.querySelector('.thread-peer').textContent === 'Alpha · Codex').click();
+  assert.equal(page.sheet(), '');
+  assert.equal(page.chip(), 'Alpha · Codex');
+  assert.equal(page.doc.getElementById('reply-body').value, 'meant for codex');
 }));
 
-test('CHATS-15: a new instance appearing does not widen a picked recipient', () => {
-  const { threads, histories } = world();
-  const omp = id('alpha', 'omp', '6666ffff', 'host-a');
-  // While codex is being answered, its thread leaves the hub's page and a third instance appears.
-  const send = () => {
-    histories['thr-6'] = [message('m6', omp, 'owner', 'omp here', 40)];
-    threads.splice(1, 1, { thread_id: 'thr-6', peer: omp, latest_message: histories['thr-6'][0] });
-    return replyJson({});
-  };
-  return withPage({ threads, histories, send }, async (page) => {
-    await page.open('Alpha');
-    page.chip('codex').click();
-    page.send('only codex');
-    await waitFor(() => page.chip('omp') !== undefined, 'new chip');
-    assert.equal(page.chip('codex').getAttribute('aria-pressed'), 'true');
-    assert.equal(page.doc.getElementById('reply-recipients').textContent, 'Recipients: codex');
+test('CHATS-14: the Chat tab opens the row used last, and on the first run the newest', async () => {
+  await withPage(world(), async (page) => {
+    await waitFor(() => page.rows().length === 3, 'list');
+    page.tab();
+    assert.equal(page.doc.body.dataset.view, 'thread');
+    assert.equal(page.title(), 'Alpha · Claude');
+    await page.open('Beta');
+    assert.equal(JSON.parse(page.dom.window.localStorage.getItem('ghub.last')), 'beta\nclaude');
+  });
+  await withPage({ ...world(), storage: { 'ghub.last': 'beta\nclaude' } }, async (page) => {
+    await waitFor(() => page.rows().length === 3, 'list');
+    page.tab();
+    await waitFor(() => page.bubbles()[0] === 'beta here', 'the row used last');
+  });
+  await withPage({ threads: [], histories: {} }, async (page) => {
+    await waitFor(() => page.doc.querySelector('#threads p') !== null, 'empty list');
+    page.tab();
+    assert.equal(page.doc.body.dataset.view, 'thread');
+    assert.equal(page.chip(), 'Choose who');
+    assert.equal(page.doc.getElementById('chat-empty').hidden, false);
+    assert.equal(page.doc.getElementById('reply-send').disabled, true);
   });
 });
 
-test('CHATS-16: the agent written to most is pinned, open, and the rest fold under one row', () => {
+function withOldThread() {
   const { threads, histories } = world();
-  histories['thr-4'].unshift(message('m7', 'owner', BETA, 'one', 0), message('m8', 'owner', BETA, 'two', 0));
-  return withPage({ threads, histories }, async (page) => {
-    await waitFor(() => page.rows().length === 2, 'list');
-    page.doc.querySelector('#tabs [data-tab="chats"]').click();
-    await waitFor(() => page.row('Other agents') !== undefined, 'default pin');
-    assert.deepEqual(page.texts('#threads .thread-peer'), ['Beta', 'Other agents']);
-    assert.equal(page.row('Other agents').getAttribute('aria-expanded'), 'false');
-    page.row('Other agents').click();
-    assert.deepEqual(page.texts('#threads .thread-peer'), ['Beta', 'Other agents', 'Alpha']);
+  const old = new Date(Date.now() - 2 * 24 * 60 * 60_000 - 60_000).toISOString();
+  histories['thr-4'] = [{ ...histories['thr-4'][0], created_at: old }];
+  threads[3] = { ...threads[3], latest_message: histories['thr-4'][0] };
+  return { threads, histories };
+}
 
-    // A long press pins; a pinned agent with sessions is already open.
-    page.row('Alpha').dispatchEvent(new page.dom.window.MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
-    assert.deepEqual(page.texts('#threads .thread-peer'), ['Alpha', 'Beta']);
-    assert.deepEqual(page.sessions(), ['All sessions', 'claude', 'codex']);
-    assert.deepEqual(JSON.parse(page.dom.window.localStorage.getItem('ghub.pins')), { list: ['beta', 'alpha'], chosen: true });
-
-    // The chat header unpins.
-    page.session('All sessions').click();
-    const pin = page.doc.getElementById('pin-agent');
-    await waitFor(() => pin.hidden === false, 'pin button');
-    assert.equal(pin.getAttribute('aria-pressed'), 'true');
-    pin.click();
-    assert.equal(pin.getAttribute('aria-pressed'), 'false');
-    assert.deepEqual(page.texts('#threads .thread-peer'), ['Beta', 'Other agents', 'Alpha']);
+test('CHATS-15: a row with nothing new for 2 days is hidden until archived rows are shown', async () => {
+  await withPage(withOldThread(), async (page) => {
+    await waitFor(() => page.rows().length === 2, 'recent rows');
+    assert.deepEqual(page.names(), ['Alpha · Claude', 'Alpha · Codex']);
+    const note = page.doc.getElementById('archived-note');
+    assert.deepEqual([note.hidden, note.textContent], [false, 'Show 1 archived']);
+    note.click();
+    assert.deepEqual(page.names(), ['Alpha · Claude', 'Alpha · Codex', 'Beta']);
+    assert.equal(note.hidden, true);
+    assert.equal(page.doc.getElementById('show-archived').checked, true);
+    assert.equal(page.dom.window.localStorage.getItem('ghub.archived'), 'true');
+  });
+  await withPage({ ...withOldThread(), storage: { 'ghub.archived': true } }, async (page) => {
+    await waitFor(() => page.rows().length === 3, 'shown as stored');
+    const box = page.doc.getElementById('show-archived');
+    assert.equal(box.checked, true);
+    box.checked = false;
+    box.dispatchEvent(new page.dom.window.Event('change', { bubbles: true }));
+    assert.equal(page.rows().length, 2);
   });
 });
 
-test('CHATS-17: new mail shows an unread count until the chat is opened', () => {
+test('CHATS-16: a row can be renamed and pinned on this device', () => withPage(world(), async (page) => {
+  await waitFor(() => page.rows().length === 3, 'list');
+  let answer = '  Night shift  ';
+  page.dom.window.prompt = () => answer;
+  page.press(page.row('Beta'));
+  assert.equal(page.sheet(), 'actions');
+  assert.equal(page.doc.getElementById('actions-name').textContent, 'Beta');
+  page.doc.getElementById('pin-agent').click();
+  page.doc.getElementById('action-rename').click();
+  assert.deepEqual(page.names(), ['Night shift', 'Alpha · Claude', 'Alpha · Codex']);
+  assert.deepEqual(JSON.parse(page.dom.window.localStorage.getItem('ghub.names')), { 'beta\nclaude': 'Night shift' });
+  assert.deepEqual(JSON.parse(page.dom.window.localStorage.getItem('ghub.pins')), ['beta\nclaude']);
+
+  await page.open('Night shift');
+  assert.equal(page.title(), 'Night shift');
+  assert.equal(page.chip(), 'Night shift');
+
+  answer = '';
+  page.doc.getElementById('appbar-title').click();
+  page.doc.getElementById('action-rename').click();
+  assert.equal(page.title(), 'Beta');
+}));
+
+test('CHATS-17: unread counts show in the list and on the menu until the row is opened', () => {
   const { threads, histories } = world();
   const seen = Object.fromEntries(threads.map((thread) => [thread.thread_id, { id: thread.latest_message.id, count: 1 }]));
   seen['thr-4'] = { id: 'earlier', count: 0 };
   threads[3].message_count = 3;
-  return withPage({ threads, histories, storage: { 'ghub.seen': seen, 'ghub.pins': { list: [], chosen: true } } }, async (page) => {
-    await waitFor(() => page.rows().length === 2, 'list');
+  return withPage({ threads, histories, storage: { 'ghub.seen': seen } }, async (page) => {
+    await waitFor(() => page.rows().length === 3, 'list');
     assert.equal(page.row('Beta').querySelector('.unread').textContent, '3');
-    assert.equal(page.row('Alpha').querySelector('.unread'), null);
+    assert.equal(page.row('Alpha · Codex').querySelector('.unread'), null);
+    const badge = page.doc.getElementById('menu-badge');
+    assert.deepEqual([badge.hidden, badge.textContent], [false, '3']);
     await page.open('Beta');
     await waitFor(() => page.row('Beta').querySelector('.unread') === null, 'read');
+    assert.equal(badge.hidden, true);
   });
 });
+
+test('CHATS-18: the recipient picker also offers listed recipients with no conversation, and back closes it', () => withPage(
+  { ...world(), recipients: [{ id: id('gamma', 'openclaw', '8888cdcd', 'host-a'), name: 'gamma' }] },
+  async (page) => {
+    await page.open('Beta');
+    assert.equal(page.row('Gamma'), undefined, 'the list holds conversations only');
+    page.doc.getElementById('recipient-chip').click();
+    const names = page.texts('#picker-list .thread-peer');
+    assert.deepEqual(names, ['Alpha · Claude', 'Alpha · Codex', 'Beta', 'Gamma']);
+    page.dom.window.history.back();
+    await waitFor(() => page.sheet() === '', 'closed');
+    assert.equal(page.doc.body.dataset.view, 'thread');
+    page.doc.getElementById('recipient-chip').click();
+    page.all('#picker-list .thread').at(-1).click();
+    await waitFor(() => page.doc.getElementById('reply-form').hidden === false, 'new conversation');
+    assert.equal(page.chip(), 'Gamma');
+    assert.equal(page.doc.getElementById('chat-empty').textContent, 'GWrite to Gamma');
+  },
+));

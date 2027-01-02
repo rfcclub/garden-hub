@@ -10,13 +10,18 @@
 <body data-view="pairing">
   <header id="appbar">
     <button type="button" id="nav-back" class="icon" aria-label="Back">&#8592;</button>
+    <button type="button" id="nav-menu" class="round" aria-label="Conversations">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7h16M4 12h11M4 17h16"/></svg>
+      <span id="menu-badge" class="badge" hidden></span>
+    </button>
     <div class="appbar-title">
       <h1 id="appbar-brand">Garden Hub <small id="build"></small></h1>
       <h1 id="appbar-title"></h1>
       <span id="connection" role="status" aria-live="polite">Checking hub…</span>
     </div>
-    <button type="button" id="pin-agent" aria-pressed="false" hidden>&#128204;</button>
-    <button type="button" id="mute-thread" hidden>Mute this conversation</button>
+    <button type="button" id="new-message" class="round" aria-label="New message">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L8 18l-4 1 1-4z"/></svg>
+    </button>
   </header>
 
   <section id="hub-confirm" class="sheet" aria-labelledby="hub-confirm-heading" hidden>
@@ -56,33 +61,27 @@
         <ul id="map-recent" class="map-recent" aria-label="Recent exchanges"></ul>
       </div>
 
-      <div class="view" data-name="chats">
-        <p id="threads-status" class="status muted" role="status" aria-live="polite">Loading threads…</p>
-        <div id="threads" class="list"></div>
-        <button type="button" id="new-message" class="fab" aria-label="New message">&#9998;</button>
-      </div>
-
       <div class="view" data-name="thread">
-        <p id="history-status" class="status muted" role="status" aria-live="polite">Choose a thread.</p>
-        <div id="agent-chips" class="segments chips" role="group" aria-label="Session"></div>
+        <p id="history-status" class="status muted" role="status" aria-live="polite">Choose a conversation.</p>
         <p id="history-note" class="status muted page-status" role="status" aria-live="polite" hidden></p>
+        <div id="chat-empty" class="chat-empty" hidden></div>
         <ol id="messages" class="messages"></ol>
         <form id="reply-form" class="composer" hidden novalidate>
-          <div class="attach-line">
-            <span id="reply-files" class="muted"></span>
-            <button type="button" id="reply-files-clear" class="link" hidden>Clear files</button>
-            <span id="reply-count" class="muted count">0 / 20,000</span>
-          </div>
-          <div id="target-row" class="target-row" hidden>
-            <label for="reply-target">Send to</label>
-            <select id="reply-target"></select>
-          </div>
-          <p id="reply-recipients" class="status muted" hidden></p>
-          <ul id="reply-results" class="results" hidden></ul>
-          <div class="composer-row">
-            <label class="icon attach" title="Attach a file">&#128206;<input type="file" id="reply-file" aria-label="Attach a file"></label>
+          <div class="composer-box">
+            <div class="attach-line">
+              <span id="reply-files" class="muted"></span>
+              <button type="button" id="reply-files-clear" class="link" hidden>Clear files</button>
+              <span id="reply-count" class="muted count">0 / 20,000</span>
+            </div>
             <textarea id="reply-body" name="body" rows="1" placeholder="Message" aria-label="Reply"></textarea>
-            <button type="submit" id="reply-send" class="send" aria-label="Send">&#10148;</button>
+            <div class="composer-tools">
+              <label class="icon attach" title="Attach a file">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
+                <input type="file" id="reply-file" aria-label="Attach a file">
+              </label>
+              <button type="button" id="recipient-chip" class="chip">Choose who</button>
+              <button type="submit" id="reply-send" class="send" aria-label="Send"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 19V5M6 11l6-6 6 6"/></svg></button>
+            </div>
           </div>
           <p id="reply-status" class="status muted" role="status" aria-live="polite"></p>
         </form>
@@ -180,6 +179,11 @@
       </div>
 
       <div class="view" data-name="settings">
+        <section class="page" aria-labelledby="chats-heading">
+          <h2 id="chats-heading">Chats</h2>
+          <label class="check"><input type="checkbox" id="show-archived"> Show archived</label>
+          <p class="muted">Conversations with nothing new for 2 days are left out of the list.</p>
+        </section>
         <section id="notify" class="page" aria-labelledby="notify-heading" hidden>
           <h2 id="notify-heading">Notifications</h2>
           <label class="check"><input type="checkbox" id="notify-enabled"> Notify me of new messages</label>
@@ -207,13 +211,47 @@
     </div>
   </main>
 
+  <aside id="drawer" aria-label="Conversations">
+    <div class="drawer-panel">
+      <h2>Chats</h2>
+      <p id="threads-status" class="status muted" role="status" aria-live="polite">Loading threads…</p>
+      <div class="drawer-scroll">
+        <div id="threads" class="list"></div>
+        <button type="button" id="archived-note" class="link" hidden></button>
+      </div>
+      <nav class="drawer-links" aria-label="More">
+        <button type="button" data-view="needs">Needs you <span id="needs-count" class="badge" hidden></span></button>
+        <button type="button" data-view="rooms">Rooms <span id="rooms-count" class="badge" hidden></span></button>
+        <button type="button" data-view="settings">Settings</button>
+      </nav>
+    </div>
+    <button type="button" class="scrim" data-close-sheet aria-label="Close"></button>
+  </aside>
+
+  <section id="picker" class="sheet" aria-labelledby="picker-heading">
+    <div class="sheet-card">
+      <div class="row spread">
+        <h2 id="picker-heading">Write to</h2>
+        <button type="button" class="link" data-close-sheet>Close</button>
+      </div>
+      <div id="picker-list" class="list"></div>
+    </div>
+  </section>
+
+  <section id="actions" class="sheet" aria-labelledby="actions-name">
+    <div class="sheet-card">
+      <h2 id="actions-name"></h2>
+      <button type="button" id="action-rename">Rename</button>
+      <button type="button" id="pin-agent" aria-pressed="false">Pin to top</button>
+      <button type="button" id="mute-thread" hidden>Mute notifications</button>
+      <button type="button" class="link" data-close-sheet>Close</button>
+    </div>
+  </section>
+
   <nav id="tabs" aria-label="Sections">
-    <button type="button" data-tab="map"><span aria-hidden="true">&#127757;</span>Map</button>
-    <button type="button" data-tab="needs"><span aria-hidden="true">&#128276;</span>Needs you</button>
-    <button type="button" data-tab="chats"><span aria-hidden="true">&#128172;</span>Chats</button>
-    <button type="button" data-tab="rooms"><span aria-hidden="true">&#128101;</span>Rooms</button>
-    <button type="button" data-tab="work"><span aria-hidden="true">&#128736;&#65039;</span>Work</button>
-    <button type="button" data-tab="settings"><span aria-hidden="true">&#9881;&#65039;</span>Settings</button>
+    <button type="button" data-tab="map"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><circle cx="5" cy="6" r="2"/><circle cx="19" cy="8" r="2"/><circle cx="15" cy="20" r="2"/><path d="M6.6 7.3 9.8 10M17.2 9 14.7 10.7M13 15l1.4 3.2"/></svg>Map</button>
+    <button type="button" data-tab="chats"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a8 8 0 0 1-8 8H4l2-3a8 8 0 1 1 15-5z"/></svg>Chat</button>
+    <button type="button" data-tab="work"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="5" width="16" height="4" rx="1"/><rect x="4" y="15" width="16" height="4" rx="1"/><path d="M8 9v6"/></svg>Work</button>
   </nav>
   <script src="/map.js" defer></script>
   <script src="/client.js" defer></script>

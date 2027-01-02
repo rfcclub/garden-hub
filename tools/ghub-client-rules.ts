@@ -259,18 +259,33 @@ export function linkAlive(age: number, ttl: number): number {
   return 1
 }
 
-// defaultPinApplies: may the page pin an agent on its own? The page mirrors it.
-//   chosen:  1 = the user has pinned or unpinned something before.
-//   pinned:  1 = some agent is pinned already.
-//   written: how many messages the user wrote to the agent written to most.
-//   result:  1 = pin that agent, 0 = leave the list alone.
-// gdp: law user_choice_never_overridden: chosen < 1 || result == 0
-// gdp: law existing_pin_kept: pinned < 1 || result == 0
-// gdp: law unwritten_agent_never_pinned: written >= 1 || result == 0
-// gdp: law first_pin_applied: chosen >= 1 || pinned >= 1 || written < 1 || result == 1
-export function defaultPinApplies(chosen: number, pinned: number, written: number): number {
-  if (chosen >= 1) return 0
-  if (pinned >= 1) return 0
-  if (written < 1) return 0
+// sessionBeats: one conversation row can have several sessions; does a candidate
+// replace the session picked so far? The page mirrors it.
+//   online:     1 = the hub says the candidate is online.
+//   bestOnline: 1 = the session picked so far is online.
+//   newer:      1 = the candidate's last message is newer.
+//   result:     1 = take the candidate, 0 = keep the pick.
+// gdp: law online_beats_offline: online < 1 || bestOnline >= 1 || result == 1
+// gdp: law offline_never_beats_online: online >= 1 || bestOnline < 1 || result == 0
+// gdp: law among_equals_newer_wins: (online >= 1 && bestOnline < 1) || (online < 1 && bestOnline >= 1) || newer < 1 || result == 1
+// gdp: law among_equals_older_loses: (online >= 1 && bestOnline < 1) || (online < 1 && bestOnline >= 1) || newer >= 1 || result == 0
+export function sessionBeats(online: number, bestOnline: number, newer: number): number {
+  if (online >= 1 && bestOnline < 1) return 1
+  if (online < 1 && bestOnline >= 1) return 0
+  if (newer >= 1) return 1
+  return 0
+}
+
+// threadListed: is a conversation row in the list? The page mirrors it.
+//   age:          milliseconds since the row's newest message.
+//   limit:        how long a quiet row stays listed.
+//   showArchived: 1 = the owner asked for archived rows too.
+//   result:       1 = list it, 0 = leave it out.
+// gdp: law active_row_listed: age >= limit || result == 1
+// gdp: law quiet_row_hidden: age < limit || showArchived >= 1 || result == 0
+// gdp: law archive_setting_lists_all: showArchived < 1 || result == 1
+export function threadListed(age: number, limit: number, showArchived: number): number {
+  if (showArchived >= 1) return 1
+  if (age >= limit) return 0
   return 1
 }

@@ -22,18 +22,19 @@
     threads: [],
     // The hub has more threads than the page it listed.
     moreThreads: false,
-    // The conversation on screen: one agent and all of its threads.
+    // The conversation on screen: one identity and all of its threads.
     chat: null,
     // The name the hub gives the person using this device.
     actor: 'owner',
-    // Which rows of the chat list are folded open or shut by a tap.
-    fold: new Map(),
-    // The default pin is counted once, not at every list refresh.
-    pinCounted: false,
-    // The live map: null until the hub has answered, then whether it reports
-    // live links; the agents it says are online; the ids it has named.
+    // Which panel is open over the screen: the list, the recipient picker or
+    // the actions of one row.
+    sheet: null,
+    // The row the actions panel is about.
+    actionsFor: null,
+    // Live state: null until the hub has answered, then whether it reports it;
+    // the Mesh ids it says are online; the ids it has named.
     liveLinks: null,
-    liveAgents: new Set(),
+    liveOnline: new Set(),
     liveIds: new Set(),
     activityCursor: null,
     activityRetryAt: 0,
@@ -76,17 +77,27 @@
   const ATTACHMENT_MARKER = /\[attachment:[a-f0-9]{32}\]/g;
   // A Mesh id is <agent>-<harness>-<8 hex>@<host>. The harness is one word, or
   // one word with -code or -cli; everything before it names the agent.
-  const MESH_PEER = /^(.+?)-([a-z0-9]+(?:-code|-cli)?)-[0-9a-f]{8}@([^@]+)$/;
+  const MESH_PEER = /^(.+?)-(claude-code|claude-cli|codex-cli|gemini-cli|oh-my-pi|mcp-bridge|[a-z0-9]+(?:-code|-cli)?)-[0-9a-f]{8}@([^@]+)$/;
   // A service that registers under its own name as the harness, such as the hub itself.
   const TWIN_PEER = /^(.+)-(\1)-[0-9a-f]{8}@([^@]+)$/;
-  // How many of an agent's threads are read for its merged timeline.
+  // A static endpoint has no suffix: <agent>@<harness>, for a harness known by name.
+  const STATIC_PEER = /^([^@]+)@(claude-code|claude-cli|claude|codex-cli|codex|openclaw|anima|hermes|opencode|goose|agy|gemini-cli|gemini|oh-my-pi|pi|reasonix|mcp-bridge)$/;
+  // The system a harness belongs to, and the word that tells two rows apart.
+  const SYSTEMS = {
+    claude: ['claude', 'Claude'], 'claude-code': ['claude', 'Claude'], 'claude-cli': ['claude', 'Claude'],
+    codex: ['codex', 'Codex'], 'codex-cli': ['codex', 'Codex'], gemini: ['gemini', 'Gemini'], 'gemini-cli': ['gemini', 'Gemini'],
+    openclaw: ['openclaw', 'OpenClaw'], anima: ['anima', 'ANIMA'], hermes: ['hermes', 'Hermes'], opencode: ['opencode', 'OpenCode'],
+    goose: ['goose', 'Goose'], agy: ['agy', 'Antigravity'], pi: ['pi', 'Pi'], 'oh-my-pi': ['pi', 'Pi'], reasonix: ['reasonix', 'Reasonix'],
+  };
+  // How many of a row's threads are read for its merged timeline.
   const MAX_CHAT_THREADS = 10;
-  // Any Mesh id inside a longer text.
+  // Any Mesh id inside a longer text: with a suffix, then without one.
   const MESH_ID_IN_TEXT = /[A-Za-z0-9_][A-Za-z0-9._-]*?-[a-z0-9]+-[0-9a-f]{8}@[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*/g;
+  const STATIC_ID_IN_TEXT = /(?<![A-Za-z0-9._%+-])[A-Za-z0-9_][A-Za-z0-9._-]*@(?:claude-code|claude-cli|claude|codex-cli|codex|openclaw|anima|hermes|opencode|goose|agy|gemini-cli|gemini|oh-my-pi|pi|reasonix|mcp-bridge)(?![A-Za-z0-9_-]|\.[A-Za-z0-9])/g;
   // The agent the hub sends this device's messages as.
   const HUB_AGENT = 'garden-hub';
-  // The list row that folds the agents that are not pinned.
-  const OTHERS = '\n';
+  // A conversation with nothing newer than this is left out of the list.
+  const ARCHIVE_MS = 2 * 24 * 60 * 60 * 1000;
   const ACTIVITY_MS = 2000;
   // New mail older than this is listed on the map but draws no link.
   const FRESH_MS = 60_000;
@@ -102,8 +113,8 @@
     'approval-not-granted': 'this device may not approve',
   };
 
-  // Kept on this device only: which agents are pinned, and the last message
-  // seen in each thread.
+  // Kept on this device only: pins, the owner's own names for rows, the row
+  // used last, the archive setting and the last message seen in each thread.
   function stored(key, fallback) {
     try {
       return JSON.parse(window.localStorage.getItem(key)) ?? fallback;
@@ -123,9 +134,16 @@
 
   const readPins = () => {
     const value = stored('ghub.pins', null);
-    return value && Array.isArray(value.list) ? { list: value.list, chosen: value.chosen === true } : { list: [], chosen: false };
+    return value && Array.isArray(value.list) ? value.list : [];
+  };
+  const readNames = () => {
+    const value = stored('ghub.names', null);
+    return value && typeof value === 'object' ? value : {};
   };
   state.pins = readPins();
+  state.names = readNames();
+  state.last = stored('ghub.last', null);
+  state.showArchived = stored('ghub.archived', false) === true;
   state.seen = stored('ghub.seen', null);
 
   const worldMap = window.GhubMap && document.querySelector('#map-canvas')
@@ -133,16 +151,27 @@
     : null;
 
   // ---- names -----------------------------------------------------------
-  // No Mesh id is ever shown: an agent has a short name and an instance is
-  // named by its harness.
+  // No Mesh id is ever shown. A row is one identity: a name on a system.
   function parsePeer(peer) {
     const text = String(peer ?? '');
-    const match = TWIN_PEER.exec(text) ?? MESH_PEER.exec(text);
-    const [agent, harness, host] = match ? match.slice(1) : [text, '', ''];
-    return { agent, harness, host, instance: `${harness}@${host}` };
+    const match = TWIN_PEER.exec(text) ?? MESH_PEER.exec(text) ?? STATIC_PEER.exec(text);
+    const [agent, harness, host = ''] = match ? match.slice(1) : [text, ''];
+    const system = Object.hasOwn(SYSTEMS, harness) ? SYSTEMS[harness][0] : harness;
+    return { agent, harness, host, system };
   }
 
   const isUser = (agent) => agent === state.actor || agent === HUB_AGENT;
+
+  // A plain id takes its system from the harness the hub lists for it.
+  function identityOf(id) {
+    const peer = parsePeer(id);
+    let { system } = peer;
+    if (!peer.harness) {
+      const harness = state.recipients.find((entry) => entry.id === id)?.harness;
+      if (typeof harness === 'string') system = Object.hasOwn(SYSTEMS, harness) ? SYSTEMS[harness][0] : harness;
+    }
+    return { key: `${peer.agent}\n${system}`, agent: peer.agent, system };
+  }
 
   function agentName(agent) {
     if (isUser(agent)) return 'You';
@@ -151,51 +180,45 @@
     return base.charAt(0).toUpperCase() + base.slice(1);
   }
 
-  const knownPeers = () => [
-    ...state.threads.map((thread) => thread.peer),
-    ...state.recipients.map((entry) => entry.id),
-    ...state.liveIds,
-  ].filter(Boolean).map(parsePeer);
+  const systemWord = (system) => Object.values(SYSTEMS).find(([key]) => key === system)?.[1]
+    ?? system.charAt(0).toUpperCase() + system.slice(1);
 
-  // "claude", or "claude 2" when one agent has that harness on two hosts.
-  function instanceName({ agent, harness, host }) {
-    if (!harness) return 'direct';
-    const hosts = new Set(knownPeers().filter((peer) => peer.agent === agent && peer.harness === harness).map((peer) => peer.host));
-    hosts.add(host);
-    return hosts.size > 1 ? `${harness} ${[...hosts].sort().indexOf(host) + 1}` : harness;
+  // Every identity the page has heard of, once.
+  function knownIdentities() {
+    const ids = [...state.threads.map((thread) => thread.peer), ...state.recipients.map((entry) => entry.id), ...state.liveIds];
+    const found = new Map();
+    for (const id of ids) {
+      if (!id || id.startsWith('@')) continue;
+      const identity = identityOf(id);
+      if (identity.agent && !isUser(identity.agent)) found.set(identity.key, identity);
+    }
+    return [...found.values()];
   }
 
-  // "Alpha", or "Alpha (claude)" when the agent has more than one instance.
+  // The owner's own name for the row, else the agent's name, with the system
+  // only when another row has the same name.
+  function label(key, all = knownIdentities()) {
+    if (Object.hasOwn(state.names, key)) return state.names[key];
+    const [agent, system] = key.split('\n');
+    const name = agentName(agent);
+    const shared = all.some((other) => other.key !== key && agentName(other.agent).toLowerCase() === name.toLowerCase());
+    return shared && system ? `${name} · ${systemWord(system)}` : name;
+  }
+
   function meshName(id) {
-    const peer = parsePeer(id);
-    if (!peer.harness) return agentName(id);
-    const several = knownPeers().some((other) => other.agent === peer.agent && other.instance !== peer.instance);
-    return several ? `${agentName(peer.agent)} (${instanceName(peer)})` : agentName(peer.agent);
+    const { key, agent } = identityOf(id);
+    return isUser(agent) ? 'You' : label(key);
   }
 
   // Every remote string goes through here before it is shown.
-  const scrub = (text) => String(text).replace(MESH_ID_IN_TEXT, (id) => meshName(id));
+  const scrub = (text) => String(text).replace(MESH_ID_IN_TEXT, (id) => meshName(id)).replace(STATIC_ID_IN_TEXT, (id) => meshName(id));
 
-  // How a recipient or room member reads: its listed name, else its Mesh name.
+  // How a recipient or room member reads.
   function peerLabel(id) {
+    const { key, system } = identityOf(id);
+    if (Object.hasOwn(state.names, key) || system) return meshName(id);
     const entry = state.recipients.find((item) => item.id === id);
-    if (entry && entry.name && entry.name !== id) return scrub(entry.name);
-    return parsePeer(id).harness ? meshName(id) : scrub(id);
-  }
-
-  // One choice per instance: the id of its newest thread, else the first listed.
-  function pickable(recipients) {
-    const chosen = new Map();
-    for (const entry of recipients) {
-      const peer = parsePeer(entry.id);
-      const key = peer.harness ? `${peer.agent}\n${peer.instance}` : entry.id;
-      const newer = state.threads.find((thread) => {
-        const other = parsePeer(thread.peer);
-        return peer.harness && other.agent === peer.agent && other.instance === peer.instance;
-      });
-      if (!chosen.has(key) || newer?.peer === entry.id) chosen.set(key, entry);
-    }
-    return [...chosen.values()];
+    return scrub(entry?.name || id);
   }
 
   function element(tag, text, className) {
@@ -402,20 +425,33 @@
   // ---- screens ---------------------------------------------------------
   // One screen at a time, like a phone chat app. A screen opened from a list
   // adds a history entry, so the system back button returns to the list.
-  const PARENT_VIEW = { thread: 'chats', compose: 'chats', room: 'rooms' };
+  const PARENT_VIEW = { compose: 'thread', room: 'rooms', rooms: 'thread', needs: 'thread', settings: 'thread' };
   const VIEW_TITLES = { map: 'Map', compose: 'New message', needs: 'Needs you', rooms: 'Rooms', work: 'Work', settings: 'Settings' };
 
-  function showView(name, title) {
+  // `history` is false when the system back button already moved there.
+  function showView(name, title, { history = true } = {}) {
     const previous = document.body.dataset.view;
-    if (PARENT_VIEW[name] && previous !== name) {
+    if (history && PARENT_VIEW[name] && previous !== name) {
       const entry = { view: name };
-      if (PARENT_VIEW[previous]) window.history.replaceState(entry, '');
+      // A panel's entry, or a sibling's, is taken over; anything else is added.
+      if (window.history.state?.sheet || (PARENT_VIEW[previous] && PARENT_VIEW[name] !== previous)) window.history.replaceState(entry, '');
       else window.history.pushState(entry, '');
     }
     document.body.dataset.view = name;
     const heading = $('#appbar-title');
-    if (heading) heading.textContent = scrub(title || VIEW_TITLES[name] || '');
-    const tab = PARENT_VIEW[name] || name;
+    if (heading) {
+      heading.textContent = scrub(title || VIEW_TITLES[name] || '');
+      // On the chat screen the name opens that row's actions.
+      if (name === 'thread') {
+        heading.setAttribute('role', 'button');
+        heading.tabIndex = 0;
+        renderHeader();
+      } else {
+        heading.removeAttribute('role');
+        heading.removeAttribute('tabindex');
+      }
+    }
+    const tab = name === 'map' || name === 'work' ? name : 'chats';
     for (const button of document.querySelectorAll('#tabs button')) {
       if (button.dataset.tab === tab) button.setAttribute('aria-current', 'page');
       else button.removeAttribute('aria-current');
@@ -423,7 +459,6 @@
     const details = $('#hub-details');
     if (details) details.open = name === 'settings';
     syncMap();
-    if (name === 'chats') void pinDefault();
   }
 
   function goBack() {
@@ -455,7 +490,7 @@
     const text = scrub(name);
     let sum = 0;
     for (const char of text) sum = (sum + char.codePointAt(0)) % 6;
-    const words = text.replace(/^[@#]/, '').split(/[\s._-]+/).filter(Boolean);
+    const words = text.replace(/^[@#]/, '').split(/[\s._·-]+/).filter(Boolean);
     const initials = words.slice(0, 2).map((word) => Array.from(word)[0]).join('');
     const node = element('span', initials || '?', `avatar avatar-${sum}`);
     node.setAttribute('aria-hidden', 'true');
@@ -495,8 +530,8 @@
     if (select) {
       const previous = select.value;
       select.replaceChildren();
-      for (const entry of pickable(state.recipients)) {
-        const option = element('option', peerLabel(entry.id));
+      for (const entry of pickable()) {
+        const option = element('option', entry.label);
         option.value = entry.id;
         select.append(option);
       }
@@ -505,8 +540,8 @@
     const groupList = $('#group-list');
     if (groupList) {
       groupList.replaceChildren();
-      for (const entry of pickable(state.recipients)) {
-        const label = element('label', undefined, 'group-item');
+      for (const entry of pickable()) {
+        const item = element('label', undefined, 'group-item');
         const box = document.createElement('input');
         box.type = 'checkbox';
         box.value = entry.id;
@@ -515,56 +550,91 @@
           if (box.checked) state.group.add(entry.id);
           else state.group.delete(entry.id);
         });
-        label.append(box, element('span', peerLabel(entry.id)));
-        groupList.append(label);
+        item.append(box, element('span', entry.label));
+        groupList.append(item);
       }
     }
   }
 
-  // ---- agents ----------------------------------------------------------
-  // The hub lists one thread per Mesh id, so one agent appears many times. The
-  // page shows one conversation per agent, split into instances (a harness on a
-  // host). Anything that is not a Mesh id is its own agent with one instance.
+  // One choice per identity among those the hub lists as recipients: the
+  // address a message to that row goes to.
+  function pickable() {
+    const chosen = new Map();
+    for (const entry of state.recipients) {
+      const { key } = identityOf(entry.id);
+      if (chosen.has(key)) continue;
+      chosen.set(key, { id: chooseSession(sessionsOf(key))?.address ?? entry.id, label: peerLabel(entry.id) });
+    }
+    return [...chosen.values()];
+  }
 
-  // Threads arrive newest first, so the first one seen for an instance is its
-  // newest, and its peer is the address a message to that instance goes to.
+  // ---- rows and sessions -------------------------------------------------
+  // The hub lists one thread per Mesh id. A row gathers the threads of one
+  // identity; each Mesh id behind it is a session. Threads arrive newest
+  // first, and the rows keep that order.
+  const whenOf = (message) => Date.parse(message?.created_at || message?.at);
+
   function agentGroups() {
     const groups = new Map();
     for (const thread of state.threads) {
-      const peer = thread.peer || thread.thread_id;
-      const { agent, harness, host, instance } = parsePeer(peer);
-      let group = groups.get(agent);
+      const { key, agent, system } = identityOf(thread.peer || thread.thread_id);
+      let group = groups.get(key);
       if (!group) {
-        group = { key: `agent:${agent}`, agent, name: agentName(agent), threads: [], instances: [] };
-        groups.set(agent, group);
+        group = { key, agent, system, threads: [], latest: thread.latest_message, latestAt: 0 };
+        groups.set(key, group);
       }
       group.threads.push(thread);
-      let entry = group.instances.find((item) => item.key === instance);
-      if (!entry) {
-        const label = instanceName({ agent, harness, host });
-        entry = { key: instance, harness, host, label, address: peer, threadId: thread.thread_id, latest: thread.latest_message, threadIds: [] };
-        group.instances.push(entry);
-      }
-      entry.threadIds.push(thread.thread_id);
+      group.latestAt = Math.max(group.latestAt, whenOf(thread.latest_message) || 0);
     }
     return [...groups.values()];
   }
 
-  // A thread the list does not hold (an old notification): it is read alone,
-  // and who it is with is not known.
-  function loneThread(threadId) {
-    return {
-      key: `thread:${threadId}`, agent: null, name: 'Conversation', threads: [{ thread_id: threadId }],
-      instances: [{ key: '@', harness: '', host: '', label: 'direct', address: null, threadId, threadIds: [threadId] }],
-    };
+  // The addresses of one row: those it has a thread with, and those the hub
+  // lists as recipients.
+  function sessionsOf(key) {
+    const sessions = new Map();
+    for (const thread of state.threads) {
+      const address = thread.peer || thread.thread_id;
+      if (identityOf(address).key !== key) continue;
+      const known = sessions.get(address);
+      if (known) known.threadIds.push(thread.thread_id);
+      else sessions.set(address, { address, threadId: thread.thread_id, threadIds: [thread.thread_id], latest: thread.latest_message, latestAt: whenOf(thread.latest_message) || 0 });
+    }
+    for (const { id } of state.recipients) {
+      if (!sessions.has(id) && identityOf(id).key === key) sessions.set(id, { address: id, threadId: null, threadIds: [], latest: null, latestAt: 0 });
+    }
+    return [...sessions.values()];
   }
 
-  const isSplit = (chat) => chat.group.instances.length > 1;
-  const instanceOf = (chat, key) => chat.group.instances.find((entry) => entry.key === key) || null;
-  function targetsOf(chat) {
-    const one = instanceOf(chat, chat.target);
-    return one ? [one] : chat.group.instances;
+  const isOnline = (address) => (state.liveLinks === true
+    ? state.liveOnline.has(address)
+    : state.recipients.find((entry) => entry.id === address)?.online === true);
+
+  // Mirrors sessionBeats in tools/ghub-client-rules.ts.
+  function sessionBeats(online, bestOnline, newer) {
+    if ((online >= 1) !== (bestOnline >= 1)) return online >= 1 ? 1 : 0;
+    return newer >= 1 ? 1 : 0;
   }
+
+  // The online session when there is one, else the newest.
+  function chooseSession(sessions) {
+    let best = null;
+    for (const session of sessions) {
+      if (!best || sessionBeats(Number(isOnline(session.address)), Number(isOnline(best.address)), Number(session.latestAt > best.latestAt))) best = session;
+    }
+    return best;
+  }
+
+  // A thread the list does not hold (an old notification): it is read alone,
+  // and who it is with is not known.
+  function loneGroup(threadId) {
+    return { key: `thread:${threadId}`, agent: null, system: '', threads: [{ thread_id: threadId }], latest: null, latestAt: 0 };
+  }
+
+  const groupOf = (chat) => chat.lone
+    ?? agentGroups().find((group) => group.key === chat.key)
+    ?? { key: chat.key, agent: chat.key.split('\n')[0], system: chat.key.split('\n')[1], threads: [], latest: null, latestAt: 0 };
+  const chatLabel = (chat) => (chat.lone ? 'Conversation' : label(chat.key));
 
   const textOf = (message) => (typeof message?.body === 'string' ? message.body.replace(ATTACHMENT_MARKER, '').trim().slice(0, 80) : '');
   const timeOf = (message) => shortTime(message?.created_at || message?.at);
@@ -572,17 +642,17 @@
 
   // Online by the hub's live answer when it gives one, else by the recipient
   // list; null when neither says.
-  function onlineOf(agent) {
-    if (state.liveLinks === true) return state.liveAgents.has(agent);
-    const known = state.recipients.filter((entry) => parsePeer(entry.id).agent === agent).map((entry) => entry.online);
+  function onlineOf(key) {
+    if (state.liveLinks === true) return [...state.liveOnline].some((id) => identityOf(id).key === key);
+    const known = state.recipients.filter((entry) => identityOf(entry.id).key === key).map((entry) => entry.online);
     if (known.includes(true)) return true;
     return known.includes(false) ? false : null;
   }
 
   // Messages from the agent since the last one seen in each thread.
-  function unreadIn(group, threads = group.threads) {
+  function unreadIn(group) {
     let total = 0;
-    for (const thread of threads) {
+    for (const thread of group.threads) {
       const message = thread.latest_message;
       if (!message || !state.seen || !fromAgent(group.agent, message)) continue;
       const seen = state.seen[thread.thread_id];
@@ -601,139 +671,190 @@
     store('ghub.seen', state.seen);
   }
 
-  function foldRow(row, key, open) {
-    row.setAttribute('aria-expanded', String(open));
-    row.addEventListener('click', () => {
-      state.fold.set(key, !open);
-      renderThreads();
-    });
+  // Mirrors threadListed in tools/ghub-client-rules.ts.
+  function threadListed(age, limit, showArchived) {
+    return showArchived >= 1 || age < limit ? 1 : 0;
   }
 
-  // An instance, or every instance, of an expanded agent.
-  function sessionRow(group, entry) {
-    const row = element('button', undefined, 'session');
-    row.type = 'button';
-    const threads = entry ? group.threads.filter((thread) => entry.threadIds.includes(thread.thread_id)) : group.threads;
-    const unread = entry ? unreadIn(group, threads) : 0;
-    row.append(element('span', entry ? entry.label : 'All sessions', 'session-name'));
-    if (unread > 0) row.append(element('span', unread > 99 ? '99+' : unread, 'unread'));
-    if (entry) row.append(element('span', timeOf(threads[0]?.latest_message), 'thread-time'));
-    row.addEventListener('click', () => { void openChat(group, { filter: entry ? entry.key : null }); });
-    return row;
+  // A row whose time is not known is kept.
+  const isListed = (group) => threadListed(group.latestAt ? Date.now() - group.latestAt : 0, ARCHIVE_MS, Number(state.showArchived)) === 1;
+
+  // Pinned rows first, then by newest mail.
+  function listedRows() {
+    const rows = agentGroups().filter(isListed);
+    return [...rows.filter((group) => state.pins.includes(group.key)), ...rows.filter((group) => !state.pins.includes(group.key))];
   }
 
-  // One row per agent. With several instances it opens like an accordion,
-  // otherwise it opens the chat.
-  function agentRows(group) {
-    const split = group.instances.length > 1;
-    const open = split && (state.fold.get(group.agent) ?? state.pins.list.includes(group.agent));
-    const message = group.threads[0].latest_message;
-    const harness = split ? group.instances[0].harness : '';
-    const latest = textOf(message);
-    const row = listRow(group.name, latest && harness ? `${harness}: ${latest}` : latest, timeOf(message), unreadIn(group));
-    if (onlineOf(group.agent) === true) row.querySelector('.avatar').classList.add('online');
-    if (state.chat && state.chat.group.key === group.key) row.setAttribute('aria-current', 'true');
-    // A long press pins or unpins.
+  function rowButton(group, name, preview, time, unread, pick) {
+    const row = listRow(name, preview, time, unread);
+    if (onlineOf(group.key) === true) row.querySelector('.avatar').classList.add('online');
+    if (state.pins.includes(group.key)) row.classList.add('pinned');
+    if (state.chat?.key === group.key) row.setAttribute('aria-current', 'true');
+    row.addEventListener('click', () => pick(group.key));
+    // A long press renames or pins.
     row.addEventListener('contextmenu', (event) => {
       event.preventDefault();
-      togglePin(group.agent);
+      openActions(group.key);
     });
-    if (split) foldRow(row, group.agent, open);
-    else row.addEventListener('click', () => { void openChat(group, { filter: null }); });
-    return open ? [row, sessionRow(group, null), ...group.instances.map((entry) => sessionRow(group, entry))] : [row];
+    return row;
   }
 
   function renderThreads() {
     const list = $('#threads');
     if (!list) return;
     list.replaceChildren();
-    if (!state.threads.length) {
-      list.append(element('p', 'No conversations yet.', 'muted'));
-      return;
+    const rows = listedRows();
+    const all = knownIdentities();
+    for (const group of rows) {
+      list.append(rowButton(group, label(group.key, all), textOf(group.latest), timeOf(group.latest), unreadIn(group), (key) => {
+        closeSheet();
+        void openChat(key);
+      }));
     }
-    const groups = agentGroups();
-    const pinned = groups.filter((group) => state.pins.list.includes(group.agent));
-    const others = groups.filter((group) => !pinned.includes(group));
-    for (const group of pinned) list.append(...agentRows(group));
-    // With nothing pinned there is nothing to fold the rest under.
-    if (pinned.length > 0 && others.length > 0) {
-      const open = state.fold.get(OTHERS) ?? false;
-      const unread = others.reduce((sum, group) => sum + unreadIn(group), 0);
-      const row = listRow('Other agents', others.map((group) => group.name).join(', '), '', unread);
-      row.classList.add('others');
-      foldRow(row, OTHERS, open);
-      list.append(row);
-      if (!open) return;
+    const hidden = agentGroups().length - rows.length;
+    if (!rows.length) list.append(element('p', hidden ? 'Nothing new in the last 2 days.' : 'No conversations yet.', 'muted'));
+    const note = $('#archived-note');
+    if (note) {
+      note.hidden = hidden === 0;
+      note.textContent = `Show ${hidden} archived`;
     }
-    for (const group of others) list.append(...agentRows(group));
+    renderBadges();
   }
 
-  function togglePin(agent) {
-    const list = state.pins.list.includes(agent) ? state.pins.list.filter((name) => name !== agent) : [...state.pins.list, agent];
-    state.pins = { list, chosen: true };
-    store('ghub.pins', state.pins);
-    state.fold.delete(agent);
+  function renderBadges() {
+    const unread = listedRows().filter((group) => group.key !== state.chat?.key).reduce((sum, group) => sum + unreadIn(group), 0);
+    const waiting = state.approvals.length;
+    for (const [selector, count] of [['#menu-badge', unread + waiting], ['#needs-count', waiting], ['#rooms-count', state.rooms.reduce((sum, room) => sum + (room.unread || 0), 0)]]) {
+      const badge = $(selector);
+      if (!badge) continue;
+      badge.textContent = count > 99 ? '99+' : String(count);
+      badge.hidden = count === 0;
+    }
+  }
+
+  function setShowArchived(value) {
+    state.showArchived = value;
+    store('ghub.archived', value);
+    const box = $('#show-archived');
+    if (box) box.checked = value;
     renderThreads();
-    renderPin();
   }
 
-  function renderPin() {
-    const button = $('#pin-agent');
-    if (!button) return;
-    const agent = state.chat?.group.agent ?? null;
-    button.hidden = agent === null;
-    if (agent === null) return;
-    const pinned = state.pins.list.includes(agent);
-    button.setAttribute('aria-pressed', String(pinned));
-    button.setAttribute('aria-label', pinned ? 'Unpin this agent' : 'Pin this agent');
-    button.title = button.getAttribute('aria-label');
+  // ---- panels over the screen ------------------------------------------
+  // The list, the recipient picker and the row actions. One history entry
+  // stands for whichever is open, so the system back button closes it.
+  function drawSheet() {
+    document.body.dataset.sheet = state.sheet ?? '';
   }
 
-  // Until the user pins or unpins, the agent they have written to most is
-  // pinned. Counted once, from the threads the hub lists.
-  // Mirrors defaultPinApplies in tools/ghub-client-rules.ts.
-  function defaultPinApplies(chosen, pinned, written) {
-    return chosen >= 1 || pinned >= 1 || written < 1 ? 0 : 1;
+  function openSheet(name) {
+    if (state.sheet === null) window.history.pushState({ sheet: true }, '');
+    state.sheet = name;
+    drawSheet();
   }
 
-  async function pinDefault() {
-    if (state.pinCounted || !state.paired || state.pins.chosen || state.pins.list.length > 0) return;
+  // `keep` leaves the history entry for a screen that is about to take it.
+  function closeSheet({ keep = false } = {}) {
+    if (state.sheet === null) return;
+    state.sheet = null;
+    drawSheet();
+    if (!keep && window.history.state?.sheet) window.history.back();
+  }
+
+  function openDrawer() {
+    renderThreads();
+    openSheet('drawer');
+    void refreshThreads();
+    void refreshLive().then(renderThreads);
+  }
+
+  // Everyone who can be written to: rows with mail first, then the rest of the
+  // recipients. Archived rows are here too.
+  function openPicker() {
+    const list = $('#picker-list');
+    if (!list) return;
+    const all = knownIdentities();
     const groups = agentGroups();
-    if (groups.length < 2) return;
-    state.pinCounted = true;
-    const counts = await Promise.all(groups.map(async (group) => {
-      const histories = await Promise.all(group.threads.map((thread) => hub(`/api/mail/threads/${encodeURIComponent(thread.thread_id)}?latest=1&limit=100`)));
-      const written = histories.flatMap((history) => history.body?.messages ?? []).filter((message) => !fromAgent(group.agent, message));
-      return { agent: group.agent, count: written.length };
+    const seen = new Set(groups.map((group) => group.key));
+    const rest = state.recipients.map((entry) => identityOf(entry.id))
+      .filter((identity) => !isUser(identity.agent) && !seen.has(identity.key) && seen.add(identity.key))
+      .map((identity) => ({ ...identity, threads: [], latest: null }))
+      .sort((a, b) => label(a.key, all).localeCompare(label(b.key, all)));
+    list.replaceChildren(...[...groups, ...rest].map((group) => {
+      const online = onlineOf(group.key);
+      return rowButton(group, label(group.key, all), online === true ? 'online' : online === false ? 'offline' : '', '', 0, (key) => {
+        closeSheet();
+        void openChat(key, { carry: true });
+      });
     }));
-    const most = counts.sort((a, b) => b.count - a.count)[0];
-    if (!state.paired || !defaultPinApplies(Number(state.pins.chosen), Number(state.pins.list.length > 0), most.count)) return;
-    state.pins = { list: [most.agent], chosen: false };
-    store('ghub.pins', state.pins);
-    renderThreads();
-    renderPin();
+    openSheet('picker');
   }
 
-  // ---- one agent's conversation ----------------------------------------
-  // The newest thread of every instance first, so each chip has something to
-  // show, then the other threads, newest first, up to the limit.
+  function openActions(key) {
+    state.actionsFor = key;
+    renderActions();
+    openSheet('actions');
+  }
+
+  function renderActions() {
+    const key = state.actionsFor;
+    const heading = $('#actions-name');
+    if (key === null || !heading) return;
+    const lone = key.startsWith('thread:');
+    heading.textContent = lone ? 'Conversation' : scrub(label(key));
+    for (const selector of ['#action-rename', '#pin-agent']) {
+      const button = $(selector);
+      if (button) button.hidden = lone;
+    }
+    const pin = $('#pin-agent');
+    if (pin) {
+      pin.setAttribute('aria-pressed', String(state.pins.includes(key)));
+      pin.textContent = state.pins.includes(key) ? 'Unpin' : 'Pin to top';
+    }
+    renderMute();
+  }
+
+  function renameRow() {
+    const key = state.actionsFor;
+    if (key === null) return;
+    const answer = window.prompt('Name for this conversation (empty for the default)', label(key));
+    if (answer === null) return;
+    const name = answer.trim().slice(0, 40);
+    if (name === '') delete state.names[key];
+    else state.names[key] = name;
+    store('ghub.names', state.names);
+    closeSheet();
+    renderNames();
+  }
+
+  // Everywhere a row's name shows.
+  function renderNames() {
+    renderThreads();
+    renderRecipients();
+    renderHeader();
+    renderMessages();
+    renderComposer();
+    syncPlanets();
+  }
+
+  function togglePin(key) {
+    state.pins = state.pins.includes(key) ? state.pins.filter((name) => name !== key) : [...state.pins, key];
+    store('ghub.pins', state.pins);
+    renderThreads();
+    renderActions();
+  }
+
+  // ---- the conversation on screen --------------------------------------
+  // The newest thread of every session first, then the others, newest first,
+  // up to the limit.
   function chatThreadIds(chat) {
+    const group = groupOf(chat);
     const ids = new Set([
       ...(chat.pinned ? [chat.pinned] : []),
-      ...chat.group.instances.map((entry) => entry.threadId),
-      ...chat.group.threads.map((thread) => thread.thread_id),
+      ...(chat.lone ? [] : sessionsOf(chat.key).map((session) => session.threadId).filter(Boolean)),
+      ...group.threads.map((thread) => thread.thread_id),
     ]);
     return [...ids].slice(0, MAX_CHAT_THREADS);
-  }
-
-  const sentByUs = (chat, message) => chat.group.agent !== null && parsePeer(message.from).agent !== chat.group.agent;
-
-  // The instance a message belongs to: the other side of it, or failing that
-  // the instance of the thread it is in.
-  function messageInstance(chat, message, threadId) {
-    const other = parsePeer(sentByUs(chat, message) ? message.to : message.from);
-    if (other.agent === chat.group.agent && instanceOf(chat, other.instance)) return instanceOf(chat, other.instance);
-    return chat.group.instances.find((entry) => entry.threadIds.includes(threadId)) || null;
   }
 
   function chatMessages(chat) {
@@ -743,47 +864,69 @@
       for (const message of chat.histories.get(threadId) || []) rows.push({ threadId, message });
     }
     // One thread keeps the hub's order.
-    const when = (row) => Date.parse(row.message.created_at || row.message.at) || 0;
+    const when = (row) => whenOf(row.message) || 0;
     if (ids.length > 1) rows.sort((a, b) => when(a) - when(b));
     return rows;
   }
 
+  function renderHeader() {
+    const view = document.body.dataset.view;
+    if (view !== 'thread') return;
+    const heading = $('#appbar-title');
+    if (heading) heading.textContent = state.chat ? scrub(chatLabel(state.chat)) : 'Chat';
+  }
+
   // Switching conversations empties the screen and the draft at once, so nothing
   // from the last one can be read or sent under the new name while it loads.
-  function openChat(group, { filter, threadId } = {}) {
-    showView('thread', group.name);
+  // `carry` keeps the draft: the recipient was changed on purpose.
+  function openChat(key, { threadId, lone = null, carry = false } = {}) {
     let chat = state.chat;
-    if (!chat || chat.group.key !== group.key) {
-      chat = { group, filter: null, target: null, pinned: null, histories: new Map(), seen: new Map(), records: new Map(), results: [], sending: false, shown: '' };
+    if (!chat || chat.key !== key) {
+      chat = { key, lone, pinned: null, histories: new Map(), seen: new Map(), record: null, sending: false, shown: '' };
       state.chat = chat;
       setStatus('#reply-status', '');
       const field = $('#reply-body');
-      if (field) field.value = '';
+      if (field && !carry) field.value = '';
       const form = $('#reply-form');
       if (form) form.hidden = true;
       const button = $('#reply-send');
       if (button) button.disabled = false;
       const note = $('#history-note');
       if (note) note.hidden = true;
-      clearAttachments('reply');
-    }
-    chat.group = group;
-    if (filter !== undefined) {
-      chat.filter = filter;
-      chat.target = filter;
+      if (!carry) clearAttachments('reply');
     }
     if (threadId) chat.pinned = threadId;
+    if (!lone) {
+      state.last = key;
+      store('ghub.last', key);
+    }
+    showView('thread');
     renderMessages();
     renderComposer();
-    renderPin();
+    renderThreads();
+    void refreshLive().then(() => { if (state.chat === chat) renderComposer(); });
     return loadChat(chat);
+  }
+
+  // The Chat tab: the row used last, else the one with the newest mail.
+  function openLastChat() {
+    const groups = agentGroups();
+    const key = state.chat?.key
+      ?? (state.last && (groups.some((group) => group.key === state.last) || sessionsOf(state.last).length) ? state.last : null)
+      ?? groups[0]?.key ?? null;
+    if (key !== null) return openChat(key);
+    showView('thread');
+    renderMessages();
+    renderComposer();
+    return undefined;
   }
 
   // A poll reads the newest thread and the ones whose latest message changed.
   async function loadChat(chat, { poll = false } = {}) {
     const ids = chatThreadIds(chat);
-    const latest = (id) => JSON.stringify(chat.group.threads.find((thread) => thread.thread_id === id)?.latest_message ?? null);
-    const wanted = ids.filter((id) => !poll || id === chat.group.instances[0].threadId || !chat.histories.has(id) || chat.seen.get(id) !== latest(id));
+    const threads = groupOf(chat).threads;
+    const latest = (id) => JSON.stringify(threads.find((thread) => thread.thread_id === id)?.latest_message ?? null);
+    const wanted = ids.filter((id) => !poll || id === threads[0]?.thread_id || !chat.histories.has(id) || chat.seen.get(id) !== latest(id));
     const answers = await Promise.all(wanted.map(async (id) => {
       const seen = latest(id);
       return { id, seen, history: await hub(`/api/mail/threads/${encodeURIComponent(id)}?latest=1&limit=100`) };
@@ -796,7 +939,7 @@
       chat.seen.set(id, seen);
     }
     const loaded = ids.filter((id) => chat.histories.has(id)).length;
-    if (loaded === 0) return;
+    if (loaded === 0 && ids.length > 0) return;
     const rows = chatMessages(chat);
     // Redraw only on a change, so reading older messages is not interrupted.
     const shown = JSON.stringify(rows);
@@ -816,8 +959,7 @@
   // What is on screen has been read.
   function seeChat(chat) {
     if (document.body.dataset.view !== 'thread' || document.visibilityState === 'hidden') return;
-    const entry = instanceOf(chat, chat.filter);
-    markSeen(entry ? chat.group.threads.filter((thread) => entry.threadIds.includes(thread.thread_id)) : chat.group.threads);
+    markSeen(groupOf(chat).threads);
   }
 
   // What the timeline on screen leaves out.
@@ -825,82 +967,39 @@
     const note = $('#history-note');
     if (!note) return;
     const parts = [];
-    if (chat.group.threads.length > wanted) parts.push(`Showing ${wanted} of ${chat.group.threads.length} conversations.`);
+    const total = groupOf(chat).threads.length;
+    if (total > wanted) parts.push(`Showing ${wanted} of ${total} conversations.`);
     if (state.moreThreads) parts.push('The hub has older conversations that are not listed here.');
     if (loaded < wanted) parts.push(`${wanted - loaded} conversation(s) could not be loaded.`);
     note.textContent = parts.join(' ');
     note.hidden = parts.length === 0;
   }
 
-  // The instance chips, the recipients and the per-recipient results. An agent
-  // with one instance has none of them.
+  // The chip in the input that names who gets the message.
   function renderComposer() {
     const chat = state.chat;
-    const split = chat !== null && isSplit(chat);
-    const chips = $('#agent-chips');
-    if (chips) {
-      chips.replaceChildren();
-      for (const entry of split ? [{ key: null, label: 'All' }, ...chat.group.instances] : []) {
-        const button = element('button', entry.label);
-        button.type = 'button';
-        button.setAttribute('aria-pressed', String(chat.filter === entry.key));
-        button.addEventListener('click', () => {
-          chat.filter = entry.key;
-          chat.target = entry.key;
-          renderMessages();
-          renderComposer();
-          seeChat(chat);
-          renderThreads();
-        });
-        chips.append(button);
-      }
+    const chip = $('#recipient-chip');
+    if (chip) {
+      chip.textContent = chat ? scrub(chatLabel(chat)) : 'Choose who';
+      const online = chat !== null && onlineOf(chat.key) === true;
+      chip.classList.toggle('online', online);
+      chip.setAttribute('aria-label', `To ${chip.textContent}${online ? ', online' : ''}. Change recipient`);
+      // Who a thread of unknown origin is with cannot be changed from here.
+      chip.disabled = Boolean(chat?.lone);
     }
-    const row = $('#target-row');
-    if (row) row.hidden = !split;
-    const select = $('#reply-target');
-    if (select) {
-      select.replaceChildren();
-      for (const entry of split ? [{ key: '', label: `all ${chat.group.instances.length} sessions` }, ...chat.group.instances] : []) {
-        const option = element('option', entry.label);
-        option.value = entry.key;
-        select.append(option);
-      }
-      if (split) select.value = chat.target ?? '';
-    }
-    const recipients = $('#reply-recipients');
-    if (recipients) {
-      recipients.textContent = split ? `Recipients: ${targetsOf(chat).map((entry) => entry.label).join(', ')}` : '';
-      recipients.hidden = !split;
-    }
-    renderResults();
+    // With no conversation the input is there to pick one from.
+    const form = $('#reply-form');
+    if (form && chat === null) form.hidden = !state.paired;
+    const send = $('#reply-send');
+    if (send && chat === null) send.disabled = true;
     renderMute();
   }
 
-  function renderResults() {
-    const list = $('#reply-results');
-    if (!list) return;
-    const results = state.chat && isSplit(state.chat) ? state.chat.results : [];
-    list.replaceChildren(...results.map((entry) => element('li', `${entry.label}: ${entry.text}`, entry.ok ? undefined : 'error')));
-    list.hidden = results.length === 0;
-  }
-
-  // New threads can add an instance or move an address. An instance that was
-  // picked stays picked, so the recipients never widen on their own.
+  // New threads can rename a row or add a session to it.
   function syncChat() {
-    const chat = state.chat;
-    if (!chat) return;
-    const group = agentGroups().find((entry) => entry.key === chat.group.key);
-    if (!group) return;
-    const shape = (instances) => JSON.stringify(instances.map((entry) => [entry.key, entry.label, entry.address]));
-    const before = shape(chat.group.instances);
-    for (const key of [chat.filter, chat.target]) {
-      const held = instanceOf(chat, key);
-      if (held && !group.instances.some((entry) => entry.key === key)) group.instances.push(held);
-    }
-    chat.group = group;
-    // Redrawn only on a change, so an open target picker is left alone.
-    if (shape(group.instances) !== before) renderComposer();
-    else renderMute();
+    if (!state.chat) return;
+    renderHeader();
+    renderComposer();
   }
 
   // ---- attachments (#364) -------------------------------------------------
@@ -1033,13 +1132,10 @@
     if (!list) return;
     list.replaceChildren();
     const chat = state.chat;
-    if (!chat) return;
-    const split = isSplit(chat);
-    for (const { threadId, message } of chatMessages(chat)) {
+    const agent = chat ? groupOf(chat).agent : null;
+    for (const { message } of chat ? chatMessages(chat) : []) {
       // In a conversation with one agent whatever it did not write is ours.
-      const mine = sentByUs(chat, message);
-      const instance = messageInstance(chat, message, threadId);
-      if (chat.filter !== null && instance?.key !== chat.filter) continue;
+      const mine = agent !== null && parsePeer(message.from).agent !== agent;
       const card = element('article', undefined, mine ? 'message out' : 'message in');
       const meta = element('div', undefined, 'meta');
       meta.append(
@@ -1054,19 +1150,16 @@
       const delivery = message.delivery || {};
       const stage = element('span', stageLabel(delivery), 'stage');
       stage.dataset.stage = stageLabel(delivery);
-      if (split && instance) {
-        card.append(element('div', mine ? `to ${instance.label}` : instance.label, 'sender'));
-        if (!mine) {
-          // Tapping an incoming message answers that instance only.
-          card.addEventListener('click', (event) => {
-            if (event.target.closest('button, a')) return;
-            chat.target = instance.key;
-            renderComposer();
-          });
-        }
-      }
       card.append(body, ...attachmentNodes(message.attachments), meta, stage);
       list.append(card);
+    }
+    const empty = $('#chat-empty');
+    if (empty) {
+      empty.hidden = list.children.length > 0;
+      const name = chat ? chatLabel(chat) : '';
+      empty.replaceChildren(...(chat
+        ? [avatar(name), element('p', `Write to ${name}`)]
+        : [element('p', 'Choose who to write to.')]));
     }
     scrollToEnd(list);
   }
@@ -1076,6 +1169,7 @@
   const approvalKey = (row) => `${row.repo}#${row.number}`;
 
   function renderApprovals() {
+    renderBadges();
     const section = $('#approvals');
     const list = $('#approvals-list');
     if (!section || !list) return;
@@ -1119,6 +1213,7 @@
       state.approvals = [];
       section.hidden = true;
       if (denied) denied.hidden = false;
+      renderBadges();
       return;
     }
     state.approvals = result.body.issues.filter((row) => row && typeof row.repo === 'string'
@@ -1201,12 +1296,13 @@
     renderMute();
   }
 
-  // The instance the mute button acts on: the only one, or the filtered one.
-  // Muting is per thread on the shell, so it covers every thread of the instance.
-  function muteInstance() {
-    const chat = state.chat;
-    if (!chat) return null;
-    return isSplit(chat) ? instanceOf(chat, chat.filter) : chat.group.instances[0];
+  // Muting is per thread on the shell, so a row's button covers all of its
+  // threads. It acts on the row the actions panel is about.
+  function muteThreads() {
+    const key = state.actionsFor ?? state.chat?.key ?? null;
+    if (key === null) return [];
+    const group = state.chat?.key === key ? groupOf(state.chat) : agentGroups().find((entry) => entry.key === key);
+    return group ? group.threads.map((thread) => thread.thread_id) : [];
   }
 
   const isMuted = (info, threadId) => Array.isArray(info.muted) && info.muted.includes(threadId);
@@ -1215,21 +1311,20 @@
     const button = $('#mute-thread');
     if (!button) return;
     const info = state.notify;
-    const instance = muteInstance();
-    button.hidden = !(info && instance);
+    const ids = muteThreads();
+    button.hidden = !(info && ids.length);
     if (button.hidden) return;
-    const muted = instance.threadIds.every((id) => isMuted(info, id));
-    button.textContent = muted ? '🔕' : '🔔';
-    button.setAttribute('aria-label', muted ? 'Unmute this conversation' : 'Mute this conversation');
-    button.title = button.getAttribute('aria-label');
+    const muted = ids.every((id) => isMuted(info, id));
+    button.textContent = muted ? 'Unmute notifications' : 'Mute notifications';
+    button.setAttribute('aria-pressed', String(muted));
   }
 
   async function toggleMute() {
     const info = state.notify;
-    const instance = muteInstance();
-    if (!info || !instance) return;
-    const muted = instance.threadIds.every((id) => isMuted(info, id));
-    for (const id of instance.threadIds) {
+    const ids = muteThreads();
+    if (!info || !ids.length) return;
+    const muted = ids.every((id) => isMuted(info, id));
+    for (const id of ids) {
       if (isMuted(info, id) === muted) await changeNotify({ mute: { thread_id: id, muted: !muted } });
     }
   }
@@ -1260,13 +1355,12 @@
     const find = () => state.threads.find((thread) => thread.thread_id === threadId);
     if (!find()) await refreshThreads();
     const known = find();
+    closeSheet();
     if (!known) {
-      await openChat(loneThread(threadId), { filter: null });
+      await openChat(`thread:${threadId}`, { lone: loneGroup(threadId), threadId });
       return;
     }
-    const { agent, instance } = parsePeer(known.peer || known.thread_id);
-    const group = agentGroups().find((entry) => entry.agent === agent);
-    await openChat(group, { filter: group.instances.length > 1 ? instance : null, threadId });
+    await openChat(identityOf(known.peer || known.thread_id).key, { threadId });
   }
 
   async function refreshStatus() {
@@ -1318,7 +1412,7 @@
       syncChat();
       noteMail();
       renderThreads();
-      if (document.body.dataset.view === 'chats') void pinDefault();
+      renderHeader();
       setStatus('#threads-status', state.threads.length ? `${state.threads.length} thread(s).` : 'No conversations yet.');
     }
   }
@@ -1327,29 +1421,32 @@
   async function refreshOpenView() {
     if (!state.paired || document.visibilityState !== 'visible') return;
     const view = document.body.dataset.view;
-    if (view === 'chats') await refreshThreads();
     // Without live links the map still shows this device's own mail.
-    else if (view === 'map') { if (state.liveLinks !== true) await refreshThreads(); }
+    if (view === 'map') { if (state.liveLinks !== true) await refreshThreads(); }
     else if (view === 'rooms') await refreshRooms();
     else if (view === 'needs') await refreshLanes();
     else if (view === 'work') await (state.lane === 'forge' ? refreshForge() : refreshLanes());
     else if (view === 'room' && state.roomId) await openRoom(state.roomId);
-    else if (view === 'thread' && state.chat) {
+    else if (view === 'thread') {
       const chat = state.chat;
       await refreshThreads();
-      if (state.chat === chat) await loadChat(chat, { poll: true });
+      await refreshLive();
+      if (chat && state.chat === chat) await loadChat(chat, { poll: true });
     }
   }
 
   // ---- the live map ----------------------------------------------------
   // The map is view-only. It draws what the hub reports sent, metadata only,
   // and this device's own mail.
-  const planetOf = (agent) => (isUser(agent) ? window.GhubMap.YOU : agent);
+  const planetOf = (id) => {
+    const { key, agent } = identityOf(id);
+    return isUser(agent) ? window.GhubMap.YOU : key;
+  };
 
   function syncPlanets() {
     if (!worldMap) return;
-    const agents = new Set(knownPeers().map((peer) => peer.agent).filter((agent) => agent && !agent.startsWith('@') && !isUser(agent)));
-    worldMap.setAgents([...agents].map((agent) => ({ key: agent, name: agentName(agent), online: onlineOf(agent) })));
+    const all = knownIdentities();
+    worldMap.setAgents(all.map(({ key }) => ({ key, name: label(key, all), online: onlineOf(key) })));
   }
 
   // The latest message of a thread, when it is new to this page.
@@ -1364,8 +1461,8 @@
       state.mail.set(thread.thread_id, message.id);
       const at = Date.parse(message.created_at || message.at);
       if (!Number.isFinite(at)) continue;
-      const { agent } = parsePeer(thread.peer || thread.thread_id);
-      const [from, to] = fromAgent(agent, message) ? [agent, state.actor] : [state.actor, agent];
+      const peer = thread.peer || thread.thread_id;
+      const [from, to] = fromAgent(parsePeer(peer).agent, message) ? [peer, state.actor] : [state.actor, peer];
       const age = Date.now() - at;
       worldMap.traffic(planetOf(from), planetOf(to), {
         at: Math.min(at, Date.now()), link: age < (first ? window.GhubMap.LINK_TTL_MS : FRESH_MS),
@@ -1378,7 +1475,7 @@
     if (!worldMap) return;
     for (const id of ids) {
       if (typeof id !== 'string' || id.startsWith('@')) continue;
-      worldMap.traffic(window.GhubMap.YOU, planetOf(parsePeer(id).agent));
+      worldMap.traffic(window.GhubMap.YOU, planetOf(id));
     }
   }
 
@@ -1391,17 +1488,40 @@
     note.hidden = text === '';
   }
 
-  function applyActivity(body, first) {
+  // Who the hub says is online, and every id it has named.
+  function readRoster(body) {
     state.liveLinks = true;
-    state.activityCursor = typeof body.cursor === 'string' ? body.cursor : null;
     const ids = (rows) => rows.filter((id) => typeof id === 'string' && id !== '');
-    state.liveAgents = new Set(ids(body.agents.filter((row) => row?.online === true).map((row) => row.id)).map((id) => parsePeer(id).agent));
+    state.liveOnline = new Set(ids(body.agents.filter((row) => row?.online === true).map((row) => row.id)));
+    for (const id of ids(body.agents.map((row) => row?.id))) state.liveIds.add(id);
+  }
+
+  // A hub without the route, or that refuses it, is asked again later.
+  function noRoute(status) {
+    if (status !== 404 && status !== 403) return false;
+    state.liveLinks = false;
+    state.activityRetryAt = Date.now() + FRESH_MS;
+    return true;
+  }
+
+  // The live list outside the map: read once, without moving the map's cursor.
+  async function refreshLive() {
+    if (!state.paired || Date.now() < state.activityRetryAt) return;
+    const result = await hub('/api/device/activity');
+    if (result.dropped || !state.paired) return;
+    if (result.ok && Array.isArray(result.body?.agents)) readRoster(result.body);
+    else noRoute(result.status);
+  }
+
+  function applyActivity(body, first) {
+    readRoster(body);
+    state.activityCursor = typeof body.cursor === 'string' ? body.cursor : null;
     const events = body.events.filter((row) => typeof row?.from === 'string' && typeof row.to === 'string');
-    for (const id of ids([...body.agents.map((row) => row?.id), ...events.flatMap((row) => [row.from, row.to])])) state.liveIds.add(id);
+    for (const id of events.flatMap((row) => [row.from, row.to])) if (id) state.liveIds.add(id);
     syncPlanets();
     for (const event of events) {
       const at = Math.min(Date.parse(event.at) || Date.now(), Date.now());
-      worldMap.traffic(planetOf(parsePeer(event.from).agent), planetOf(parsePeer(event.to).agent), {
+      worldMap.traffic(planetOf(event.from), planetOf(event.to), {
         at, link: Date.now() - at < (first ? window.GhubMap.LINK_TTL_MS : FRESH_MS),
       });
     }
@@ -1428,14 +1548,8 @@
       const result = await hub(`/api/device/activity${since}`);
       if (result.dropped || !state.paired) return;
       const read = result.ok && Array.isArray(result.body?.agents) && Array.isArray(result.body?.events);
-      // A hub without the route, or that refuses it, is asked again later.
-      const missing = result.status === 404 || result.status === 403;
-      state.activityFailed = !read && !missing;
+      state.activityFailed = !read && !noRoute(result.status);
       if (read) applyActivity(result.body, first);
-      else if (missing) {
-        state.liveLinks = false;
-        state.activityRetryAt = Date.now() + FRESH_MS;
-      }
       syncPlanets();
       renderMapNote();
     } finally {
@@ -1460,22 +1574,22 @@
 
   // Everything remembered about one hub goes with it.
   function forgetHub() {
+    closeSheet();
     state.liveLinks = null;
-    state.liveAgents = new Set();
+    state.liveOnline = new Set();
     state.liveIds = new Set();
     state.activityCursor = null;
     state.activityRetryAt = 0;
     state.activityFailed = false;
     state.mail = null;
     state.seen = null;
-    state.pins = { list: [], chosen: false };
-    state.fold = new Map();
-    state.pinCounted = false;
-    store('ghub.seen', null);
-    store('ghub.pins', null);
+    state.pins = [];
+    state.names = {};
+    state.last = null;
+    state.actionsFor = null;
+    for (const key of ['ghub.seen', 'ghub.pins', 'ghub.names', 'ghub.last']) store(key, null);
     worldMap?.clear();
     renderMapNote();
-    renderPin();
   }
 
   // ---- lanes and Forge (#372) ------------------------------------------
@@ -1663,6 +1777,7 @@
   // Fixed members and one shared timeline. Names and messages are text only.
 
   function renderRoomList() {
+    renderBadges();
     const list = $('#rooms-list');
     if (!list) return;
     list.replaceChildren();
@@ -1893,7 +2008,7 @@
   }
 
   // The two functions a test compares with what they stand for.
-  window.ghubRules = { parsePeer, fanoutTargetAction, activityPollAllowed, defaultPinApplies };
+  window.ghubRules = { parsePeer, fanoutTargetAction, activityPollAllowed, sessionBeats, threadListed };
 
   // A stored file belongs to the first message that names it, so every further
   // request uploads a copy of its own.
@@ -1922,12 +2037,12 @@
     const result = await hub('/api/mail/messages', { method: 'POST', body: record.payload });
     if (!result.ok) return { ok: false, reason: result.body?.reason || result.status };
     record.sent = true;
-    sentTo([record.request.to]);
+    if (record.request.to) sentTo([record.request.to]);
     return { ok: true, delivery: result.body?.receipt?.outcome };
   }
 
-  // The message goes once to each target, on that instance's newest thread, and
-  // one refusal does not hide or stop the others.
+  // The message goes to the row's online session, else its newest. A retry of
+  // the same message to the same session repeats the same request.
   async function sendReply(event) {
     event.preventDefault();
     const chat = state.chat;
@@ -1939,80 +2054,63 @@
       setStatus('#reply-status', 'Write a reply first.', 'error');
       return;
     }
-    const content = JSON.stringify([body, files.map((file) => file.id)]);
-    const targets = targetsOf(chat);
-    const rows = [];
-    const due = [];
-    for (const target of targets) {
-      let record = chat.records.get(target.key);
-      const action = fanoutTargetAction(
-        Number(record !== undefined), Number(record?.content === content),
-        Number(record?.sent === true), Number(record?.address === target.address),
-      );
-      if (action === 2) {
-        // A reply answers the last message in the thread, so the hub records the
-        // reply-to link and keeps the conversation in one durable thread.
-        const history = chat.histories.get(target.threadId);
-        const last = history?.length ? history[history.length - 1] : target.latest;
-        record = {
-          content, address: target.address, files, sent: false, payload: null,
-          request: {
-            commandId: newCommandId('reply'),
-            to: target.address || undefined,
-            body: body.trim() === '' ? 'Attachment' : body,
-            threadId: target.threadId,
-            ...(typeof last?.id === 'string' ? { replyTo: last.id } : {}),
-          },
-        };
-        chat.records.set(target.key, record);
-      }
-      const row = { label: target.label, ok: true, text: action === 0 ? 'already sent' : 'sending…' };
-      rows.push(row);
-      if (action !== 0) due.push({ key: target.key, record, row });
-    }
-    chat.results = rows;
-    renderResults();
-    if (due.length === 0) {
-      setStatus('#reply-status', `Already sent to ${targets.map((target) => target.label).join(', ')}. Nothing was sent again.`);
-      return;
-    }
     const button = $('#reply-send');
     chat.sending = true;
     if (button) button.disabled = true;
+    const finish = () => {
+      chat.sending = false;
+      if (button && state.chat === chat) button.disabled = false;
+    };
     setStatus('#reply-status', 'Sending…');
-    let failure = null;
-    await Promise.all(due.map(async ({ key, record, row }) => {
-      const outcome = await sendRecord(record);
-      row.ok = outcome.ok;
-      if (outcome.ok) {
-        const stage = stageLabel(outcome.delivery);
-        row.text = stage === 'accepted' ? 'accepted — not delivered' : stage;
-      } else {
-        failure = outcome.reason;
-        row.text = `failed (${outcome.reason})`;
-        // These requests can never succeed as recorded; the next try is new.
-        if (outcome.reason === 'attachment-expired' || outcome.reason === 'command-id-conflict') chat.records.delete(key);
-      }
-      if (state.chat === chat) renderResults();
-    }));
-    chat.sending = false;
-    if (state.chat !== chat) return;
-    if (button) button.disabled = false;
-    const sent = rows.filter((row) => row.ok).length;
-    const waiting = [...chat.records.values()].some((record) => record.content === content && !record.sent);
-    if (failure !== null) {
-      setStatus('#reply-status', isSplit(chat)
-        ? `Sent to ${sent} of ${rows.length}. Send again to retry only what failed.`
-        : `Reply failed: ${failure}`, 'error');
-    } else if (waiting) {
-      setStatus('#reply-status', 'Sent. Another session has still not received this message.');
-    } else {
-      chat.records.clear();
-      if (bodyField && bodyField.value === body) bodyField.value = '';
-      clearAttachments('reply');
-      setStatus('#reply-status', 'Reply sent.');
+    await refreshLive();
+    // A thread of unknown origin is answered by replying to its last message.
+    const session = chat.lone
+      ? { address: null, threadId: chat.lone.threads[0].thread_id, latest: null }
+      : chooseSession(sessionsOf(chat.key));
+    if (!session) {
+      finish();
+      if (state.chat === chat) setStatus('#reply-status', 'No address to send to yet.', 'error');
+      return;
     }
-    if (sent === 0) return;
+    const content = JSON.stringify([body, files.map((file) => file.id)]);
+    let record = chat.record;
+    const action = fanoutTargetAction(
+      Number(record !== null), Number(record?.content === content),
+      Number(record?.sent === true), Number(record?.address === session.address),
+    );
+    if (action === 2) {
+      // A reply answers the last message with that session in the thread, so the
+      // hub records the reply-to link and keeps one durable thread.
+      const history = session.threadId ? chat.histories.get(session.threadId) ?? [] : [];
+      const last = session.address === null
+        ? history.at(-1)
+        : [...history].reverse().find((message) => message.from === session.address || message.to === session.address) ?? session.latest;
+      record = {
+        content, address: session.address, files, sent: false, payload: null,
+        request: {
+          commandId: newCommandId('reply'),
+          to: session.address || undefined,
+          body: body.trim() === '' ? 'Attachment' : body,
+          ...(session.threadId ? { threadId: session.threadId } : {}),
+          ...(typeof last?.id === 'string' ? { replyTo: last.id } : {}),
+        },
+      };
+      chat.record = record;
+    }
+    const outcome = await sendRecord(record);
+    finish();
+    if (!outcome.ok) {
+      // These requests can never succeed as recorded; the next try is new.
+      if (outcome.reason === 'attachment-expired' || outcome.reason === 'command-id-conflict') chat.record = null;
+      if (state.chat === chat) setStatus('#reply-status', `Reply failed: ${outcome.reason}`, 'error');
+      return;
+    }
+    chat.record = null;
+    if (state.chat !== chat) return;
+    if (bodyField && bodyField.value === body) bodyField.value = '';
+    clearAttachments('reply');
+    setStatus('#reply-status', stageLabel(outcome.delivery) === 'unavailable' ? 'Not delivered: the recipient is unavailable.' : '');
+    await refreshThreads();
     await loadChat(chat);
     await refreshChat();
   }
@@ -2274,9 +2372,35 @@
 
   for (const button of document.querySelectorAll('#tabs button')) {
     button.addEventListener('click', () => {
-      showView(button.dataset.tab);
+      closeSheet();
+      if (button.dataset.tab === 'chats') void openLastChat();
+      else showView(button.dataset.tab);
       void refreshOpenView();
     });
+  }
+  for (const button of document.querySelectorAll('#drawer [data-view]')) {
+    button.addEventListener('click', () => {
+      closeSheet({ keep: true });
+      showView(button.dataset.view);
+      void refreshOpenView();
+    });
+  }
+  const onClick = (selector, run) => {
+    const node = $(selector);
+    if (node) node.addEventListener('click', run);
+  };
+  onClick('#nav-menu', openDrawer);
+  onClick('#recipient-chip', openPicker);
+  onClick('#appbar-title', () => {
+    if (document.body.dataset.view === 'thread' && state.chat) openActions(state.chat.key);
+  });
+  onClick('#action-rename', renameRow);
+  onClick('#archived-note', () => setShowArchived(true));
+  for (const node of document.querySelectorAll('[data-close-sheet]')) node.addEventListener('click', () => closeSheet());
+  const archivedBox = $('#show-archived');
+  if (archivedBox) {
+    archivedBox.checked = state.showArchived;
+    archivedBox.addEventListener('change', () => setShowArchived(archivedBox.checked));
   }
   for (const button of document.querySelectorAll('#work-segments button')) {
     button.addEventListener('click', () => {
@@ -2290,8 +2414,13 @@
   const newMessage = $('#new-message');
   if (newMessage) newMessage.addEventListener('click', () => showView('compose'));
   window.addEventListener('popstate', () => {
+    if (state.sheet !== null) {
+      state.sheet = null;
+      drawSheet();
+      return;
+    }
     const view = document.body.dataset.view;
-    if (PARENT_VIEW[view]) showView(PARENT_VIEW[view]);
+    if (PARENT_VIEW[view]) showView(PARENT_VIEW[view], undefined, { history: false });
   });
   window.setInterval(() => { void refreshOpenView(); }, 10_000);
 
@@ -2360,16 +2489,7 @@
   if (muteButton) {
     muteButton.addEventListener('click', () => { void toggleMute(); });
   }
-  const replyTarget = $('#reply-target');
-  if (replyTarget) {
-    replyTarget.addEventListener('change', () => {
-      if (!state.chat) return;
-      state.chat.target = replyTarget.value || null;
-      renderComposer();
-    });
-  }
-  const pinButton = $('#pin-agent');
-  if (pinButton) pinButton.addEventListener('click', () => { if (state.chat?.group.agent != null) togglePin(state.chat.group.agent); });
+  onClick('#pin-agent', () => { if (state.actionsFor !== null) togglePin(state.actionsFor); });
   // Coming back from a tapped notification opens its conversation.
   document.addEventListener('visibilitychange', () => {
     syncMap();
