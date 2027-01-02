@@ -186,9 +186,9 @@ if [ "$mesh_q_poison_rc" -ne 1 ] || ! grep -q "broken" <<<"$mesh_q_poison_out"; 
   echo "$mesh_q_poison_out"; echo "ERROR: poisoned mesh queue rule was not refused" >&2; exit 1
 fi
 
-echo "==> Paired client rules (expect 67 proven)"
+echo "==> Paired client rules (expect 73 proven)"
 client_out="$(gdp-wired check --no-propose tools/ghub-client-rules.ts 2>&1)" || { echo "$client_out"; exit 1; }
-grep -q "67 of 67 stated laws proven" <<<"$client_out" || { echo "$client_out"; echo "ERROR: client rules not proven" >&2; exit 1; }
+grep -q "73 of 73 stated laws proven" <<<"$client_out" || { echo "$client_out"; echo "ERROR: client rules not proven" >&2; exit 1; }
 
 echo "==> Negative control: status read forwarded without a token (expect broken)"
 set +e
@@ -253,13 +253,22 @@ if [ "$client_fanout_broken_rc" -ne 1 ] || ! grep -q "broken" <<<"$client_fanout
   echo "$client_fanout_broken_out"; echo "ERROR: broken client retry rule was not refused" >&2; exit 1
 fi
 
-echo "==> Negative control: a hidden page that polls, a link past its time, a pin over the user's choice (expect broken)"
+echo "==> Negative control: a hidden page that polls, a link past its time (expect broken)"
 set +e
 client_map_broken_out="$(gdp-wired check --no-propose tests/fixtures/gdp/broken-client-map-rules.ts 2>&1)"
 client_map_broken_rc=$?
 set -e
-if [ "$client_map_broken_rc" -ne 1 ] || ! grep -q "3 broken" <<<"$client_map_broken_out"; then
+if [ "$client_map_broken_rc" -ne 1 ] || ! grep -q "2 broken" <<<"$client_map_broken_out"; then
   echo "$client_map_broken_out"; echo "ERROR: broken client map rules were not refused" >&2; exit 1
+fi
+
+echo "==> Negative control: an offline session over the online one, a quiet row that stays listed, an answered one that still asks (expect broken)"
+set +e
+client_chat_broken_out="$(gdp-wired check --no-propose tests/fixtures/gdp/broken-client-chat-rules.ts 2>&1)"
+client_chat_broken_rc=$?
+set -e
+if [ "$client_chat_broken_rc" -ne 1 ] || ! grep -q "3 broken" <<<"$client_chat_broken_out"; then
+  echo "$client_chat_broken_out"; echo "ERROR: broken client chat rules were not refused" >&2; exit 1
 fi
 
 echo "==> Device approval rules (expect 8 proven)"

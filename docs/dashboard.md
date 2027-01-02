@@ -601,6 +601,19 @@ both the desktop and the Android bridge. A public hub over plain HTTP is
 refused; https anywhere and plain HTTP only to a loopback or private-network
 host are allowed.
 
+The client opens on a live map, with a bottom bar for Map, Chat and Work. Chat
+opens the conversation used last, and the list behind the menu button has one row
+per name and system: the same name on two systems is two rows, several sessions
+of one name on one system are one. A message goes to the session the hub lists as
+online, otherwise to the newest. Rows with nothing new for two days are hidden
+until "Show archived" is turned on. A row can be renamed or pinned; both are
+stored on the device.
+
+"Needs you" lists what agents raised: one row for each name and system whose
+newest message, across all its conversations, is the agent's. Writing back
+removes the row, and the same two-day rule applies. Its count, with the
+approvals waiting, shows on the Chat tab.
+
 Run the desktop client:
 
 ```sh
@@ -656,10 +669,10 @@ refused in `tests/fixtures/gdp/broken-chat-rules.ts` and
 `tests/fixtures/gdp/broken-mesh-rules.ts`. The server, pairing store, mail
 service and Mesh transport import those functions, so the proven code is the
 code that runs. The paired-client decisions live in `tools/ghub-client-rules.ts`
-(26 laws: which routes a shell forwards, that a token is never visible to the
+(73 laws, among them which routes a shell forwards, that a token is never visible to the
 page, when a redeem stores the token, which hub URLs are allowed, that a path
-whose resolved form differs is refused, and which requests the desktop host
-answers), with a
+whose resolved form differs is refused, which requests the desktop host
+answers, which session a message goes to, which rows are listed and which wait for an answer), with a
 broken variant refused in `tests/fixtures/gdp/broken-client-rules.ts`; the
 desktop and Android bridges mirror those proven functions.
 

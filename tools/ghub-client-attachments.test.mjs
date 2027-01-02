@@ -21,6 +21,8 @@ const HTML = readFileSync(new URL('../clients/shared/index.html', import.meta.ur
 const SCRIPT = readFileSync(new URL('../clients/shared/client.js', import.meta.url), 'utf8');
 const TOKEN = 'abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG';
 const ID = '0123456789abcdef0123456789abcdef';
+// Recent, so the list does not treat the thread as archived.
+const RECENT = new Date(Date.now() - 60_000).toISOString();
 const ID_TEXT = 'fedcba9876543210fedcba9876543210';
 const ID_GONE = '00000000000000000000000000000001';
 // A valid 1x1 PNG.
@@ -246,7 +248,7 @@ function openPage(handler) {
 }
 
 const message = (id, extra) => ({
-  id, thread_id: 'thr-1', from: 'codex', to: 'owner', body: 'files', created_at: '2026-12-10T10:00:00.000Z',
+  id, thread_id: 'thr-1', from: 'codex', to: 'owner', body: 'files', created_at: RECENT,
   delivery: { stage: 'delivered', state: 'delivered', provenance: 'mesh-conversation', observed_at: '2026-12-10T10:01:00.000Z' },
   ...extra,
 });
@@ -260,7 +262,7 @@ function pageHub({ posted, uploads, reads }) {
     if (url.pathname === '/api/hub/api/mail/threads') {
       return replyJson({
         source: 'available', actor: 'owner', complete: true, next: null, incomplete_reasons: [], dropped: 0, unavailable_states: [],
-        threads: [{ thread_id: 'thr-1', peer: 'codex', message_count: 1, latest_at: '2026-12-10T10:00:00.000Z', latest_message: message('m1', {}) }],
+        threads: [{ thread_id: 'thr-1', peer: 'codex', message_count: 1, latest_at: RECENT, latest_message: message('m1', {}) }],
       });
     }
     if (url.pathname === '/api/hub/api/mail/threads/thr-1') {

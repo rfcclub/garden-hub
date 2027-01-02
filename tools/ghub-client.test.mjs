@@ -739,6 +739,9 @@ test('CLIENT-8: the Android client keeps its token in EncryptedSharedPreferences
 // 6. The shared client page: pairing, group/colony, stages, threads
 // ---------------------------------------------------------------------------
 
+// Recent, so the list does not treat the thread as archived.
+const minutesAgo = (minutes) => new Date(Date.now() - minutes * 60_000).toISOString();
+
 function openClientDom(handler, { port = null } = {}) {
   const errors = [];
   const virtualConsole = new VirtualConsole();
@@ -907,8 +910,8 @@ test('CLIENT-UI-3: the client page reads durable threads and shows recorded deli
       return replyJson({
         source: 'available', actor: 'owner', complete: true, next: null, incomplete_reasons: [], dropped: 0, unavailable_states: [],
         threads: [{
-          thread_id: 'thr-1', peer: 'codex', message_count: 2, latest_at: '2026-12-10T10:02:00.000Z',
-          latest_message: { id: 'm2', thread_id: 'thr-1', from: 'codex', to: 'owner', body: 'on it', created_at: '2026-12-10T10:02:00.000Z', delivery: { stage: 'answered', state: 'answered', provenance: 'mesh-conversation', observed_at: '2026-12-10T10:02:00.000Z' } },
+          thread_id: 'thr-1', peer: 'codex', message_count: 2, latest_at: minutesAgo(8),
+          latest_message: { id: 'm2', thread_id: 'thr-1', from: 'codex', to: 'owner', body: 'on it', created_at: minutesAgo(8), delivery: { stage: 'answered', state: 'answered', provenance: 'mesh-conversation', observed_at: minutesAgo(8) } },
         }],
       });
     }
@@ -916,8 +919,8 @@ test('CLIENT-UI-3: the client page reads durable threads and shows recorded deli
       return replyJson({
         source: 'available', actor: 'owner', thread_id: 'thr-1', complete: true, next: null, incomplete_reasons: [], dropped: 0, unavailable_states: [],
         messages: [
-          { id: 'm1', thread_id: 'thr-1', from: 'owner', to: 'codex', body: 'stand-up?', created_at: '2026-12-10T10:00:00.000Z', delivery: { stage: 'delivered', state: 'delivered', provenance: 'mesh-conversation', observed_at: '2026-12-10T10:01:00.000Z' } },
-          { id: 'm2', thread_id: 'thr-1', from: 'codex', to: 'owner', body: 'on it', created_at: '2026-12-10T10:02:00.000Z', reply_to: 'm1', delivery: { stage: 'answered', state: 'answered', provenance: 'mesh-conversation', observed_at: '2026-12-10T10:02:00.000Z' } },
+          { id: 'm1', thread_id: 'thr-1', from: 'owner', to: 'codex', body: 'stand-up?', created_at: minutesAgo(10), delivery: { stage: 'delivered', state: 'delivered', provenance: 'mesh-conversation', observed_at: minutesAgo(9) } },
+          { id: 'm2', thread_id: 'thr-1', from: 'codex', to: 'owner', body: 'on it', created_at: minutesAgo(8), reply_to: 'm1', delivery: { stage: 'answered', state: 'answered', provenance: 'mesh-conversation', observed_at: minutesAgo(8) } },
         ],
       });
     }
@@ -979,10 +982,22 @@ test('CLIENT-UI-SCREENS: one screen at a time; the pairing screen is gone once p
     await waitFor(() => doc.querySelectorAll('#messages .message').length === 2, 'history shown');
     assert.deepEqual([...doc.querySelectorAll('#messages .message')].map((node) => node.classList.contains('out')), [true, false]);
 
-    doc.getElementById('nav-back').click();
-    await waitFor(() => view() === 'chats', 'back to the list');
-    doc.querySelector('#tabs [data-tab="settings"]').click();
+    // The list is behind the menu; the system back button closes it.
+    doc.getElementById('nav-menu').click();
+    assert.equal(doc.body.dataset.sheet, 'drawer');
+    dom.window.history.back();
+    await waitFor(() => doc.body.dataset.sheet === '', 'list closed');
+    assert.equal(view(), 'thread');
+
+    // A screen opened from the list goes back to the conversation.
+    doc.getElementById('nav-menu').click();
+    doc.querySelector('#drawer [data-view="settings"]').click();
     assert.equal(view(), 'settings');
+    assert.equal(doc.body.dataset.sheet, '');
+    doc.getElementById('nav-back').click();
+    await waitFor(() => view() === 'thread', 'back to the conversation');
+    doc.getElementById('nav-menu').click();
+    doc.querySelector('#drawer [data-view="settings"]').click();
     doc.getElementById('unpair').click();
     await waitFor(() => view() === 'pairing', 'pairing screen back');
     assert.equal(doc.getElementById('pairing').hidden, false);
