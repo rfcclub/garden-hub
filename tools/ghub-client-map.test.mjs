@@ -207,6 +207,8 @@ test('MAP-8: animation and polling stop when the page is hidden or another scree
   await waitFor(() => place() !== first, 'drift');
 
   const still = async (label) => {
+    // A reply already on its way may still redraw once.
+    await new Promise((resolve) => setTimeout(resolve, 100));
     const [at, polls] = [place(), page.log.activity.length];
     await new Promise((resolve) => setTimeout(resolve, 2300));
     assert.equal(place(), at, label);
