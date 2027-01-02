@@ -77,6 +77,8 @@
   // A Mesh id is <agent>-<harness>-<8 hex>@<host>. The harness is one word, or
   // one word with -code or -cli; everything before it names the agent.
   const MESH_PEER = /^(.+?)-([a-z0-9]+(?:-code|-cli)?)-[0-9a-f]{8}@([^@]+)$/;
+  // A service that registers under its own name as the harness, such as the hub itself.
+  const TWIN_PEER = /^(.+)-(\1)-[0-9a-f]{8}@([^@]+)$/;
   // How many of an agent's threads are read for its merged timeline.
   const MAX_CHAT_THREADS = 10;
   // Any Mesh id inside a longer text.
@@ -135,7 +137,7 @@
   // named by its harness.
   function parsePeer(peer) {
     const text = String(peer ?? '');
-    const match = MESH_PEER.exec(text);
+    const match = TWIN_PEER.exec(text) ?? MESH_PEER.exec(text);
     const [agent, harness, host] = match ? match.slice(1) : [text, '', ''];
     return { agent, harness, host, instance: `${harness}@${host}` };
   }

@@ -116,10 +116,11 @@ export function planPoll({ cursor, latest, muted, enabled, paired }) {
 // and the harness only.
 const MESH_ID_IN_TEXT = /[A-Za-z0-9_][A-Za-z0-9._-]*?-[a-z0-9]+-[0-9a-f]{8}@[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*/g;
 const MESH_PEER = /^(.+?)-([a-z0-9]+(?:-code|-cli)?)-[0-9a-f]{8}@[^@]+$/;
+const TWIN_PEER = /^(.+)-(\1)-[0-9a-f]{8}@([^@]+)$/;
 
 export function withoutMeshIds(text) {
   return String(text).replace(MESH_ID_IN_TEXT, (id) => {
-    const [, agent, harness] = MESH_PEER.exec(id);
+    const [, agent, harness] = TWIN_PEER.exec(id) ?? MESH_PEER.exec(id);
     return `${agent.charAt(0).toUpperCase()}${agent.slice(1)} (${harness})`;
   });
 }

@@ -10,13 +10,15 @@ object NotifyRules {
     // agent and the harness only. Same patterns as tools/ghub-notify-poll.mjs.
     private val MESH_ID_IN_TEXT = Regex("""[A-Za-z0-9_][A-Za-z0-9._-]*?-[a-z0-9]+-[0-9a-f]{8}@[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*""")
     private val MESH_PEER = Regex("""^(.+?)-([a-z0-9]+(?:-code|-cli)?)-[0-9a-f]{8}@[^@]+$""")
+    private val TWIN_PEER = Regex("""^(.+)-(\1)-[0-9a-f]{8}@([^@]+)$""")
 
     fun withoutMeshIds(text: String): String = MESH_ID_IN_TEXT.replace(text) { found ->
-        val parts = MESH_PEER.find(found.value)
+        val parts = TWIN_PEER.find(found.value) ?: MESH_PEER.find(found.value)
         if (parts == null) {
             found.value.substringBefore('@')
         } else {
-            val (agent, harness) = parts.destructured
+            val agent = parts.groupValues[1]
+            val harness = parts.groupValues[2]
             "${agent.replaceFirstChar { it.uppercase() }} ($harness)"
         }
     }

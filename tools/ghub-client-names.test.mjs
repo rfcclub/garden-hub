@@ -167,10 +167,19 @@ test('NAMES-2: a notification names the agent and harness, not the id', () => {
   assert.equal(LEAK.test(JSON.stringify([describeNotification(items[1], true), summaryNotification(items, true)])), false);
 });
 
+test('NAMES-4: a service registered under its own name keeps that name', () => {
+  const hub = id('garden-hub', 'garden-hub', '6666ffff', 'host-a');
+  const pattern = new RegExp(/const TWIN_PEER = \/(.*)\/;/.exec(SCRIPT)[1]);
+  assert.deepEqual(pattern.exec(hub).slice(1), ['garden-hub', 'garden-hub', 'host-a']);
+  for (const other of [ALPHA, GAMMA]) assert.equal(pattern.exec(other), null);
+  const items = latestFromThreads({ threads: [{ thread_id: 't', peer: hub, latest_message: message('m', hub, 'owner', 'hi') }] });
+  assert.equal(describeNotification(items[0], true).title, 'Garden-hub (garden-hub)');
+});
+
 test('NAMES-3: the Android notification uses the same patterns and applies them', () => {
   const rules = read('../android/app/src/main/java/com/anima/gardenhub/NotifyRules.kt');
   const poll = read('./ghub-notify-poll.mjs');
-  for (const name of ['MESH_ID_IN_TEXT', 'MESH_PEER']) {
+  for (const name of ['MESH_ID_IN_TEXT', 'MESH_PEER', 'TWIN_PEER']) {
     const js = new RegExp(`const ${name} = /(.*)/g?;`).exec(poll)[1];
     const kotlin = new RegExp(`${name} = Regex\\("""(.*)"""\\)`).exec(rules)[1];
     assert.equal(kotlin, js, name);
