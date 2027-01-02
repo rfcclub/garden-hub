@@ -1,0 +1,50 @@
+<!doctype html>
+<!-- Development only, not shipped with any client: the live map of
+     clients/shared/map.js with invented agents and random traffic. Open the
+     file in a browser. ?every=1200 sets the milliseconds between messages. -->
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Map preview</title>
+  <link rel="stylesheet" href="../../clients/shared/client.css">
+</head>
+<body data-view="map">
+  <header id="appbar"><div class="appbar-title"><h1>Map</h1></div></header>
+  <main>
+    <section id="chat">
+      <div class="view" data-name="map">
+        <div class="map-stage">
+          <svg id="map-canvas" role="group" aria-label="Agents and who is sending to whom"></svg>
+          <p id="map-label" hidden></p>
+        </div>
+        <ul id="map-recent" class="map-recent"></ul>
+      </div>
+    </section>
+  </main>
+  <script src="../../clients/shared/map.js"></script>
+  <script>
+    const names = ['Alpha', 'Beta', 'Gamma', 'Delta', 'Epsilon', 'Zeta', 'Eta', 'Theta'];
+    const agents = names.map((name, i) => ({ key: name.toLowerCase(), name, online: i < 5 ? true : i === 5 ? null : false }));
+    const map = window.GhubMap.create({
+      svg: document.getElementById('map-canvas'),
+      recent: document.getElementById('map-recent'),
+      label: document.getElementById('map-label'),
+    });
+    map.setAgents(agents);
+    map.start();
+
+    const talkers = [window.GhubMap.YOU, ...agents.filter((agent) => agent.online).map((agent) => agent.key)];
+    const pick = (list) => list[Math.floor(Math.random() * list.length)];
+    function send() {
+      const from = pick(talkers);
+      const to = pick(talkers.filter((key) => key !== from));
+      map.traffic(from, to);
+      // Some messages get an answer a moment later.
+      if (Math.random() < 0.4) setTimeout(() => map.traffic(to, from), 900);
+    }
+    send();
+    setInterval(send, Number(new URLSearchParams(location.search).get('every')) || 1200);
+  </script>
+</body>
+</html>

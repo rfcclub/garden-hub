@@ -46,12 +46,14 @@ form { display: flex; flex-direction: column; gap: 8px; }
 #mute-thread { background: none; font-size: 20px; padding: 6px 8px; }
 body:not([data-view="thread"]):not([data-view="room"]):not([data-view="compose"]) #nav-back,
 body:not([data-view="thread"]) #mute-thread,
+body:not([data-view="thread"]) #pin-agent,
 body:not([data-view="pairing"]):not([data-view="settings"]) #connection,
 body[data-view="thread"] #appbar-brand,
 body[data-view="room"] #appbar-brand,
 body[data-view="compose"] #appbar-brand,
 #appbar-title:empty { display: none; }
 body[data-view="pairing"] #appbar-title, body[data-view="chats"] #appbar-title { display: none; }
+body[data-view="map"] #appbar-brand { display: none; }
 body[data-view="rooms"] #appbar-brand, body[data-view="needs"] #appbar-brand, body[data-view="work"] #appbar-brand, body[data-view="settings"] #appbar-brand { display: none; }
 
 main { flex: 1; min-height: 0; overflow-y: auto; position: relative; }
@@ -93,6 +95,8 @@ body:not([data-view="settings"]) #unpair-area { display: none; }
 .thread-top { display: flex; justify-content: space-between; gap: 8px; align-items: baseline; }
 .thread-peer { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .thread-time { flex: 0 0 auto; font-size: 12px; color: var(--muted); }
+.thread-bottom { display: flex; align-items: center; gap: 8px; }
+.thread-bottom small { flex: 1; min-width: 0; }
 .thread-main small { display: block; color: var(--muted); font-size: 14px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-height: 20px; }
 .unread { flex: 0 0 auto; min-width: 22px; padding: 1px 7px; border-radius: 999px; background: var(--accent); color: #06120f; font-size: 12px; font-weight: 700; text-align: center; }
 .list > p { text-align: center; padding: 40px 20px; }
@@ -123,6 +127,42 @@ body:not([data-view="settings"]) #unpair-area { display: none; }
 .attachment-image { display: block; max-width: 100%; max-height: 300px; border-radius: 10px; margin: 4px 0; }
 .attachment-download { background: rgba(255, 255, 255, 0.08); margin: 4px 0; }
 
+.avatar { position: relative; }
+.avatar.online::after { content: ''; position: absolute; right: 1px; bottom: 1px; width: 11px; height: 11px; border-radius: 50%; background: #4dc95f; border: 2px solid var(--bg); }
+.thread[aria-expanded] .thread-peer::after { content: ' \25BE'; color: var(--muted); font-weight: 400; }
+.thread[aria-expanded="false"] .thread-peer::after { content: ' \25B8'; }
+.list .session { display: flex; align-items: center; gap: 10px; width: 100%; padding: 9px 14px 9px 74px; background: none; border-radius: 0; text-align: left; font-size: 14px; }
+.list .session:active { background: var(--panel-2); }
+.session-name { flex: 1; min-width: 0; }
+
+/* The chat list is light, like a phone messenger. */
+body[data-view="chats"], .view[data-name="chats"] { color-scheme: light; --bg: #ffffff; --panel: #ffffff; --panel-2: #f1f3f5; --line: #e7e9ec; --text: #111418; --muted: #878e95; --accent: #2f8ee0; }
+.view[data-name="chats"] { background: var(--bg); color: var(--text); }
+.view[data-name="chats"] .unread { background: #3390ec; color: #fff; }
+.view[data-name="chats"] .fab { background: #3390ec; color: #fff; }
+
+/* The map is a dark, calm sky. */
+body[data-view="map"] .view[data-name="map"] { display: flex; height: 100%; background: #080d14; }
+.map-stage { flex: 1; min-height: 0; position: relative; }
+#map-canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
+#map-label { position: absolute; left: 12px; right: 12px; top: 8px; margin: 0; padding: 8px 12px; border-radius: 10px; background: rgba(23, 33, 43, 0.94); font-size: 13px; overflow-wrap: anywhere; }
+.map-recent { list-style: none; margin: 0; padding: 8px 16px 10px; font-size: 13px; color: var(--muted); min-height: 5.6em; }
+.map-recent:empty::after { content: 'No exchanges yet.'; }
+.map-planet { cursor: pointer; outline: none; }
+.map-planet text { fill: #c9d5e1; font-size: 12px; }
+.map-hit { fill: transparent; }
+.map-planet.colour-0 .map-body { fill: #ff7d9b; } .map-planet.colour-1 .map-body { fill: #ffa94d; } .map-planet.colour-2 .map-body { fill: #b197fc; }
+.map-planet.colour-3 .map-body { fill: #69db7c; } .map-planet.colour-4 .map-body { fill: #4dd4e8; } .map-planet.colour-5 .map-body { fill: #6ea8fe; }
+.map-planet.you .map-body { fill: #f1f5f9; }
+.map-planet.unknown .map-body { opacity: 0.6; }
+.map-planet.offline .map-body { opacity: 0.25; }
+.map-planet.offline text { fill: #5c6b7a; }
+.map-planet.selected .map-body, .map-planet:focus-visible .map-body { stroke: #fff; stroke-width: 3; }
+.map-link path { fill: none; stroke: #5fb8a6; stroke-width: 1.5; }
+.map-particle { fill: #eafffa; }
+#pin-agent { background: none; font-size: 18px; padding: 6px 8px; }
+#pin-agent[aria-pressed="false"] { opacity: 0.4; }
+
 .composer { gap: 2px; padding: 6px 8px; background: var(--panel); }
 .composer-row { display: flex; gap: 6px; align-items: flex-end; }
 .composer textarea { flex: 1; resize: none; min-height: 42px; max-height: 130px; border-radius: 21px; field-sizing: content; }
@@ -150,6 +190,15 @@ body[data-view="pairing"] #tabs, body[data-view="thread"] #tabs, body[data-view=
 .segments button { flex: 1; border-radius: 999px; font-size: 13px; padding: 7px 4px; }
 .segments button[aria-pressed="true"] { background: var(--accent); color: #06120f; font-weight: 600; }
 .page-status { padding: 4px 16px; }
+.chips { overflow-x: auto; flex: 0 0 auto; }
+.chips button { flex: 0 0 auto; padding: 6px 14px; }
+.chips:empty { display: none; }
+.target-row { display: flex; gap: 8px; align-items: center; }
+.target-row label { margin: 0; flex: 0 0 auto; }
+.target-row select { padding: 5px 8px; font-size: 13px; }
+#reply-recipients { font-size: 12px; overflow-wrap: anywhere; max-height: 4.5em; overflow-y: auto; }
+#reply-results { margin: 0; font-size: 12px; max-height: 6em; overflow-y: auto; }
+#reply-results li { padding: 2px 0; }
 .counts { display: flex; gap: 4px; padding: 4px 12px; }
 .counts:empty { display: none; }
 .counts div { flex: 1; min-width: 0; background: var(--panel); border-radius: 10px; text-align: center; padding: 6px 2px; font-size: 11px; color: var(--muted); }

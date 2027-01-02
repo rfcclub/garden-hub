@@ -58,6 +58,7 @@ import { qrSvg } from './ghub-qr.mjs';
 import { normalizeHubAddress, pairingPayload } from './ghub-hub-address.mjs';
 import { chatAccess } from './ghub-chat-rules.ts';
 import { readForgeStatus } from './ghub-forge.mjs';
+import { readMeshActivity } from './ghub-mesh-activity.mjs';
 import { AttachmentError } from './ghub-attachments.mjs';
 import { createMeshTransport } from './ghub-mesh-transport.mjs';
 import { createHarnessTransport } from './ghub-transport-harness.mjs';
@@ -1281,6 +1282,7 @@ export function createDashboardServer(options = {}) {
     ?? (dbPath ? join(dirname(dbPath), 'logs', 'server.log') : undefined);
   const laneProviders = laneLogPath ? createLaneProviderSource(laneLogPath) : null;
   const forgeUrl = options.forgeUrl ?? process.env.GHUB_FORGE_URL ?? null;
+  const meshActivityDb = options.meshActivityDb ?? process.env.GHUB_MESH_DB ?? null;
 
   const envAllowedHosts = process.env.GHUB_DASHBOARD_ALLOWED_HOSTS;
   const resolvedAllowedHosts = options.allowedHosts !== undefined
@@ -1856,6 +1858,10 @@ export function createDashboardServer(options = {}) {
       return json(res, 401, { error: 'Unauthorized', reason: 'invalid-credentials' }, { 'WWW-Authenticate': 'Bearer' });
     }
     if (url.pathname === '/api/device/lanes') return json(res, 200, workOrdersPage());
+    if (url.pathname === '/api/device/activity') {
+      const activity = readMeshActivity(meshActivityDb, url.searchParams.get('since'), now?.());
+      return activity === null ? json(res, 404, { error: 'Not found', reason: 'not-configured' }) : json(res, 200, activity);
+    }
     return json(res, 200, await readForgeStatus(forgeUrl));
   }
 
@@ -2538,7 +2544,7 @@ export function createDashboardServer(options = {}) {
 
     // Paired-device approval routes (#265) authenticate with the device token
     // alone, so they run before the owner gate and never accept its credentials.
-    if (url.pathname === '/api/device/lanes' || url.pathname === '/api/device/forge') {
+    if (url.pathname === '/api/device/lanes' || url.pathname === '/api/device/forge' || url.pathname === '/api/device/activity') {
       return void handleDeviceStatus(req, res, url, host, origin);
     }
 

@@ -26,7 +26,7 @@ $tools = @(
   'ghub-desktop.mjs', 'ghub-client.mjs', 'ghub-client-rules.ts', 'ghub-hub-address.mjs',
   'ghub-secure-store.mjs', 'ghub-notify-poll.mjs', 'ghub-notify-rules.ts', 'ghub-notify-windows.mjs'
 )
-$pages = @('index.html', 'client.js', 'client.css')
+$pages = @('index.html', 'map.js', 'client.js', 'client.css')
 
 # Node runs the app. Use the one named, or the one on the path, and keep a copy
 # so the app does not depend on what is installed later.

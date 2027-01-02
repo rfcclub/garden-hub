@@ -969,13 +969,13 @@ test('CLIENT-UI-SCREENS: one screen at a time; the pairing screen is gone once p
 
   try {
     await waitFor(() => doc.querySelectorAll('#threads .thread').length === 1, 'thread listed');
-    assert.equal(view(), 'needs');
+    assert.equal(view(), 'map');
     assert.equal(doc.getElementById('pairing').hidden, true);
     doc.querySelector('#tabs [data-tab="chats"]').click();
 
     doc.querySelector('#threads .thread').click();
     assert.equal(view(), 'thread');
-    assert.equal(doc.getElementById('appbar-title').textContent, 'codex');
+    assert.equal(doc.getElementById('appbar-title').textContent, 'Codex');
     await waitFor(() => doc.querySelectorAll('#messages .message').length === 2, 'history shown');
     assert.deepEqual([...doc.querySelectorAll('#messages .message')].map((node) => node.classList.contains('out')), [true, false]);
 

@@ -37,6 +37,7 @@ const CLIENT_DIR = join(ROOT, 'clients', 'shared');
 const ASSETS = new Map([
   ['/', ['index.html', 'text/html; charset=utf-8']],
   ['/index.html', ['index.html', 'text/html; charset=utf-8']],
+  ['/map.js', ['map.js', 'text/javascript; charset=utf-8']],
   ['/client.js', ['client.js', 'text/javascript; charset=utf-8']],
   ['/client.css', ['client.css', 'text/css; charset=utf-8']],
 ]);

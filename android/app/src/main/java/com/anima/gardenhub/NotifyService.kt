@@ -151,7 +151,7 @@ class NotifyService : Service() {
     private fun post(outcome: NotifyRules.Outcome, showText: Boolean) {
         val manager = notificationManager()
         if (outcome.summary) {
-            val names = outcome.notify.map { it.peer }.distinct().joinToString(", ")
+            val names = outcome.notify.map { NotifyRules.withoutMeshIds(it.peer) }.distinct().joinToString(", ")
             manager.notify(SUMMARY_ID, message(
                 title = "${outcome.notify.size} new messages",
                 text = names,
@@ -162,8 +162,8 @@ class NotifyService : Service() {
         }
         for (item in outcome.notify) {
             manager.notify(item.threadId.hashCode(), message(
-                title = item.peer,
-                text = item.body.take(MAX_TEXT),
+                title = NotifyRules.withoutMeshIds(item.peer),
+                text = NotifyRules.withoutMeshIds(item.body).take(MAX_TEXT),
                 threadId = item.threadId,
                 showText = showText,
             ))

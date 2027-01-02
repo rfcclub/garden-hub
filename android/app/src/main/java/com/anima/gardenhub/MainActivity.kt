@@ -168,7 +168,8 @@ class MainActivity : AppCompatActivity() {
 
         webView = WebView(this)
         webView.settings.javaScriptEnabled = true
-        webView.settings.domStorageEnabled = false
+        // The page keeps pinned agents and what was last seen; no token or message text.
+        webView.settings.domStorageEnabled = true
         webView.settings.allowFileAccess = false
         webView.settings.allowContentAccess = false
         webView.settings.mediaPlaybackRequiresUserGesture = true

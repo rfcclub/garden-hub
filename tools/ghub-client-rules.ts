@@ -18,7 +18,7 @@
 //              5 = issue approval (POST /api/device/approve) (#265),
 //              6 = attachment upload (POST /api/mail/attachments) (#364),
 //              7 = attachment read (GET /api/mail/attachments/<id>) (#364),
-//              8 = lane or Forge status (GET /api/device/lanes, /forge) (#372).
+//              8 = lane, Forge or map status (GET /api/device/lanes, /forge, /activity) (#372).
 //   hasToken:  1 = the shell holds a stored, unrevoked device token.
 //   secureTransport: 1 = the hub URL is https or loopback (approvalTransportAllowed).
 //   result:    1 = forward, 0 = refuse.
@@ -194,4 +194,83 @@ export function shellRequestAllowed(originPresent: number, originMatches: number
   if (originPresent >= 1) return originMatches >= 1 ? 1 : 0
   if (safeMethod >= 1) return clientHeader >= 1 ? 1 : 0
   return 0
+}
+
+// fanoutTargetAction: what "Send" does for one target of a message that goes
+// to several sessions of an agent, one POST each. The page keeps one record per
+// target and mirrors this function (clients/shared/client.js).
+//   recorded:    1 = this target was tried before.
+//   sameMessage: 1 = the record holds the same text and files as the draft.
+//   sent:        1 = the hub accepted the recorded send.
+//   sameAddress: 1 = the target still has the address the record was sent to.
+//   result:      0 = send nothing, 1 = repeat the recorded request with its
+//                command id, 2 = send a new request with a new command id.
+// A retry never resends to a target that already has the message, and repeats
+// a failed request unchanged, so a send that did reach the hub is not doubled.
+// The hub refuses a command id reused with another payload.
+// gdp: law sent_target_never_resent: recorded < 1 || sameMessage < 1 || sent < 1 || result == 0
+// gdp: law untried_target_never_skipped: result != 0 || recorded >= 1
+// gdp: law changed_message_never_skipped: result != 0 || sameMessage >= 1
+// gdp: law unsent_target_never_skipped: result != 0 || sent >= 1
+// gdp: law untried_target_gets_new_command: recorded >= 1 || result == 2
+// gdp: law changed_message_gets_new_command: sameMessage >= 1 || result == 2
+// gdp: law moved_target_gets_new_command: sent >= 1 || sameAddress >= 1 || result == 2
+// gdp: law retry_repeats_command: recorded < 1 || sameMessage < 1 || sent >= 1 || sameAddress < 1 || result == 1
+export function fanoutTargetAction(recorded: number, sameMessage: number, sent: number, sameAddress: number): number {
+  if (recorded < 1) return 2
+  if (sameMessage < 1) return 2
+  if (sent >= 1) return 0
+  if (sameAddress < 1) return 2
+  return 1
+}
+
+// activityPollAllowed: may the page ask the hub for live map activity now? The
+// page mirrors this function (clients/shared/client.js) and uses it both to
+// run the map and to send each poll.
+//   paired:      1 = this device holds a pairing.
+//   mapShown:    1 = the map is the screen on display.
+//   visible:     1 = the page is visible, not hidden or in the background.
+//   busy:        1 = a poll is still in flight.
+//   coolingDown: 1 = the hub refused the route a short while ago.
+//   result:      1 = poll, 0 = do nothing.
+// gdp: law unpaired_never_polls: paired >= 1 || result == 0
+// gdp: law other_screen_never_polls: mapShown >= 1 || result == 0
+// gdp: law hidden_page_never_polls: visible >= 1 || result == 0
+// gdp: law polls_never_overlap: busy < 1 || result == 0
+// gdp: law refused_route_rests: coolingDown < 1 || result == 0
+// gdp: law shown_map_polls: paired < 1 || mapShown < 1 || visible < 1 || busy >= 1 || coolingDown >= 1 || result == 1
+export function activityPollAllowed(paired: number, mapShown: number, visible: number, busy: number, coolingDown: number): number {
+  if (paired < 1) return 0
+  if (mapShown < 1) return 0
+  if (visible < 1) return 0
+  if (busy >= 1) return 0
+  if (coolingDown >= 1) return 0
+  return 1
+}
+
+// linkAlive: is a link on the map still drawn? clients/shared/map.js mirrors it.
+//   age:    milliseconds since the last message in that direction.
+//   ttl:    how long a link lasts.
+//   result: 1 = draw it, 0 = remove it.
+// gdp: law expired_link_removed: age < ttl || result == 0
+// gdp: law fresh_link_kept: age >= ttl || result == 1
+export function linkAlive(age: number, ttl: number): number {
+  if (age >= ttl) return 0
+  return 1
+}
+
+// defaultPinApplies: may the page pin an agent on its own? The page mirrors it.
+//   chosen:  1 = the user has pinned or unpinned something before.
+//   pinned:  1 = some agent is pinned already.
+//   written: how many messages the user wrote to the agent written to most.
+//   result:  1 = pin that agent, 0 = leave the list alone.
+// gdp: law user_choice_never_overridden: chosen < 1 || result == 0
+// gdp: law existing_pin_kept: pinned < 1 || result == 0
+// gdp: law unwritten_agent_never_pinned: written >= 1 || result == 0
+// gdp: law first_pin_applied: chosen >= 1 || pinned >= 1 || written < 1 || result == 1
+export function defaultPinApplies(chosen: number, pinned: number, written: number): number {
+  if (chosen >= 1) return 0
+  if (pinned >= 1) return 0
+  if (written < 1) return 0
+  return 1
 }
