@@ -5,6 +5,7 @@ import { DatabaseSync } from 'node:sqlite';
 
 const FIRST_WINDOW_MS = 60_000;
 const MAX_ROWS = 200;
+const REPLY_TWIN_MS = 250;
 const CURSOR = /^(\d{1,15})\.(\d{1,15})$/;
 // The identity the mesh command line sends under; it is not an agent.
 const NOT_AGENTS = new Set(['mesh-service@local']);
@@ -41,7 +42,17 @@ export function readMeshActivity(dbPath, since, now = Date.now()) {
       sent = db.prepare(`${SENT} WHERE created_at >= ? ORDER BY rowid DESC LIMIT ${MAX_ROWS}`).all(from);
       replied = db.prepare(`${REPLIED} AND e.created_at >= ? ORDER BY e.rowid DESC LIMIT ${MAX_ROWS}`).all(from);
     }
-    const events = [...sent, ...replied]
+    // A reply is stored as an event and as a new conversation a few ms apart: report it once.
+    // Each reply hides at most one conversation, so a separate exchange stays visible.
+    const open = [...replied];
+    const twins = new Set(sent.filter(row => {
+      const i = open.findIndex(reply => reply.from === row.from && reply.to === row.to
+        && Math.abs(Date.parse(reply.at) - Date.parse(row.at)) <= REPLY_TWIN_MS);
+      if (i < 0) return false;
+      open.splice(i, 1);
+      return true;
+    }));
+    const events = [...sent.filter(row => !twins.has(row)), ...replied]
       .map(row => ({ from: row.from, to: row.to, at: row.at }))
       .filter(event => !NOT_AGENTS.has(event.from) && !NOT_AGENTS.has(event.to))
       .sort((a, b) => a.at.localeCompare(b.at))

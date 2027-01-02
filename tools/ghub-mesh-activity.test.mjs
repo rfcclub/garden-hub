@@ -93,6 +93,25 @@ test('ACTIVITY-4 only a paired device token reads activity', async (t) => {
   assert.equal(classifyPath('POST', '/api/device/activity'), 3);
 });
 
+test('ACTIVITY-379 a reply stored as an event and as a new conversation is reported once', () => {
+  const mesh = meshDb();
+  mesh.send('c1', 'mesh-service@local', B, ago(20), A);
+  mesh.event('c1', 1, 'replied', '2030-01-01T11:59:55.000Z');
+  mesh.send('c2', B, A, '2030-01-01T11:59:55.004Z');
+  const { events } = readMeshActivity(mesh.path, null, NOW);
+  assert.deepEqual(events.map(e => [e.from, e.to]), [[A, B], [B, A]]);
+});
+
+test('ACTIVITY-379 a new exchange next to a reply in the same direction still counts', () => {
+  const mesh = meshDb();
+  mesh.send('c1', A, B, ago(20));
+  mesh.event('c1', 1, 'replied', '2030-01-01T11:59:55.000Z');
+  mesh.send('c2', B, A, '2030-01-01T11:59:55.004Z');
+  mesh.send('c3', B, A, '2030-01-01T11:59:56.000Z');
+  const { events } = readMeshActivity(mesh.path, null, NOW);
+  assert.equal(events.length, 3);
+});
+
 test('ACTIVITY-5 a burst larger than one page arrives whole over two polls', () => {
   const mesh = meshDb();
   const first = readMeshActivity(mesh.path, null, NOW);
