@@ -5,7 +5,7 @@ import { DatabaseSync } from 'node:sqlite';
 
 const FIRST_WINDOW_MS = 60_000;
 const MAX_ROWS = 200;
-const REPLY_TWIN_MS = 2000;
+const REPLY_TWIN_MS = 250;
 const CURSOR = /^(\d{1,15})\.(\d{1,15})$/;
 // The identity the mesh command line sends under; it is not an agent.
 const NOT_AGENTS = new Set(['mesh-service@local']);
@@ -28,28 +28,41 @@ export function readMeshActivity(dbPath, since, now = Date.now()) {
     const replyTop = top('realtime_events');
     const seen = CURSOR.exec(since ?? '');
     const from = new Date(now - FIRST_WINDOW_MS).toISOString();
-    const sent = seen
-      ? db.prepare(`${SENT} WHERE rowid > ? AND rowid <= ? ORDER BY rowid DESC LIMIT ${MAX_ROWS}`)
-        .all(Number(seen[1]), sentTop)
-      : db.prepare(`${SENT} WHERE created_at >= ? ORDER BY rowid DESC LIMIT ${MAX_ROWS}`).all(from);
-    const replied = seen
-      ? db.prepare(`${REPLIED} AND e.rowid > ? AND e.rowid <= ? ORDER BY e.rowid DESC LIMIT ${MAX_ROWS}`)
-        .all(Number(seen[2]), replyTop)
-      : db.prepare(`${REPLIED} AND e.created_at >= ? ORDER BY e.rowid DESC LIMIT ${MAX_ROWS}`).all(from);
+    let sent;
+    let replied;
+    let cursor = `${sentTop}.${replyTop}`;
+    if (seen) {
+      // Oldest first, so a burst larger than one page continues on the next poll.
+      sent = db.prepare(`${SENT.replace('SELECT', 'SELECT rowid AS "id",')} WHERE rowid > ? AND rowid <= ? ORDER BY rowid LIMIT ${MAX_ROWS}`)
+        .all(Number(seen[1]), sentTop);
+      replied = db.prepare(`${REPLIED.replace('SELECT', 'SELECT e.rowid AS "id",')} AND e.rowid > ? AND e.rowid <= ? ORDER BY e.rowid LIMIT ${MAX_ROWS}`)
+        .all(Number(seen[2]), replyTop);
+      cursor = `${sent.length ? sent.at(-1).id : seen[1]}.${replied.length ? replied.at(-1).id : seen[2]}`;
+    } else {
+      sent = db.prepare(`${SENT} WHERE created_at >= ? ORDER BY rowid DESC LIMIT ${MAX_ROWS}`).all(from);
+      replied = db.prepare(`${REPLIED} AND e.created_at >= ? ORDER BY e.rowid DESC LIMIT ${MAX_ROWS}`).all(from);
+    }
     // A reply is stored as an event and as a new conversation a few ms apart: report it once.
-    const twins = sent.filter(row => replied.some(reply => reply.from === row.from && reply.to === row.to
-      && Math.abs(Date.parse(reply.at) - Date.parse(row.at)) <= REPLY_TWIN_MS));
-    const events = [...sent.filter(row => !twins.includes(row)), ...replied]
+    // Each reply hides at most one conversation, so a separate exchange stays visible.
+    const open = [...replied];
+    const twins = new Set(sent.filter(row => {
+      const i = open.findIndex(reply => reply.from === row.from && reply.to === row.to
+        && Math.abs(Date.parse(reply.at) - Date.parse(row.at)) <= REPLY_TWIN_MS);
+      if (i < 0) return false;
+      open.splice(i, 1);
+      return true;
+    }));
+    const events = [...sent.filter(row => !twins.has(row)), ...replied]
       .map(row => ({ from: row.from, to: row.to, at: row.at }))
       .filter(event => !NOT_AGENTS.has(event.from) && !NOT_AGENTS.has(event.to))
       .sort((a, b) => a.at.localeCompare(b.at))
-      .slice(-MAX_ROWS);
+      .slice(seen ? 0 : -MAX_ROWS);
     const agents = db.prepare(`SELECT address FROM realtime_endpoints
       WHERE enabled = 1 AND lease_expires_at > ? ORDER BY address LIMIT ${MAX_ROWS}`)
       .all(new Date(now).toISOString())
       .filter(row => !NOT_AGENTS.has(row.address))
       .map(row => ({ id: row.address, online: true }));
-    return { cursor: `${sentTop}.${replyTop}`, agents, events };
+    return { cursor, agents, events };
   } catch {
     return null; // another schema, or the file is not a database
   } finally {

@@ -56,7 +56,7 @@ test('ACTIVITY-2 a cursor returns only what is new', () => {
   mesh.send('c1', A, B, ago(10));
   const first = readMeshActivity(mesh.path, null, NOW);
   assert.deepEqual(readMeshActivity(mesh.path, first.cursor, NOW).events, []);
-  mesh.send('c2', A, B, ago(1));
+  mesh.send('c2', B, A, ago(1));
   mesh.event('c1', 1, 'replied', ago(2));
   const next = readMeshActivity(mesh.path, first.cursor, NOW);
   assert.deepEqual(next.events.map(event => event.at), [ago(2), ago(1)]);
@@ -100,4 +100,26 @@ test('ACTIVITY-379 a reply stored as an event and as a new conversation is repor
   mesh.send('c2', B, A, '2030-01-01T11:59:55.004Z');
   const { events } = readMeshActivity(mesh.path, null, NOW);
   assert.deepEqual(events.map(e => [e.from, e.to]), [[A, B], [B, A]]);
+});
+
+test('ACTIVITY-379 a new exchange next to a reply in the same direction still counts', () => {
+  const mesh = meshDb();
+  mesh.send('c1', A, B, ago(20));
+  mesh.event('c1', 1, 'replied', '2030-01-01T11:59:55.000Z');
+  mesh.send('c2', B, A, '2030-01-01T11:59:55.004Z');
+  mesh.send('c3', B, A, '2030-01-01T11:59:56.000Z');
+  const { events } = readMeshActivity(mesh.path, null, NOW);
+  assert.equal(events.length, 3);
+});
+
+test('ACTIVITY-5 a burst larger than one page arrives whole over two polls', () => {
+  const mesh = meshDb();
+  const first = readMeshActivity(mesh.path, null, NOW);
+  for (let i = 0; i < 201; i += 1) mesh.send('b' + i, A, B, new Date(NOW - 1000 + i).toISOString());
+  const one = readMeshActivity(mesh.path, first.cursor, NOW);
+  assert.equal(one.events.length, 200);
+  const two = readMeshActivity(mesh.path, one.cursor, NOW);
+  assert.equal(two.events.length, 1);
+  assert.equal(two.events[0].at, new Date(NOW - 1000 + 200).toISOString());
+  assert.deepEqual(readMeshActivity(mesh.path, two.cursor, NOW).events, []);
 });
