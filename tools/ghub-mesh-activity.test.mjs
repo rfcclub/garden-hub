@@ -56,7 +56,7 @@ test('ACTIVITY-2 a cursor returns only what is new', () => {
   mesh.send('c1', A, B, ago(10));
   const first = readMeshActivity(mesh.path, null, NOW);
   assert.deepEqual(readMeshActivity(mesh.path, first.cursor, NOW).events, []);
-  mesh.send('c2', B, A, ago(1));
+  mesh.send('c2', A, B, ago(1));
   mesh.event('c1', 1, 'replied', ago(2));
   const next = readMeshActivity(mesh.path, first.cursor, NOW);
   assert.deepEqual(next.events.map(event => event.at), [ago(2), ago(1)]);
@@ -91,4 +91,13 @@ test('ACTIVITY-4 only a paired device token reads activity', async (t) => {
   assert.deepEqual((await answer.json()).events, []);
   assert.equal(classifyPath('GET', '/api/device/activity?since=1.2'), 8);
   assert.equal(classifyPath('POST', '/api/device/activity'), 3);
+});
+
+test('ACTIVITY-379 a reply stored as an event and as a new conversation is reported once', () => {
+  const mesh = meshDb();
+  mesh.send('c1', 'mesh-service@local', B, ago(20), A);
+  mesh.event('c1', 1, 'replied', '2030-01-01T11:59:55.000Z');
+  mesh.send('c2', B, A, '2030-01-01T11:59:55.004Z');
+  const { events } = readMeshActivity(mesh.path, null, NOW);
+  assert.deepEqual(events.map(e => [e.from, e.to]), [[A, B], [B, A]]);
 });
