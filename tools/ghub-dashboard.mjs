@@ -2402,9 +2402,12 @@ export function createDashboardServer(options = {}) {
         return json(res, 400, { error: 'Invalid threadId', reason: 'invalid-thread-id' });
       }
       const page = pageParameter(url.searchParams, '20');
-      if (page.error) return json(res, 400, { error: 'Invalid page', reason: 'invalid-page' });
+      const latest = url.searchParams.get('latest');
+      if (page.error || (latest !== null && (latest !== '1' || page.cursor !== null))) {
+        return json(res, 400, { error: 'Invalid page', reason: 'invalid-page' });
+      }
       try {
-        return json(res, 200, await dashboardMail.getThreadHistory(threadId, page));
+        return json(res, 200, await dashboardMail.getThreadHistory(threadId, { ...page, latest: latest === '1' }));
       } catch (error) {
         return mailJsonError(res, error);
       }

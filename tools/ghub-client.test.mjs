@@ -1076,7 +1076,7 @@ test('CLIENT-UI-4: the Android shell transport carries requests over the injecte
   const doc = dom.window.document;
   try {
     await waitFor(() => doc.getElementById('chat').hidden === false, 'chat view shown over the port');
-    await waitFor(() => posted.some((m) => m.path === '/api/hub/api/mail/threads'), 'hub call over the port');
+    await waitFor(() => posted.some((m) => m.path.split('?')[0] === '/api/hub/api/mail/threads'), 'hub call over the port');
     const status = posted.find((m) => m.path === '/api/client/status');
     assert.ok(status, 'status asked over the port');
     assert.equal(status.method, 'GET');

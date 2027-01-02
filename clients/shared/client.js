@@ -702,7 +702,7 @@
     if (groups.length < 2) return;
     state.pinCounted = true;
     const counts = await Promise.all(groups.map(async (group) => {
-      const histories = await Promise.all(group.threads.map((thread) => hub(`/api/mail/threads/${encodeURIComponent(thread.thread_id)}`)));
+      const histories = await Promise.all(group.threads.map((thread) => hub(`/api/mail/threads/${encodeURIComponent(thread.thread_id)}?latest=1&limit=100`)));
       const written = histories.flatMap((history) => history.body?.messages ?? []).filter((message) => !fromAgent(group.agent, message));
       return { agent: group.agent, count: written.length };
     }));
@@ -786,7 +786,7 @@
     const wanted = ids.filter((id) => !poll || id === chat.group.instances[0].threadId || !chat.histories.has(id) || chat.seen.get(id) !== latest(id));
     const answers = await Promise.all(wanted.map(async (id) => {
       const seen = latest(id);
-      return { id, seen, history: await hub(`/api/mail/threads/${encodeURIComponent(id)}`) };
+      return { id, seen, history: await hub(`/api/mail/threads/${encodeURIComponent(id)}?latest=1&limit=100`) };
     }));
     // A reply for a conversation that is no longer selected is dropped.
     if (state.chat !== chat) return;
@@ -1308,7 +1308,7 @@
   }
 
   async function refreshThreads() {
-    const threads = await hub('/api/mail/threads');
+    const threads = await hub('/api/mail/threads?limit=100');
     if (threads.ok && threads.body && Array.isArray(threads.body.threads)) {
       state.threads = threads.body.threads;
       state.moreThreads = Boolean(threads.body.next);
