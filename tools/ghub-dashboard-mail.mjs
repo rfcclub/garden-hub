@@ -1782,7 +1782,7 @@ export function createDashboardMail({
       : getThreadHistoryFrom(threadId, options, storeNow().listMessages());
   }
 
-  function getThreadHistoryFrom(threadId, { limit = DEFAULT_PAGE_LIMIT, cursor = null }, { messages, dropped }) {
+  function getThreadHistoryFrom(threadId, { limit = DEFAULT_PAGE_LIMIT, cursor = null, latest = false }, { messages, dropped }) {
     const safeThreadId = assertSafeId(threadId, 'threadId', 'invalid-thread-id');
     const pageLimit = validateLimit(limit);
     const after = decodeCursor(cursor, ['created_at', 'id']);
@@ -1800,9 +1800,11 @@ export function createDashboardMail({
           return message.id.localeCompare(after.id) > 0;
         });
 
-    const page = filtered.slice(0, pageLimit);
-    const hasMore = filtered.length > pageLimit;
-    const next = hasMore
+    // A chat opens at its newest end: `latest` takes the last page, which no cursor continues.
+    const newest = latest && after === null;
+    const page = newest ? filtered.slice(-pageLimit) : filtered.slice(0, pageLimit);
+    const omitted = filtered.length > page.length;
+    const next = omitted && !newest
       ? encodeCursor({
           created_at: page[page.length - 1].createdAt,
           id: page[page.length - 1].id,
@@ -1811,6 +1813,7 @@ export function createDashboardMail({
 
     const incomplete_reasons = [];
     if (next !== null) incomplete_reasons.push('paginated');
+    if (newest && omitted) incomplete_reasons.push('older-omitted');
     if (dropped > 0) incomplete_reasons.push('corrupt-records');
 
     return {
@@ -1819,7 +1822,7 @@ export function createDashboardMail({
       thread_id: safeThreadId,
       messages: page.map((message) => projectMessage(message, transportReceipts)),
       next,
-      complete: next === null && dropped === 0,
+      complete: !omitted && dropped === 0,
       incomplete_reasons,
       dropped,
       unavailable_states: unavailableStages(),

@@ -367,10 +367,10 @@ test('ATT-6: the Android page reads and sends file bytes as base64 over the port
       posted.push(messageIn);
       const answer = (status, body) => setTimeout(() => listener({ data: JSON.stringify({ id: messageIn.id, status, body }) }), 0);
       if (messageIn.path === '/api/client/status') return answer(200, { paired: true, hub_url: 'http://127.0.0.1:47820' });
-      if (messageIn.path === '/api/hub/api/mail/threads') {
+      if (messageIn.path.split('?')[0] === '/api/hub/api/mail/threads') {
         return answer(200, { source: 'available', complete: true, next: null, threads: [{ thread_id: 'thr-1', peer: 'codex', message_count: 1, latest_message: message('m1', {}) }] });
       }
-      if (messageIn.path === '/api/hub/api/mail/threads/thr-1') {
+      if (messageIn.path.split('?')[0] === '/api/hub/api/mail/threads/thr-1') {
         return answer(200, { source: 'available', complete: true, messages: [message('m1', { attachments: [{ id: ID, name: 'pic.png', type: 'image/png', size: PNG.length }] })] });
       }
       if (messageIn.path === `/api/hub/api/mail/attachments/${ID}`) return answer(200, { data: PNG.toString('base64'), type: 'image/png' });

@@ -92,6 +92,38 @@ test('MAIL-1: send persists in ghub-mcp-store and transitions queued -> acknowle
   }
 });
 
+test('MAIL-LATEST: a long thread can be read from its newest end', async () => {
+  const dir = makeTempDir();
+  try {
+    const mail = createDashboardMail({ mailDir: dir, actor: 'owner', peers: ['codex'], now: makeClock() });
+    const first = await mail.sendMessage({ commandId: 'cmd-0', to: 'codex', body: 'message 0' });
+    const threadId = first.outcome.thread_id;
+    for (let i = 1; i < 25; i++) await mail.sendMessage({ commandId: `cmd-${i}`, to: 'codex', body: `message ${i}`, threadId });
+
+    const oldest = mail.getThreadHistory(threadId);
+    assert.equal(oldest.messages[0].body, 'message 0', 'without latest, paging still starts at the oldest');
+
+    const latest = mail.getThreadHistory(threadId, { latest: true });
+    assert.deepEqual([latest.messages.length, latest.messages[0].body, latest.messages.at(-1).body], [20, 'message 5', 'message 24']);
+    assert.equal(latest.next, null);
+    assert.equal(latest.complete, false);
+    assert.deepEqual(latest.incomplete_reasons, ['older-omitted']);
+    assert.equal(mail.getThreadHistory(threadId, { latest: true, limit: 100 }).complete, true);
+
+    const server = createDashboardServer({ sessionToken: 'owner-token-owner-token-owner-token-0001', mailDir: dir, mailActor: 'owner', mailPeers: ['codex'] });
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    try {
+      const url = `http://127.0.0.1:${server.address().port}/api/mail/threads/${threadId}?latest=1&limit=3`;
+      const answer = await (await fetch(url, { headers: { authorization: 'Bearer owner-token-owner-token-owner-token-0001' } })).json();
+      assert.deepEqual(answer.messages?.map((message) => message.body), ['message 22', 'message 23', 'message 24']);
+    } finally {
+      await new Promise((resolve) => server.close(resolve));
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('MAIL-2: delivery states reflect prompt-accepted, failed, and unknown (corrupt ack) honestly', async () => {
   const dir = makeTempDir();
   try {

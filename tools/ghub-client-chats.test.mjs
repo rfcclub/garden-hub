@@ -77,6 +77,9 @@ function openPage({ threads, histories, send = null, notify = null, pending = nu
     if (pathname === '/api/hub/api/mail/threads') return replyJson({ actor: 'owner', threads, next });
     if (pathname.startsWith('/api/hub/api/mail/threads/')) {
       const threadId = decodeURIComponent(pathname.split('/').pop());
+      // The newest end of a thread, not the hub's default of the oldest page.
+      assert.equal(searchParams.get('latest'), '1');
+      assert.equal(searchParams.get('limit'), '100');
       log.reads.push(threadId);
       return replyJson({ messages: histories[threadId] ?? [] });
     }
