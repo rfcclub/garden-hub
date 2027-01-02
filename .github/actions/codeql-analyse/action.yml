@@ -19,8 +19,8 @@ runs:
         java-version: "17"
     # A Kotlin pull request run in diff-informed mode reported a finding that the
     # full analysis of the same code does not. Analyse the whole code for Kotlin
-    # only; nothing is excluded or suppressed.
-    - name: Analyse the whole Kotlin code on pull requests
+    # only, on every event; nothing is excluded or suppressed.
+    - name: Analyse the whole Kotlin code
       if: inputs.language == 'java-kotlin'
       shell: bash
       run: echo "CODEQL_ACTION_DIFF_INFORMED_QUERIES=false" >> "$GITHUB_ENV"
