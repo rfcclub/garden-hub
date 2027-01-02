@@ -54,6 +54,8 @@
 
       <div class="view" data-name="thread">
         <p id="history-status" class="status muted" role="status" aria-live="polite">Choose a thread.</p>
+        <div id="agent-chips" class="segments chips" role="group" aria-label="Session"></div>
+        <p id="history-note" class="status muted page-status" role="status" aria-live="polite" hidden></p>
         <ol id="messages" class="messages"></ol>
         <form id="reply-form" class="composer" hidden novalidate>
           <div class="attach-line">
@@ -61,6 +63,12 @@
             <button type="button" id="reply-files-clear" class="link" hidden>Clear files</button>
             <span id="reply-count" class="muted count">0 / 20,000</span>
           </div>
+          <div id="target-row" class="target-row" hidden>
+            <label for="reply-target">Send to</label>
+            <select id="reply-target"></select>
+          </div>
+          <p id="reply-recipients" class="status muted" hidden></p>
+          <ul id="reply-results" class="results" hidden></ul>
           <div class="composer-row">
             <label class="icon attach" title="Attach a file">&#128206;<input type="file" id="reply-file" aria-label="Attach a file"></label>
             <textarea id="reply-body" name="body" rows="1" placeholder="Message" aria-label="Reply"></textarea>

@@ -20,12 +20,12 @@
     group: new Set(),
     colony: false,
     threads: [],
-    selectedThreadId: null,
-    selectedPeer: null,
-    messages: [],
+    // The hub has more threads than the page it listed.
+    moreThreads: false,
+    // The conversation on screen: one agent and all of its threads.
+    chat: null,
     unavailableStates: [],
     composeCommandId: null,
-    replyCommandId: null,
     // Bumped when the hub address changes; a reply that began under an older
     // epoch is dropped.
     epoch: 0,
@@ -56,6 +56,11 @@
   const MAX_ATTACH_FILES = 4;
   const ATTACHMENT_ID = /^[a-f0-9]{32}$/;
   const ATTACHMENT_MARKER = /\[attachment:[a-f0-9]{32}\]/g;
+  // A Mesh id is <agent>-<harness>-<8 hex>@<host>. The harness is one word, or
+  // one word with -code or -cli; everything before it names the agent.
+  const MESH_PEER = /^(.+?)-([a-z0-9]+(?:-code|-cli)?)-[0-9a-f]{8}@([^@]+)$/;
+  // How many of an agent's threads are read for its merged timeline.
+  const MAX_CHAT_THREADS = 10;
   // Only these types are ever drawn as an image, and only from a data: URL,
   // which the page's content security policy (img-src 'self' data:) allows.
   const INLINE_IMAGE_TYPES = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp']);
@@ -301,22 +306,6 @@
     else showView(PARENT_VIEW[view]);
   }
 
-  // Switching conversations empties the screen and the draft at once, so nothing
-  // from the last one can be read or sent under the new name while it loads.
-  function showThread(threadId, peer) {
-    showView('thread', peer || threadId);
-    if (threadId !== state.selectedThreadId) {
-      state.messages = [];
-      renderMessages();
-      setStatus('#reply-status', '');
-      const field = $('#reply-body');
-      if (field) field.value = '';
-      const form = $('#reply-form');
-      if (form) form.hidden = true;
-    }
-    return openThread(threadId, peer);
-  }
-
   function selectRoom(roomId) {
     if (state.roomId === roomId) return;
     state.roomId = roomId;
@@ -398,6 +387,66 @@
     }
   }
 
+  // ---- agents ----------------------------------------------------------
+  // The hub lists one thread per Mesh id, so one agent appears many times. The
+  // page shows one conversation per agent, split into instances (a harness on a
+  // host). Anything that is not a Mesh id is its own agent with one instance.
+  function parsePeer(peer) {
+    const text = String(peer ?? '');
+    const match = MESH_PEER.exec(text);
+    const [agent, harness, host] = match ? match.slice(1) : [text, '', ''];
+    return { agent, harness, host, instance: `${harness}@${host}` };
+  }
+
+  // The harness names an instance; the host is added only when two share it.
+  function labelInstances(instances) {
+    for (const entry of instances) {
+      const shared = instances.some((other) => other !== entry && other.harness === entry.harness);
+      entry.label = shared ? `${entry.harness || 'direct'} · ${entry.host}` : entry.harness || 'direct';
+    }
+  }
+
+  // Threads arrive newest first, so the first one seen for an instance is its
+  // newest, and its peer is the address a message to that instance goes to.
+  function agentGroups() {
+    const groups = new Map();
+    for (const thread of state.threads) {
+      const peer = thread.peer || thread.thread_id;
+      const { agent, harness, host, instance } = parsePeer(peer);
+      let group = groups.get(agent);
+      if (!group) {
+        const name = agent.charAt(0).toUpperCase() + agent.slice(1);
+        group = { key: `agent:${agent}`, agent, name, threads: [], instances: [] };
+        groups.set(agent, group);
+      }
+      group.threads.push(thread);
+      let entry = group.instances.find((item) => item.key === instance);
+      if (!entry) {
+        entry = { key: instance, harness, host, address: peer, threadId: thread.thread_id, latest: thread.latest_message, threadIds: [] };
+        group.instances.push(entry);
+      }
+      entry.threadIds.push(thread.thread_id);
+    }
+    for (const group of groups.values()) labelInstances(group.instances);
+    return [...groups.values()];
+  }
+
+  // A thread the list does not hold (an old notification): it is read alone,
+  // and who it is with is not known.
+  function loneThread(threadId) {
+    return {
+      key: `thread:${threadId}`, agent: null, name: threadId, threads: [{ thread_id: threadId }],
+      instances: [{ key: '@', harness: '', host: '', label: 'direct', address: null, threadId, threadIds: [threadId] }],
+    };
+  }
+
+  const isSplit = (chat) => chat.group.instances.length > 1;
+  const instanceOf = (chat, key) => chat.group.instances.find((entry) => entry.key === key) || null;
+  function targetsOf(chat) {
+    const one = instanceOf(chat, chat.target);
+    return one ? [one] : chat.group.instances;
+  }
+
   function renderThreads() {
     const list = $('#threads');
     if (!list) return;
@@ -406,15 +455,196 @@
       list.append(element('p', 'No conversations yet.', 'muted'));
       return;
     }
-    for (const thread of state.threads) {
-      const peer = thread.peer || thread.thread_id;
-      const message = thread.latest_message || {};
+    for (const group of agentGroups()) {
+      const message = group.threads[0].latest_message || {};
       const latest = typeof message.body === 'string' ? message.body.replace(ATTACHMENT_MARKER, '').trim().slice(0, 80) : '';
-      const item = listRow(peer, latest, shortTime(message.created_at || message.at));
-      if (thread.thread_id === state.selectedThreadId) item.setAttribute('aria-current', 'true');
-      item.addEventListener('click', () => { void showThread(thread.thread_id, peer); });
+      const harness = group.instances[0].harness;
+      const item = listRow(group.name, latest && harness ? `${harness}: ${latest}` : latest, shortTime(message.created_at || message.at));
+      if (group.instances.length > 1) {
+        item.querySelector('.thread-peer').after(element('span', `${group.instances.length} sessions`, 'thread-sessions'));
+      }
+      if (state.chat && state.chat.group.key === group.key) item.setAttribute('aria-current', 'true');
+      item.addEventListener('click', () => { void openChat(group); });
       list.append(item);
     }
+  }
+
+  // ---- one agent's conversation ----------------------------------------
+  // The newest thread of every instance first, so each chip has something to
+  // show, then the other threads, newest first, up to the limit.
+  function chatThreadIds(chat) {
+    const ids = new Set([
+      ...(chat.pinned ? [chat.pinned] : []),
+      ...chat.group.instances.map((entry) => entry.threadId),
+      ...chat.group.threads.map((thread) => thread.thread_id),
+    ]);
+    return [...ids].slice(0, MAX_CHAT_THREADS);
+  }
+
+  const sentByUs = (chat, message) => chat.group.agent !== null && parsePeer(message.from).agent !== chat.group.agent;
+
+  // The instance a message belongs to: the other side of it, or failing that
+  // the instance of the thread it is in.
+  function messageInstance(chat, message, threadId) {
+    const other = parsePeer(sentByUs(chat, message) ? message.to : message.from);
+    if (other.agent === chat.group.agent && instanceOf(chat, other.instance)) return instanceOf(chat, other.instance);
+    return chat.group.instances.find((entry) => entry.threadIds.includes(threadId)) || null;
+  }
+
+  function chatMessages(chat) {
+    const rows = [];
+    const ids = chatThreadIds(chat);
+    for (const threadId of [...ids].reverse()) {
+      for (const message of chat.histories.get(threadId) || []) rows.push({ threadId, message });
+    }
+    // One thread keeps the hub's order.
+    const when = (row) => Date.parse(row.message.created_at || row.message.at) || 0;
+    if (ids.length > 1) rows.sort((a, b) => when(a) - when(b));
+    return rows;
+  }
+
+  // Switching conversations empties the screen and the draft at once, so nothing
+  // from the last one can be read or sent under the new name while it loads.
+  function openChat(group, { filter, threadId } = {}) {
+    showView('thread', group.name);
+    let chat = state.chat;
+    if (!chat || chat.group.key !== group.key) {
+      chat = { group, filter: null, target: null, pinned: null, histories: new Map(), seen: new Map(), records: new Map(), results: [], sending: false, shown: '' };
+      state.chat = chat;
+      setStatus('#reply-status', '');
+      const field = $('#reply-body');
+      if (field) field.value = '';
+      const form = $('#reply-form');
+      if (form) form.hidden = true;
+      const button = $('#reply-send');
+      if (button) button.disabled = false;
+      const note = $('#history-note');
+      if (note) note.hidden = true;
+      clearAttachments('reply');
+    }
+    chat.group = group;
+    if (filter !== undefined) {
+      chat.filter = filter;
+      chat.target = filter;
+    }
+    if (threadId) chat.pinned = threadId;
+    renderMessages();
+    renderComposer();
+    return loadChat(chat);
+  }
+
+  // A poll reads the newest thread and the ones whose latest message changed.
+  async function loadChat(chat, { poll = false } = {}) {
+    const ids = chatThreadIds(chat);
+    const latest = (id) => JSON.stringify(chat.group.threads.find((thread) => thread.thread_id === id)?.latest_message ?? null);
+    const wanted = ids.filter((id) => !poll || id === chat.group.instances[0].threadId || !chat.histories.has(id) || chat.seen.get(id) !== latest(id));
+    const answers = await Promise.all(wanted.map(async (id) => {
+      const seen = latest(id);
+      return { id, seen, history: await hub(`/api/mail/threads/${encodeURIComponent(id)}`) };
+    }));
+    // A reply for a conversation that is no longer selected is dropped.
+    if (state.chat !== chat) return;
+    for (const { id, seen, history } of answers) {
+      if (!history.ok || !history.body || !Array.isArray(history.body.messages)) continue;
+      chat.histories.set(id, history.body.messages);
+      chat.seen.set(id, seen);
+    }
+    const loaded = ids.filter((id) => chat.histories.has(id)).length;
+    if (loaded === 0) return;
+    const rows = chatMessages(chat);
+    // Redraw only on a change, so reading older messages is not interrupted.
+    const shown = JSON.stringify(rows);
+    if (!poll || shown !== chat.shown) {
+      chat.shown = shown;
+      renderMessages();
+      setStatus('#history-status', `${rows.length} message(s).`);
+    }
+    renderHistoryNote(chat, ids.length, loaded);
+    const replyForm = $('#reply-form');
+    if (replyForm) replyForm.hidden = false;
+    renderThreads();
+    renderMute();
+  }
+
+  // What the timeline on screen leaves out.
+  function renderHistoryNote(chat, wanted, loaded) {
+    const note = $('#history-note');
+    if (!note) return;
+    const parts = [];
+    if (chat.group.threads.length > wanted) parts.push(`Showing ${wanted} of ${chat.group.threads.length} conversations.`);
+    if (state.moreThreads) parts.push('The hub has older conversations that are not listed here.');
+    if (loaded < wanted) parts.push(`${wanted - loaded} conversation(s) could not be loaded.`);
+    note.textContent = parts.join(' ');
+    note.hidden = parts.length === 0;
+  }
+
+  // The instance chips, the recipients and the per-recipient results. An agent
+  // with one instance has none of them.
+  function renderComposer() {
+    const chat = state.chat;
+    const split = chat !== null && isSplit(chat);
+    const chips = $('#agent-chips');
+    if (chips) {
+      chips.replaceChildren();
+      for (const entry of split ? [{ key: null, label: 'All' }, ...chat.group.instances] : []) {
+        const button = element('button', entry.label);
+        button.type = 'button';
+        button.setAttribute('aria-pressed', String(chat.filter === entry.key));
+        button.addEventListener('click', () => {
+          chat.filter = entry.key;
+          chat.target = entry.key;
+          renderMessages();
+          renderComposer();
+        });
+        chips.append(button);
+      }
+    }
+    const row = $('#target-row');
+    if (row) row.hidden = !split;
+    const select = $('#reply-target');
+    if (select) {
+      select.replaceChildren();
+      for (const entry of split ? [{ key: '', label: `all ${chat.group.instances.length} sessions` }, ...chat.group.instances] : []) {
+        const option = element('option', entry.label);
+        option.value = entry.key;
+        select.append(option);
+      }
+      if (split) select.value = chat.target ?? '';
+    }
+    const recipients = $('#reply-recipients');
+    if (recipients) {
+      recipients.textContent = split ? `Recipients: ${targetsOf(chat).map((entry) => `${entry.label} (${entry.address})`).join(', ')}` : '';
+      recipients.hidden = !split;
+    }
+    renderResults();
+    renderMute();
+  }
+
+  function renderResults() {
+    const list = $('#reply-results');
+    if (!list) return;
+    const results = state.chat && isSplit(state.chat) ? state.chat.results : [];
+    list.replaceChildren(...results.map((entry) => element('li', `${entry.label}: ${entry.text}`, entry.ok ? undefined : 'error')));
+    list.hidden = results.length === 0;
+  }
+
+  // New threads can add an instance or move an address. An instance that was
+  // picked stays picked, so the recipients never widen on their own.
+  function syncChat() {
+    const chat = state.chat;
+    if (!chat) return;
+    const group = agentGroups().find((entry) => entry.key === chat.group.key);
+    if (!group) return;
+    const shape = (instances) => JSON.stringify(instances.map((entry) => [entry.key, entry.label, entry.address]));
+    const before = shape(chat.group.instances);
+    for (const key of [chat.filter, chat.target]) {
+      const held = instanceOf(chat, key);
+      if (held && !group.instances.some((entry) => entry.key === key)) group.instances.push(held);
+    }
+    chat.group = group;
+    // Redrawn only on a change, so an open target picker is left alone.
+    if (shape(group.instances) !== before) renderComposer();
+    else renderMute();
   }
 
   // ---- attachments (#364) -------------------------------------------------
@@ -495,6 +725,13 @@
     return nodes;
   }
 
+  // A URL parser encodes an apostrophe in a query; the path rule needs the path
+  // it judges to be byte-identical to the path it sends.
+  function uploadAttachment(file) {
+    const name = encodeURIComponent(file.name).replace(/'/g, '%27');
+    return hub(`/api/mail/attachments?name=${name}`, { file }, uploadBytes);
+  }
+
   function drawAttachPicker(kind) {
     const list = $(`#${kind}-files`);
     const clear = $(`#${kind}-files-clear`);
@@ -517,14 +754,12 @@
       return;
     }
     setStatus(statusId, 'Uploading…');
-    // A URL parser encodes an apostrophe in a query; the path rule needs the
-    // path it judges to be byte-identical to the path it sends.
-    const name = encodeURIComponent(file.name).replace(/'/g, '%27');
-    const result = await hub(`/api/mail/attachments?name=${name}`, { file }, uploadBytes);
+    const result = await uploadAttachment(file);
     if (result.dropped) return;
     const stored = result.body && result.body.attachment;
     if (result.ok && stored && typeof stored.id === 'string' && ATTACHMENT_ID.test(stored.id)) {
-      state.attach[kind].push({ id: stored.id, name: typeof stored.name === 'string' ? stored.name : file.name });
+      // The file is kept: a message to several sessions uploads it once for each.
+      state.attach[kind].push({ id: stored.id, name: typeof stored.name === 'string' ? stored.name : file.name, file });
       drawAttachPicker(kind);
       setStatus(statusId, '');
     } else {
@@ -541,9 +776,14 @@
     const list = $('#messages');
     if (!list) return;
     list.replaceChildren();
-    for (const message of state.messages) {
-      // In a one-to-one thread whatever the peer did not write is ours.
-      const mine = state.selectedPeer !== null && message.from !== state.selectedPeer;
+    const chat = state.chat;
+    if (!chat) return;
+    const split = isSplit(chat);
+    for (const { threadId, message } of chatMessages(chat)) {
+      // In a conversation with one agent whatever it did not write is ours.
+      const mine = sentByUs(chat, message);
+      const instance = messageInstance(chat, message, threadId);
+      if (chat.filter !== null && instance?.key !== chat.filter) continue;
       const card = element('article', undefined, mine ? 'message out' : 'message in');
       const meta = element('div', undefined, 'meta');
       meta.append(
@@ -558,6 +798,17 @@
       const delivery = message.delivery || {};
       const stage = element('span', stageLabel(delivery), 'stage');
       stage.dataset.stage = stageLabel(delivery);
+      if (split && instance) {
+        card.append(element('div', mine ? `to ${instance.label}` : instance.label, 'sender'));
+        if (!mine) {
+          // Tapping an incoming message answers that instance only.
+          card.addEventListener('click', (event) => {
+            if (event.target.closest('button, a')) return;
+            chat.target = instance.key;
+            renderComposer();
+          });
+        }
+      }
       card.append(body, ...attachmentNodes(message.attachments), meta, stage);
       list.append(card);
     }
@@ -694,16 +945,37 @@
     renderMute();
   }
 
+  // The instance the mute button acts on: the only one, or the filtered one.
+  // Muting is per thread on the shell, so it covers every thread of the instance.
+  function muteInstance() {
+    const chat = state.chat;
+    if (!chat) return null;
+    return isSplit(chat) ? instanceOf(chat, chat.filter) : chat.group.instances[0];
+  }
+
+  const isMuted = (info, threadId) => Array.isArray(info.muted) && info.muted.includes(threadId);
+
   function renderMute() {
     const button = $('#mute-thread');
     if (!button) return;
     const info = state.notify;
-    button.hidden = !(info && state.selectedThreadId);
+    const instance = muteInstance();
+    button.hidden = !(info && instance);
     if (button.hidden) return;
-    const muted = Array.isArray(info.muted) && info.muted.includes(state.selectedThreadId);
+    const muted = instance.threadIds.every((id) => isMuted(info, id));
     button.textContent = muted ? '🔕' : '🔔';
     button.setAttribute('aria-label', muted ? 'Unmute this conversation' : 'Mute this conversation');
     button.title = button.getAttribute('aria-label');
+  }
+
+  async function toggleMute() {
+    const info = state.notify;
+    const instance = muteInstance();
+    if (!info || !instance) return;
+    const muted = instance.threadIds.every((id) => isMuted(info, id));
+    for (const id of instance.threadIds) {
+      if (isMuted(info, id) === muted) await changeNotify({ mute: { thread_id: id, muted: !muted } });
+    }
   }
 
   async function refreshNotify() {
@@ -729,8 +1001,16 @@
     }
     const threadId = result.ok && result.body ? result.body.thread_id : null;
     if (typeof threadId !== 'string' || threadId === '') return;
-    const known = state.threads.find((thread) => thread.thread_id === threadId);
-    await showThread(threadId, known ? known.peer : null);
+    const find = () => state.threads.find((thread) => thread.thread_id === threadId);
+    if (!find()) await refreshThreads();
+    const known = find();
+    if (!known) {
+      await openChat(loneThread(threadId), { filter: null });
+      return;
+    }
+    const { agent, instance } = parsePeer(known.peer || known.thread_id);
+    const group = agentGroups().find((entry) => entry.agent === agent);
+    await openChat(group, { filter: group.instances.length > 1 ? instance : null, threadId });
   }
 
   async function refreshStatus() {
@@ -773,6 +1053,8 @@
     const threads = await hub('/api/mail/threads');
     if (threads.ok && threads.body && Array.isArray(threads.body.threads)) {
       state.threads = threads.body.threads;
+      state.moreThreads = Boolean(threads.body.next);
+      syncChat();
       renderThreads();
       setStatus('#threads-status', state.threads.length ? `${state.threads.length} thread(s).` : 'No conversations yet.');
     }
@@ -787,14 +1069,10 @@
     else if (view === 'needs') await refreshLanes();
     else if (view === 'work') await (state.lane === 'forge' ? refreshForge() : refreshLanes());
     else if (view === 'room' && state.roomId) await openRoom(state.roomId);
-    else if (view === 'thread' && state.selectedThreadId) {
-      const threadId = state.selectedThreadId;
-      const history = await hub(`/api/mail/threads/${encodeURIComponent(threadId)}`);
-      if (threadId !== state.selectedThreadId || !history.ok || !history.body || !Array.isArray(history.body.messages)) return;
-      // Redraw only on a change, so reading older messages is not interrupted.
-      if (JSON.stringify(history.body.messages) === JSON.stringify(state.messages)) return;
-      state.messages = history.body.messages;
-      renderMessages();
+    else if (view === 'thread' && state.chat) {
+      const chat = state.chat;
+      await refreshThreads();
+      if (state.chat === chat) await loadChat(chat, { poll: true });
     }
   }
 
@@ -1144,25 +1422,6 @@
     await refreshRooms();
   }
 
-  async function openThread(threadId, peer) {
-    state.selectedThreadId = threadId;
-    state.selectedPeer = peer || null;
-    state.replyCommandId = null;
-    clearAttachments('reply');
-    const history = await hub(`/api/mail/threads/${encodeURIComponent(threadId)}`);
-    // A reply for a conversation that is no longer selected is dropped.
-    if (state.selectedThreadId !== threadId) return;
-    if (history.ok && history.body && Array.isArray(history.body.messages)) {
-      state.messages = history.body.messages;
-      renderMessages();
-      setStatus('#history-status', `${state.messages.length} message(s).`);
-      const replyForm = $('#reply-form');
-      if (replyForm) replyForm.hidden = false;
-      renderThreads();
-      renderMute();
-    }
-  }
-
   function recipientsForSend() {
     if (state.colony) return '@colony';
     if (state.group.size > 0) return [...state.group];
@@ -1220,42 +1479,137 @@
     await refreshChat();
   }
 
+  // Mirrors the proven fanoutTargetAction (tools/ghub-client-rules.ts):
+  // 0 = send nothing, 1 = repeat the recorded request, 2 = send a new one.
+  function fanoutTargetAction(recorded, sameMessage, sent, sameAddress) {
+    if (recorded < 1) return 2;
+    if (sameMessage < 1) return 2;
+    if (sent >= 1) return 0;
+    if (sameAddress < 1) return 2;
+    return 1;
+  }
+
+  // The two functions a test compares with what they stand for.
+  window.ghubRules = { parsePeer, fanoutTargetAction };
+
+  // A stored file belongs to the first message that names it, so every further
+  // request uploads a copy of its own.
+  async function ownAttachment(entry) {
+    if (!entry.used) {
+      entry.used = true;
+      return entry.id;
+    }
+    const result = await uploadAttachment(entry.file);
+    const id = result.body?.attachment?.id;
+    if (!result.ok || typeof id !== 'string' || !ATTACHMENT_ID.test(id)) throw new Error(result.body?.reason || result.status);
+    return id;
+  }
+
+  // One target's request is built once, so a retry repeats it byte for byte.
+  async function sendRecord(record) {
+    if (!record.payload) {
+      const attachments = [];
+      try {
+        for (const entry of record.files) attachments.push(await ownAttachment(entry));
+      } catch (error) {
+        return { ok: false, reason: error.message };
+      }
+      record.payload = { ...record.request, ...(attachments.length > 0 ? { attachments } : {}) };
+    }
+    const result = await hub('/api/mail/messages', { method: 'POST', body: record.payload });
+    if (!result.ok) return { ok: false, reason: result.body?.reason || result.status };
+    record.sent = true;
+    return { ok: true, delivery: result.body?.receipt?.outcome };
+  }
+
+  // The message goes once to each target, on that instance's newest thread, and
+  // one refusal does not hide or stop the others.
   async function sendReply(event) {
     event.preventDefault();
-    if (!state.selectedThreadId) return;
+    const chat = state.chat;
+    if (!chat || chat.sending) return;
     const bodyField = $('#reply-body');
     const body = bodyField ? bodyField.value : '';
-    const files = state.attach.reply;
+    const files = [...state.attach.reply];
     if (body.trim() === '' && files.length === 0) {
       setStatus('#reply-status', 'Write a reply first.', 'error');
       return;
     }
-    state.replyCommandId = state.replyCommandId || newCommandId('reply');
-    // A reply answers the last message in the thread, so the hub records the
-    // reply-to link and keeps the conversation in one durable thread.
-    const last = state.messages.length > 0 ? state.messages[state.messages.length - 1] : null;
-    const threadId = state.selectedThreadId;
-    const result = await hub('/api/mail/messages', {
-      method: 'POST',
-      body: {
-        commandId: state.replyCommandId,
-        to: state.selectedPeer || undefined,
-        body: body.trim() === '' ? 'Attachment' : body,
-        ...(files.length > 0 ? { attachments: files.map((file) => file.id) } : {}),
-        threadId: state.selectedThreadId,
-        ...(last && typeof last.id === 'string' ? { replyTo: last.id } : {}),
-      },
-    });
-    if (state.selectedThreadId !== threadId) return;
-    if (!result.ok) {
-      setStatus('#reply-status', `Reply failed: ${(result.body && result.body.reason) || result.status}`, 'error');
+    const content = JSON.stringify([body, files.map((file) => file.id)]);
+    const targets = targetsOf(chat);
+    const rows = [];
+    const due = [];
+    for (const target of targets) {
+      let record = chat.records.get(target.key);
+      const action = fanoutTargetAction(
+        Number(record !== undefined), Number(record?.content === content),
+        Number(record?.sent === true), Number(record?.address === target.address),
+      );
+      if (action === 2) {
+        // A reply answers the last message in the thread, so the hub records the
+        // reply-to link and keeps the conversation in one durable thread.
+        const history = chat.histories.get(target.threadId);
+        const last = history?.length ? history[history.length - 1] : target.latest;
+        record = {
+          content, address: target.address, files, sent: false, payload: null,
+          request: {
+            commandId: newCommandId('reply'),
+            to: target.address || undefined,
+            body: body.trim() === '' ? 'Attachment' : body,
+            threadId: target.threadId,
+            ...(typeof last?.id === 'string' ? { replyTo: last.id } : {}),
+          },
+        };
+        chat.records.set(target.key, record);
+      }
+      const row = { label: target.label, ok: true, text: action === 0 ? 'already sent' : 'sending…' };
+      rows.push(row);
+      if (action !== 0) due.push({ key: target.key, record, row });
+    }
+    chat.results = rows;
+    renderResults();
+    if (due.length === 0) {
+      setStatus('#reply-status', `Already sent to ${targets.map((target) => target.label).join(', ')}. Nothing was sent again.`);
       return;
     }
-    state.replyCommandId = null;
-    if (bodyField) bodyField.value = '';
-    clearAttachments('reply');
-    setStatus('#reply-status', 'Reply sent.');
-    await openThread(state.selectedThreadId, state.selectedPeer);
+    const button = $('#reply-send');
+    chat.sending = true;
+    if (button) button.disabled = true;
+    setStatus('#reply-status', 'Sending…');
+    let failure = null;
+    await Promise.all(due.map(async ({ key, record, row }) => {
+      const outcome = await sendRecord(record);
+      row.ok = outcome.ok;
+      if (outcome.ok) {
+        const stage = stageLabel(outcome.delivery);
+        row.text = stage === 'accepted' ? 'accepted — not delivered' : stage;
+      } else {
+        failure = outcome.reason;
+        row.text = `failed (${outcome.reason})`;
+        // These requests can never succeed as recorded; the next try is new.
+        if (outcome.reason === 'attachment-expired' || outcome.reason === 'command-id-conflict') chat.records.delete(key);
+      }
+      if (state.chat === chat) renderResults();
+    }));
+    chat.sending = false;
+    if (state.chat !== chat) return;
+    if (button) button.disabled = false;
+    const sent = rows.filter((row) => row.ok).length;
+    const waiting = [...chat.records.values()].some((record) => record.content === content && !record.sent);
+    if (failure !== null) {
+      setStatus('#reply-status', isSplit(chat)
+        ? `Sent to ${sent} of ${rows.length}. Send again to retry only what failed.`
+        : `Reply failed: ${failure}`, 'error');
+    } else if (waiting) {
+      setStatus('#reply-status', 'Sent. Another session has still not received this message.');
+    } else {
+      chat.records.clear();
+      if (bodyField && bodyField.value === body) bodyField.value = '';
+      clearAttachments('reply');
+      setStatus('#reply-status', 'Reply sent.');
+    }
+    if (sent === 0) return;
+    await loadChat(chat);
     await refreshChat();
   }
 
@@ -1291,11 +1645,8 @@
     state.group = new Set();
     state.colony = false;
     state.threads = [];
-    state.messages = [];
-    state.selectedThreadId = null;
-    state.selectedPeer = null;
+    state.chat = null;
     state.composeCommandId = null;
-    state.replyCommandId = null;
     state.rooms = [];
     state.roomId = null;
     state.room = null;
@@ -1308,6 +1659,7 @@
     renderRecipients();
     renderThreads();
     renderMessages();
+    renderComposer();
     renderRoomList();
     renderRoom();
   }
@@ -1489,8 +1841,7 @@
     if (result.ok) {
       state.paired = false;
       state.threads = [];
-      state.messages = [];
-      state.selectedThreadId = null;
+      state.chat = null;
       state.rooms = [];
       state.roomId = null;
       state.room = null;
@@ -1502,6 +1853,7 @@
       renderPairing();
       renderThreads();
       renderMessages();
+      renderComposer();
       renderRoomList();
       renderRoom();
     }
@@ -1599,11 +1951,14 @@
   if (notifyText) notifyText.addEventListener('change', () => { void changeNotify({ show_text: notifyText.checked }); });
   const muteButton = $('#mute-thread');
   if (muteButton) {
-    muteButton.addEventListener('click', () => {
-      const info = state.notify;
-      if (!info || !state.selectedThreadId) return;
-      const muted = Array.isArray(info.muted) && info.muted.includes(state.selectedThreadId);
-      void changeNotify({ mute: { thread_id: state.selectedThreadId, muted: !muted } });
+    muteButton.addEventListener('click', () => { void toggleMute(); });
+  }
+  const replyTarget = $('#reply-target');
+  if (replyTarget) {
+    replyTarget.addEventListener('change', () => {
+      if (!state.chat) return;
+      state.chat.target = replyTarget.value || null;
+      renderComposer();
     });
   }
   // Coming back from a tapped notification opens its conversation.

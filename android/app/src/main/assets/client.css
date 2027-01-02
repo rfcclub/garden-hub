@@ -92,6 +92,7 @@ body:not([data-view="settings"]) #unpair-area { display: none; }
 .thread-main { flex: 1; min-width: 0; border-bottom: 1px solid var(--line); padding: 4px 0 10px; margin-bottom: -10px; }
 .thread-top { display: flex; justify-content: space-between; gap: 8px; align-items: baseline; }
 .thread-peer { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.thread-sessions { flex: 0 0 auto; margin-right: auto; font-size: 12px; color: var(--accent); }
 .thread-time { flex: 0 0 auto; font-size: 12px; color: var(--muted); }
 .thread-main small { display: block; color: var(--muted); font-size: 14px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-height: 20px; }
 .unread { flex: 0 0 auto; min-width: 22px; padding: 1px 7px; border-radius: 999px; background: var(--accent); color: #06120f; font-size: 12px; font-weight: 700; text-align: center; }
@@ -150,6 +151,15 @@ body[data-view="pairing"] #tabs, body[data-view="thread"] #tabs, body[data-view=
 .segments button { flex: 1; border-radius: 999px; font-size: 13px; padding: 7px 4px; }
 .segments button[aria-pressed="true"] { background: var(--accent); color: #06120f; font-weight: 600; }
 .page-status { padding: 4px 16px; }
+.chips { overflow-x: auto; flex: 0 0 auto; }
+.chips button { flex: 0 0 auto; padding: 6px 14px; }
+.chips:empty { display: none; }
+.target-row { display: flex; gap: 8px; align-items: center; }
+.target-row label { margin: 0; flex: 0 0 auto; }
+.target-row select { padding: 5px 8px; font-size: 13px; }
+#reply-recipients { font-size: 12px; overflow-wrap: anywhere; max-height: 4.5em; overflow-y: auto; }
+#reply-results { margin: 0; font-size: 12px; max-height: 6em; overflow-y: auto; }
+#reply-results li { padding: 2px 0; }
 .counts { display: flex; gap: 4px; padding: 4px 12px; }
 .counts:empty { display: none; }
 .counts div { flex: 1; min-width: 0; background: var(--panel); border-radius: 10px; text-align: center; padding: 6px 2px; font-size: 11px; color: var(--muted); }
